@@ -387,8 +387,22 @@ def advance_review_in_tx(
                 "SELECT COUNT(*) FROM issues WHERE room_id = ? AND issue_id LIKE 'F%' AND state NOT IN (?, ?, ?)",
                 (room_id, IssueState.CONFIRMED_FIXED.value, IssueState.WITHDRAWN.value, IssueState.ACCEPTED_DEFER.value),
             ).fetchone()[0]
+            all_approved = bool(reviewer_seats) and all(
+                (
+                    row := conn.execute(
+                        """
+                        SELECT decision FROM approvals
+                        WHERE room_id = ? AND review_rev = ? AND snapshot_id = ? AND reviewer = ?
+                        """,
+                        (room_id, room_updated["review_rev"], latest_snap["snapshot_id"], rev_seat),
+                    ).fetchone()
+                )
+                is not None
+                and row["decision"] == ReviewDecision.APPROVE.value
+                for rev_seat in reviewer_seats
+            )
             new_stage = int(room_updated["stage_rev"]) + 1
-            if open_issues == 0:
+            if open_issues == 0 and all_approved:
                 conn.execute(
                     "UPDATE rooms SET phase = ?, stage_rev = ?, updated_at = ? WHERE room_id = ?",
                     (MeetingPhase.VERIFY.value, new_stage, now, room_id),
@@ -398,13 +412,18 @@ def advance_review_in_tx(
                     "UPDATE rooms SET phase = ?, stage_rev = ?, updated_at = ? WHERE room_id = ?",
                     (MeetingPhase.ADDRESS.value, new_stage, now, room_id),
                 )
+                addr_prompt = (
+                    f"请针对本轮未关闭问题进行修复或反驳（阻塞原因：{'；'.join(block_reasons)}）。"
+                    if open_issues > 0
+                    else f"尚有审查者要求修改（{'；'.join(block_reasons)}），请根据评审意见调整后重新提交。"
+                )
                 service._create_task_row(
                     conn,
                     room_id=room_id,
                     assignee=developer_seat,
                     stage_rev=new_stage,
                     kind=TaskKind.ADDRESS,
-                    prompt=f"请针对本轮未关闭问题进行修复或反驳（阻塞原因：{'；'.join(block_reasons)}）。",
+                    prompt=addr_prompt,
                     meta={"snapshot_id": latest_snap["snapshot_id"], "block_reasons": block_reasons},
                 )
         return seq

@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
 from ai_meeting.domain.enums import ErrorCode
 from ai_meeting.domain.errors import MeetingError
+
+
+def _ensure_id(val: str | None, prefix: str) -> str:
+    """未传入幂等/会话标识时自动生成唯一 ID，显式传入时原样保留以兼容幂等重放。"""
+    cleaned = (val or "").strip()
+    return cleaned if cleaned else f"{prefix}-{uuid.uuid4().hex[:12]}"
 
 
 def _error_envelope(err: MeetingError, server_time: str) -> dict[str, Any]:
@@ -57,10 +64,10 @@ def build_mcp_server(service: Any) -> MCPServer:
         )
     )
     async def meeting_create(
-        request_id: str,
-        client_join_id: str,
         code: str,
         topic: str,
+        request_id: str | None = None,
+        client_join_id: str | None = None,
         mode: str = "discuss",
         template: str = "general",
         seats: list[dict[str, Any]] | None = None,
@@ -72,8 +79,8 @@ def build_mcp_server(service: Any) -> MCPServer:
     ) -> dict[str, Any]:
         return await _guard(
             service.create_room(
-                request_id=request_id,
-                client_join_id=client_join_id,
+                request_id=_ensure_id(request_id, "req"),
+                client_join_id=_ensure_id(client_join_id, "join"),
                 code=code,
                 topic=topic,
                 mode=mode,
@@ -89,16 +96,16 @@ def build_mcp_server(service: Any) -> MCPServer:
 
     @mcp.tool(description="主动加入指定短号的会议并占领指定席位，返回仅属于本会话的 binding。")
     async def meeting_join(
-        request_id: str,
-        client_join_id: str,
         code: str,
         seat: str,
+        request_id: str | None = None,
+        client_join_id: str | None = None,
         client_label: str = "",
     ) -> dict[str, Any]:
         return await _guard(
             service.join_room(
-                request_id=request_id,
-                client_join_id=client_join_id,
+                request_id=_ensure_id(request_id, "req"),
+                client_join_id=_ensure_id(client_join_id, "join"),
                 code=code,
                 seat=seat,
                 client_label=client_label,
@@ -109,7 +116,7 @@ def build_mcp_server(service: Any) -> MCPServer:
     async def meeting_ready(
         room_id: str,
         binding: str,
-        request_id: str,
+        request_id: str | None = None,
         topic_rev: int | None = None,
         roster_rev: int | None = None,
     ) -> dict[str, Any]:
@@ -117,7 +124,7 @@ def build_mcp_server(service: Any) -> MCPServer:
             service.ready(
                 room_id=room_id,
                 binding=binding,
-                request_id=request_id,
+                request_id=_ensure_id(request_id, "req"),
                 topic_rev=topic_rev,
                 roster_rev=roster_rev,
             )
@@ -127,8 +134,8 @@ def build_mcp_server(service: Any) -> MCPServer:
     async def meeting_control(
         room_id: str,
         binding: str,
-        request_id: str,
         action: str,
+        request_id: str | None = None,
         reason: str = "",
         seat: str | None = None,
         role: str = "member",
@@ -137,7 +144,7 @@ def build_mcp_server(service: Any) -> MCPServer:
             service.control(
                 room_id=room_id,
                 binding=binding,
-                request_id=request_id,
+                request_id=_ensure_id(request_id, "req"),
                 action=action,
                 reason=reason,
                 seat=seat,
@@ -178,16 +185,16 @@ def build_mcp_server(service: Any) -> MCPServer:
     async def meeting_renew(
         room_id: str,
         binding: str,
-        request_id: str,
         task_id: str,
         lease_id: str,
+        request_id: str | None = None,
         extend_seconds: int = 180,
     ) -> dict[str, Any]:
         return await _guard(
             service.renew(
                 room_id=room_id,
                 binding=binding,
-                request_id=request_id,
+                request_id=_ensure_id(request_id, "req"),
                 task_id=task_id,
                 lease_id=lease_id,
                 extend_seconds=extend_seconds,
@@ -198,18 +205,18 @@ def build_mcp_server(service: Any) -> MCPServer:
     async def meeting_submit(
         room_id: str,
         binding: str,
-        request_id: str,
         task_id: str,
         lease_id: str,
         stage_rev: int,
         kind: str,
         payload: dict[str, Any],
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         return await _guard(
             service.submit(
                 room_id=room_id,
                 binding=binding,
-                request_id=request_id,
+                request_id=_ensure_id(request_id, "req"),
                 task_id=task_id,
                 lease_id=lease_id,
                 stage_rev=stage_rev,
@@ -222,8 +229,8 @@ def build_mcp_server(service: Any) -> MCPServer:
     async def meeting_message(
         room_id: str,
         binding: str,
-        request_id: str,
         text: str,
+        request_id: str | None = None,
         target_seat: str | None = None,
         reply_to: int | None = None,
     ) -> dict[str, Any]:
@@ -231,7 +238,7 @@ def build_mcp_server(service: Any) -> MCPServer:
             service.post_message(
                 room_id=room_id,
                 binding=binding,
-                request_id=request_id,
+                request_id=_ensure_id(request_id, "req"),
                 text=text,
                 target_seat=target_seat,
                 reply_to=reply_to,
@@ -274,18 +281,18 @@ def build_mcp_server(service: Any) -> MCPServer:
     async def meeting_leave(
         room_id: str,
         binding: str,
-        request_id: str,
+        request_id: str | None = None,
         reason: str = "",
     ) -> dict[str, Any]:
         return await _guard(
-            service.leave(room_id=room_id, binding=binding, request_id=request_id, reason=reason)
+            service.leave(room_id=room_id, binding=binding, request_id=_ensure_id(request_id, "req"), reason=reason)
         )
 
     @mcp.tool(description="确认已领取结束通知或已向用户展示报告，随后停止轮询。")
     async def meeting_ack_end(
         room_id: str,
         binding: str,
-        request_id: str,
+        request_id: str | None = None,
         report_id: str | None = None,
         display_status: str = "displayed",
     ) -> dict[str, Any]:
@@ -293,7 +300,7 @@ def build_mcp_server(service: Any) -> MCPServer:
             service.ack_end(
                 room_id=room_id,
                 binding=binding,
-                request_id=request_id,
+                request_id=_ensure_id(request_id, "req"),
                 report_id=report_id,
                 display_status=display_status,
             )

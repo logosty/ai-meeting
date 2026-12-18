@@ -113,3 +113,42 @@ input, select, textarea {
 }
 .md-body h1, .md-body h2, .md-body h3 { margin-top: 12px; margin-bottom: 6px; }
 .md-body code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }
+.stats-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.stat-chip {
+  background: #f1f5f9;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: var(--text);
+}
+.filter-pill {
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--muted);
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.filter-pill.active {
+  background: var(--primary);
+  color: #fff;
+  border-color: var(--primary);
+}
+.copy-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  background: #1e293b;
+  color: #fff;
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  z-index: 60;
+}

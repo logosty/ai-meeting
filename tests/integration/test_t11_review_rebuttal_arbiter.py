@@ -215,9 +215,18 @@ async def test_t11_fix_rebut_withdraw_and_no_self_close(tmp_path: Path) -> None:
             "evidence_refs": [],
         },
     )
-    # 问题全关闭且已批准，此时进入 VERIFY（尚未执行 required_checks，不能通过）
+    # 问题全关闭且已批准，服务端自动执行 required_checks 通过并进入 FINALIZING (REVIEW_PASS)
     st = (await svc.status(room_id=rid, binding=ba))["data"]
-    assert st["phase"] == "VERIFY"
+    assert st["phase"] == "FINALIZING"
+    assert st["outcome"] == "REVIEW_PASS"
+    with svc.db.read() as conn:
+        chk_row = conn.execute(
+            "SELECT source, status FROM checks WHERE room_id = ? ORDER BY started_at DESC LIMIT 1",
+            (rid,),
+        ).fetchone()
+        assert chk_row is not None
+        assert chk_row["source"] == "VERIFIED"
+        assert chk_row["status"] == "PASS"
 
 
 @pytest.mark.asyncio

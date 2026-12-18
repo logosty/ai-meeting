@@ -188,3 +188,83 @@ def validate_task_payload(kind: TaskKind, payload: dict[str, Any], max_bytes: in
             http_status=400,
         ) from exc
     return validated.model_dump()
+
+
+def get_payload_template(kind: TaskKind, template: str = "general") -> dict[str, Any]:
+    """返回紧凑且严格匹配 Schema 的 payload 示例模板，避免模型猜错字段触发无效重试。"""
+    templates: dict[TaskKind, dict[str, Any]] = {
+        TaskKind.DRAFT: {
+            "option": "...",
+            "basis": "...",
+            "tradeoffs": "",
+            "risks": [],
+            "unknowns": [],
+        },
+        TaskKind.CRITIQUE: {
+            "assessments": [
+                {"target_seat": "B", "assessment": "...", "impact": "", "basis": "", "blocking": False}
+            ]
+        },
+        TaskKind.RESPOND: {
+            "responses": [
+                {"issue_id": "D1", "action": "ACCEPT|REBUT|EVIDENCE|DEFER", "reason": "...", "evidence_refs": []}
+            ]
+        },
+        TaskKind.RESOLVE: {
+            "resolutions": [
+                {"issue_id": "D1", "decision": "CLOSE|KEEP_OPEN", "reason": "..."}
+            ]
+        },
+        TaskKind.SYNTHESIZE: {
+            "text": "...",
+            "alternatives": [],
+            "issue_dispositions": [],
+            "open_items": [],
+        },
+        TaskKind.VOTE: {
+            "proposal_rev": 1,
+            "digest": "<见meta.digest>",
+            "choice": "AGREE|AGREE_WITH_CONDITIONS|DISAGREE",
+            "reason": "...",
+            "conditions": [],
+        },
+        TaskKind.IMPLEMENT: {
+            "summary": "...",
+            "changed_paths": [],
+            "replies": [],
+            "claimed_checks": [],
+        },
+        TaskKind.ADDRESS: {
+            "summary": "...",
+            "changed_paths": [],
+            "replies": [{"issue_id": "F1", "action": "FIXED|REBUT|DEFER", "reason": "..."}],
+            "claimed_checks": [],
+        },
+        TaskKind.REVIEW: {
+            "snapshot_id": "<见meta.snapshot_id>",
+            "review_rev": 1,
+            "findings": [],
+            "dispositions": [],
+            "decision": "APPROVE|REQUEST_CHANGES",
+            "evidence_refs": [],
+        },
+        TaskKind.ARBITRATE: {
+            "issue_id": "F1",
+            "assessment": "...",
+            "evidence_refs": [],
+            "recommendation": "KEEP|FIX|WITHDRAW|USER_DECIDE",
+        },
+        TaskKind.REPORT: {
+            "summary": "...",
+            "tradeoffs": [],
+            "risks": [],
+            "next_steps": [],
+            "event_refs": [],
+        },
+    }
+    tpl = dict(templates[kind])
+    if kind == TaskKind.DRAFT and template == "troubleshooting":
+        tpl["facts"] = []
+        tpl["hypotheses"] = []
+        tpl["unverified"] = []
+    return tpl

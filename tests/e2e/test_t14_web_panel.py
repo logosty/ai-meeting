@@ -96,9 +96,15 @@ def test_t14_web_panel_e2e_reconnect_refresh_and_confirmations(tmp_path: Path) -
             page.get_by_text("#1402 · 并行会议二：等待 B 加入").wait_for(timeout=5000)
             page.get_by_text("等待 B 加入").last.wait_for(timeout=5000)
 
-            # 打开会议 #1401，确认不泄露未揭晓私有草案与 binding
+            # 打开策略管理面板并关闭
+            page.get_by_test_id("toggle-policy-btn").click()
+            page.get_by_test_id("policy-panel").wait_for(timeout=3000)
+            page.get_by_test_id("toggle-policy-btn").click()
+
+            # 打开会议 #1401，确认不泄露未揭晓私有草案与 binding，且展示统计条
             page.get_by_text("#1401 · 并行会议一：状态机").click()
             page.get_by_test_id("room-detail").wait_for(timeout=5000)
+            page.get_by_test_id("room-stats").wait_for(timeout=3000)
             html_content = page.content()
             assert "SECRET_DRAFT_NOT_PUBLIC" not in html_content
             assert ba1 not in html_content

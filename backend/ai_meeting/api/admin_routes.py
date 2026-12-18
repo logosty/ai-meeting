@@ -170,6 +170,13 @@ def build_admin_router() -> APIRouter:
         except MeetingError as exc:
             raise HTTPException(status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}) from exc
 
+    @router.delete("/policies/{policy_id}", dependencies=[Depends(_verify_admin)])
+    async def delete_policy(policy_id: str, request: Request) -> dict[str, Any]:
+        try:
+            return {"ok": True, **request.app.state.service.delete_policy(policy_id)}
+        except MeetingError as exc:
+            raise HTTPException(status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}) from exc
+
     @router.get("/doctor", dependencies=[Depends(_verify_admin)])
     async def doctor(request: Request) -> dict[str, Any]:
         return request.app.state.service.doctor_report()

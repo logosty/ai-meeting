@@ -35,7 +35,7 @@ from ai_meeting.domain.enums import (
     VoteChoice,
 )
 from ai_meeting.domain.errors import MeetingError
-from ai_meeting.domain.schemas import validate_task_payload
+from ai_meeting.domain.schemas import get_payload_template, validate_task_payload
 from ai_meeting.storage.database import Database
 from ai_meeting.storage.repositories import (
     append_event,
@@ -43,6 +43,19 @@ from ai_meeting.storage.repositories import (
     get_room_row,
     get_seats,
 )
+
+
+_SKIP_NEXT_EVENT_TYPES = {"SEAT_JOINED", "SEAT_READY", "END_ACKED"}
+_FOLD_SELF_EVENT_TYPES = {
+    "CRITIQUE_SUBMITTED",
+    "RESPOND_SUBMITTED",
+    "RESOLVE_SUBMITTED",
+    "SYNTHESIZE_SUBMITTED",
+    "IMPLEMENT_SUBMITTED",
+    "ADDRESS_SUBMITTED",
+    "REVIEW_SUBMITTED",
+    "ARBITRATE_SUBMITTED",
+}
 
 
 def _parse_dt(iso: str | None) -> datetime | None:
@@ -1146,17 +1159,33 @@ class MeetingService:
                         """,
                         (room_id, effective_cursor),
                     ).fetchall()
-                    ev_list = [
-                        {
-                            "seq": e["seq"],
-                            "type": e["type"],
-                            "actor": e["actor"],
-                            "content": json.loads(e["content_json"]),
-                            "created_at": e["created_at"],
-                        }
-                        for e in events
-                    ]
-                    next_cur = ev_list[-1]["seq"] if ev_list else effective_cursor
+                    ev_list: list[dict[str, Any]] = []
+                    for e in events:
+                        etype = e["type"]
+                        if etype in _SKIP_NEXT_EVENT_TYPES:
+                            continue
+                        content_obj = json.loads(e["content_json"])
+                        if e["actor"] == p["seat"] and etype in _FOLD_SELF_EVENT_TYPES:
+                            content_obj = {"self_submitted": True}
+                        elif (
+                            etype == "DRAFTS_REVEALED"
+                            and isinstance(content_obj, dict)
+                            and isinstance(content_obj.get("drafts"), dict)
+                            and p["seat"] in content_obj["drafts"]
+                        ):
+                            drafts_copy = dict(content_obj["drafts"])
+                            drafts_copy[p["seat"]] = {"self_draft_omitted": True}
+                            content_obj = {**content_obj, "drafts": drafts_copy}
+                        ev_list.append(
+                            {
+                                "seq": e["seq"],
+                                "type": etype,
+                                "actor": e["actor"],
+                                "content": content_obj,
+                                "created_at": e["created_at"],
+                            }
+                        )
+                    next_cur = int(events[-1]["seq"]) if events else effective_cursor
                     if next_cur > int(p["last_delivered_seq"] or 0):
                         conn.execute(
                             "UPDATE participants SET last_delivered_seq = ? WHERE participant_id = ?",
@@ -1171,9 +1200,10 @@ class MeetingService:
                             "kind": task["kind"],
                             "prompt": task["prompt"],
                             "meta": json.loads(task["meta_json"] or "{}"),
+                            "payload_template": get_payload_template(TaskKind(task["kind"]), room["template"]),
                             "events": ev_list,
                             "next_cursor": next_cur,
-                            "constraints": "只完成本次任务并按对应 schema 调用 meeting_submit；禁止修改无关权限。",
+                            "constraints": "只完成本次任务并按 payload_template 结构调用 meeting_submit；禁止修改无关权限。",
                         },
                         room_version=int(room["version"]),
                     )
@@ -1357,7 +1387,38 @@ class MeetingService:
             )
             self._save_idempotency(conn, p["participant_id"], request_id, req_body, resp, room_id=room_id)
         await self._after_commit(room_id, seq, f"submit:{kind}")
+        # 代码审查模式自动推进：SNAPSHOT -> 自动采快照并派发 REVIEW；VERIFY -> 自动跑白名单检查
+        auto_phase = resp["data"].get("phase")
+        auto_status = resp["data"].get("status")
+        if auto_status == RoomStatus.RUNNING.value and auto_phase == MeetingPhase.SNAPSHOT.value:
+            await self.capture_snapshot_and_start_review(room_id=room_id)
+            self._refresh_submit_resp(room_id, p["participant_id"], request_id, req_body, resp)
+        elif auto_status == RoomStatus.RUNNING.value and auto_phase == MeetingPhase.VERIFY.value:
+            with self.db.read() as conn:
+                rm = get_room_row(conn, room_id)
+                pol = self._load_room_policy_in_tx(conn, rm) if rm is not None else None
+            if pol and (pol.get("required_checks") or []):
+                await self.run_verification_checks(room_id=room_id)
+                self._refresh_submit_resp(room_id, p["participant_id"], request_id, req_body, resp)
         return resp
+
+    def _refresh_submit_resp(
+        self,
+        room_id: str,
+        participant_id: str,
+        request_id: str,
+        req_body: dict[str, Any],
+        resp: dict[str, Any],
+    ) -> None:
+        """在自动推进快照或验证后同步刷新提交回执与幂等缓存。"""
+        with self.db.write() as conn:
+            latest_room = get_room_row(conn, room_id)
+            if latest_room is None:
+                return
+            resp["data"]["phase"] = latest_room["phase"]
+            resp["data"]["status"] = latest_room["status"]
+            resp["room_version"] = int(latest_room["version"])
+            self._save_idempotency(conn, participant_id, request_id, req_body, resp, room_id=room_id)
 
     def _advance_state_in_tx(
         self,
@@ -1870,6 +1931,25 @@ class MeetingService:
                 for r in rows
             ]
 
+    def delete_policy(self, policy_id: str) -> dict[str, Any]:
+        """删除未绑定到进行中会议的项目策略。"""
+        with self.db.write() as conn:
+            existing = conn.execute("SELECT policy_id FROM policies WHERE policy_id = ?", (policy_id,)).fetchone()
+            if existing is None:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, f"策略 {policy_id} 不存在。", http_status=404)
+            in_use = conn.execute(
+                "SELECT code FROM rooms WHERE work_policy_ref = ? AND status != ?",
+                (policy_id, RoomStatus.CLOSED.value),
+            ).fetchone()
+            if in_use is not None:
+                raise MeetingError(
+                    ErrorCode.FORBIDDEN,
+                    f"策略 {policy_id} 正被进行中的会议 #{in_use['code']} 使用，无法删除。",
+                    http_status=409,
+                )
+            conn.execute("DELETE FROM policies WHERE policy_id = ?", (policy_id,))
+        return {"deleted": True, "policy_id": policy_id}
+
     def _acquire_write_lock_in_tx(
         self, conn: sqlite3.Connection, room_id: str, canonical_root: str, holder_seat: str, now: str
     ) -> None:
@@ -2050,6 +2130,28 @@ class MeetingService:
                 allowed_paths=policy.get("allowed_paths", []),
                 readonly_copy_dir=readonly_dir,
             )
+            # 幂等保护：若已基于相同快照处于 REVIEW 且存在活跃 REVIEW 任务，直接返回避免重复派发
+            latest_snap = conn.execute(
+                "SELECT snapshot_id, scope_complete FROM snapshots WHERE room_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (room_id,),
+            ).fetchone()
+            active_rev_cnt = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE room_id = ? AND stage_rev = ? AND kind = ? AND state IN (?, ?)",
+                (room_id, room["stage_rev"], TaskKind.REVIEW.value, TaskState.PENDING.value, TaskState.LEASED.value),
+            ).fetchone()[0]
+            if (
+                room["phase"] == MeetingPhase.REVIEW.value
+                and active_rev_cnt > 0
+                and latest_snap is not None
+                and latest_snap["snapshot_id"] == snap.snapshot_id
+                and bool(latest_snap["scope_complete"])
+            ):
+                return {
+                    "snapshot_id": snap.snapshot_id,
+                    "scope_complete": True,
+                    "review_rev": int(room["review_rev"]),
+                    "already_active": True,
+                }
             now = self.clock.now().isoformat()
             conn.execute(
                 """
@@ -2209,26 +2311,32 @@ class MeetingService:
                 created_at=now,
             )
             if passed:
-                seq = self._enter_finalizing(
-                    conn, room_id, outcome=MeetingOutcome.REVIEW_PASS, reason="全部必需验证通过且审查已批准。"
-                )
+                if room["status"] not in (RoomStatus.FINALIZING.value, RoomStatus.CLOSED.value):
+                    seq = self._enter_finalizing(
+                        conn, room_id, outcome=MeetingOutcome.REVIEW_PASS, reason="全部必需验证通过且审查已批准。"
+                    )
             elif any(o.status in (CheckResultStatus.FAIL, CheckResultStatus.SKIPPED, CheckResultStatus.STALE) for _, _, o in outcomes):
-                # 验证失败或过期则回到 ADDRESS
-                new_stage = int(room["stage_rev"]) + 1
-                dev_seat = policy.get("developer_seat", room["host_seat"])
-                conn.execute(
-                    "UPDATE rooms SET phase = ?, stage_rev = ?, updated_at = ? WHERE room_id = ?",
-                    (MeetingPhase.ADDRESS.value, new_stage, now, room_id),
-                )
-                self._create_task_row(
-                    conn,
-                    room_id=room_id,
-                    assignee=dev_seat,
-                    stage_rev=new_stage,
-                    kind=TaskKind.ADDRESS,
-                    prompt=f"验证未通过（{'；'.join(reasons)}），请修复后重新提交。",
-                    meta={"reasons": reasons},
-                )
+                # 验证失败或过期则回到 ADDRESS（若已有活跃 ADDRESS 任务则不重复创建）
+                has_active_addr = conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE room_id = ? AND stage_rev = ? AND kind = ? AND state IN (?, ?)",
+                    (room_id, room["stage_rev"], TaskKind.ADDRESS.value, TaskState.PENDING.value, TaskState.LEASED.value),
+                ).fetchone()[0]
+                if room["phase"] != MeetingPhase.ADDRESS.value or has_active_addr == 0:
+                    new_stage = int(room["stage_rev"]) + 1
+                    dev_seat = policy.get("developer_seat", room["host_seat"])
+                    conn.execute(
+                        "UPDATE rooms SET phase = ?, stage_rev = ?, updated_at = ? WHERE room_id = ?",
+                        (MeetingPhase.ADDRESS.value, new_stage, now, room_id),
+                    )
+                    self._create_task_row(
+                        conn,
+                        room_id=room_id,
+                        assignee=dev_seat,
+                        stage_rev=new_stage,
+                        kind=TaskKind.ADDRESS,
+                        prompt=f"验证未通过（{'；'.join(reasons)}），请修复后重新提交。",
+                        meta={"reasons": reasons},
+                    )
             res = {
                 "passed": passed,
                 "reasons": reasons,
@@ -2318,10 +2426,27 @@ class MeetingService:
             parts = {x["seat"]: x for x in get_active_participants(conn, room_id)}
             threshold = max(120, 3 * self.config.max_wait_seconds)
             member_details = []
+            receipt_counts = {
+                row["participant_id"]: int(row["cnt"])
+                for row in conn.execute(
+                    "SELECT participant_id, COUNT(*) AS cnt FROM receipts WHERE room_id = ? GROUP BY participant_id",
+                    (room_id,),
+                ).fetchall()
+            }
+            total_empty_waits = 0
             for s in seats:
                 p = parts.get(s["seat"])
                 if p is None:
-                    member_details.append({"seat": s["seat"], "role": s["role"], "state": "UNJOINED", "offline_hint": ""})
+                    member_details.append(
+                        {
+                            "seat": s["seat"],
+                            "role": s["role"],
+                            "state": "UNJOINED",
+                            "empty_waits": 0,
+                            "submissions_count": 0,
+                            "offline_hint": "",
+                        }
+                    )
                 else:
                     ls = _parse_dt(p["last_seen"])
                     idle_s = int((now - ls).total_seconds()) if ls else 0
@@ -2331,6 +2456,8 @@ class MeetingService:
                         st = ParticipantState.SUSPECT_OFFLINE.value
                         label = p["client_label"] or "IDE"
                         hint = f"{s['seat']} 最后一次请求在 {idle_s} 秒前。请在原 {label} 会话输入「继续 {r['code']} 会议」。如果该会话已关闭，请在这里确认换席。"
+                    ew = int(p["empty_waits"] or 0)
+                    total_empty_waits += ew
                     member_details.append(
                         {
                             "seat": s["seat"],
@@ -2339,6 +2466,8 @@ class MeetingService:
                             "client_label": p["client_label"],
                             "last_seen": p["last_seen"],
                             "idle_seconds": idle_s,
+                            "empty_waits": ew,
+                            "submissions_count": receipt_counts.get(p["participant_id"], 0),
                             "offline_hint": hint,
                         }
                     )
@@ -2388,6 +2517,12 @@ class MeetingService:
             budget_sec = float(limits.get("active_budget_minutes", self.config.default_active_budget_minutes)) * 60.0
             elapsed = self._compute_active_elapsed(r, now)
             latest_seq_row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM events WHERE room_id = ? AND visibility = 'PUBLIC'", (room_id,)).fetchone()
+            ev_count_row = conn.execute("SELECT COUNT(*) AS cnt FROM events WHERE room_id = ? AND visibility = 'PUBLIC'", (room_id,)).fetchone()
+            tasks_total_row = conn.execute("SELECT COUNT(*) AS cnt FROM tasks WHERE room_id = ?", (room_id,)).fetchone()
+            tasks_done_row = conn.execute("SELECT COUNT(*) AS cnt FROM tasks WHERE room_id = ? AND state = ?", (room_id, TaskState.COMPLETED.value)).fetchone()
+            created_dt = _parse_dt(r["created_at"])
+            end_dt = _parse_dt(r["closed_at"]) or now
+            duration_sec = max(0, int((end_dt - created_dt).total_seconds())) if created_dt else 0
             return {
                 "room_id": r["room_id"],
                 "code": r["code"],
@@ -2416,6 +2551,15 @@ class MeetingService:
                 "issues": issues,
                 "checks": checks,
                 "report": dict(rpt) if rpt else None,
+                "stats": {
+                    "created_at": r["created_at"],
+                    "closed_at": r["closed_at"],
+                    "duration_sec": duration_sec,
+                    "public_events_count": int(ev_count_row["cnt"]),
+                    "tasks_total": int(tasks_total_row["cnt"]),
+                    "tasks_completed": int(tasks_done_row["cnt"]),
+                    "total_empty_waits": total_empty_waits,
+                },
             }
 
     def admin_get_events(self, room_id: str, after_seq: int = 0, limit: int = 100) -> list[dict[str, Any]]:
@@ -2630,6 +2774,10 @@ class MeetingService:
                     conn.execute("UPDATE rooms SET updated_at = ?, version = version + 1 WHERE room_id = ?", (now, room_id))
             await self._after_commit(room_id, seq, "admin_decide")
             res = {"room_id": room_id, "decision": decision}
+        elif action == "capture_snapshot":
+            res = await self.capture_snapshot_and_start_review(room_id=room_id)
+        elif action == "run_checks":
+            res = await self.run_verification_checks(room_id=room_id)
         elif action == "stop":
             res = await self.admin_stop_room(room_id=room_id, reason=str(body.get("reason", "用户在面板终止")))
         else:
