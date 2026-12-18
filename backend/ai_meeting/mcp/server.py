@@ -152,11 +152,17 @@ def build_mcp_server(service: Any) -> MCPServer:
     ) -> dict[str, Any]:
         return await _guard(service.status(room_id=room_id, binding=binding))
 
-    @mcp.tool(description="长轮询领取下一步任务或等待/暂停/结束指令。返回 TASK、WAIT、HOLD 或 END。")
+    @mcp.tool(
+        description=(
+            "长轮询领取下一步任务或等待/暂停/结束指令。返回 TASK、WAIT、HOLD 或 END。"
+            "若不传 wait_seconds，服务端会自动使用渐进退避长轮询（15s→25s→35s→45s）；"
+            "收到 WAIT 时请按 recommended_wait_seconds 直接继续调用 meeting_next，不要停下来询问用户，直到收到 TASK、HOLD 或 END。"
+        )
+    )
     async def meeting_next(
         room_id: str,
         binding: str,
-        wait_seconds: int = 15,
+        wait_seconds: int | None = None,
         cursor: int = 0,
     ) -> dict[str, Any]:
         return await _guard(

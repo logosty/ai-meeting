@@ -14,11 +14,11 @@
 - 本场暂无已公开的最终表决记录。
 
 ## 代码与验证
-- 基线提交：`d0894f8cd4f12d773bd7297afd597412771f7761`
-- 最新快照：`bdb3c470d0aefc3df2d16f3046af850cab09844049b99d4a9a1e5af829576c8c`（范围完整=True）
+- 基线提交：`e34d4e3bd693601120f335e6a0dbaec75337df9b`
+- 最新快照：`b664f2c082148161d516c21add68b31d1486bafc46f311b1ebc6e23c7c53f196`（范围完整=True）
 - 审查轮次：1
 - 验证与检查记录：
-  - `unit` [VERIFIED] -> **PASS** (snapshot=bdb3c470d0ae, exit=0) .                                                                        [100%]
+  - `unit` [VERIFIED] -> **PASS** (snapshot=b664f2c08214, exit=0) .                                                                        [100%]
 1 passed in 0.01s
 
 Invalid -W option ignored: invalid module name: 'pytest'

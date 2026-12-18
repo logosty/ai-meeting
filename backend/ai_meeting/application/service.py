@@ -54,6 +54,16 @@ def _parse_dt(iso: str | None) -> datetime | None:
     return dt
 
 
+def _compute_backoff(empty_waits: int, max_wait_seconds: int) -> tuple[int, int]:
+    """根据连续空等次数计算渐进长轮询等待秒数与 retry_after_ms。"""
+    wait_ladder = (15, 25, 35, 45)
+    retry_ladder = (500, 1000, 2000, 3000, 5000)
+    idx_w = min(max(empty_waits, 0), len(wait_ladder) - 1)
+    idx_r = min(max(empty_waits, 0), len(retry_ladder) - 1)
+    wait_s = min(wait_ladder[idx_w], max_wait_seconds)
+    return max(1, wait_s), retry_ladder[idx_r]
+
+
 class MeetingService:
     """基于 SQLite 事务与内存异步通知的生产级会议协调服务。"""
 
@@ -987,7 +997,7 @@ class MeetingService:
                     st = part["state"]
                     last_seen = _parse_dt(part["last_seen"])
                     if st == ParticipantState.WAITING_MESSAGE.value and last_seen:
-                        threshold = max(60, 3 * self.config.default_wait_seconds)
+                        threshold = max(120, 3 * self.config.max_wait_seconds)
                         if (now - last_seen).total_seconds() > threshold:
                             st = ParticipantState.SUSPECT_OFFLINE.value
                     members.append(
@@ -1032,18 +1042,21 @@ class MeetingService:
         *,
         room_id: str,
         binding: str,
-        wait_seconds: int = 15,
+        wait_seconds: int | None = None,
         cursor: int = 0,
     ) -> dict[str, Any]:
-        wait_s = max(1, min(int(wait_seconds), self.config.max_wait_seconds))
-
         for attempt in range(2):
             token = self.notifier.current_token(room_id)
+            wait_s = self.config.default_wait_seconds
             with self.db.write() as conn:
                 room, p = self._auth_participant(conn, room_id, binding)
                 self._check_and_enforce_deadlines(conn, room)
                 room = get_room_row(conn, room_id)
                 assert room is not None
+                if wait_seconds is None:
+                    wait_s, _ = _compute_backoff(int(p["empty_waits"]), self.config.max_wait_seconds)
+                else:
+                    wait_s = max(1, min(int(wait_seconds), self.config.max_wait_seconds))
                 now_dt = self.clock.now()
                 now = now_dt.isoformat()
                 conn.execute(
@@ -1171,12 +1184,26 @@ class MeetingService:
                     },
                     room_version=int(room["version"]),
                 )
+            next_wait_s, retry_ms = _compute_backoff(new_empty, self.config.max_wait_seconds)
+            working_seats = [
+                row["seat"]
+                for row in conn.execute(
+                    "SELECT seat FROM participants WHERE room_id = ? AND left_at IS NULL AND seat != ? AND (state = ? OR ready_at IS NULL) ORDER BY seat ASC",
+                    (room_id, p["seat"], ParticipantState.WORKING.value),
+                ).fetchall()
+            ]
+            wait_target_msg = (
+                f"正在等待 {', '.join(working_seats)} 处理中，" if working_seats else "暂无可领取任务，"
+            )
             return self._envelope(
                 {
                     "action": NextActionType.WAIT.value,
-                    "retry_after_ms": 200,
+                    "retry_after_ms": retry_ms,
+                    "recommended_wait_seconds": next_wait_s,
                     "empty_waits": new_empty,
                     "max_empty_waits": self.config.max_empty_waits,
+                    "waiting_for": working_seats,
+                    "hint": f"{wait_target_msg}请直接继续调用 meeting_next(wait_seconds={next_wait_s})，不要中断询问用户，除非收到 HOLD 或 END。",
                 },
                 room_version=int(room["version"]),
             )
@@ -2209,7 +2236,7 @@ class MeetingService:
             return "等待用户批准写入、仲裁或核对工作区"
         if st == RoomStatus.PAUSED.value:
             return "会议已暂停，等待恢复或换席"
-        threshold = max(60, 3 * self.config.default_wait_seconds)
+        threshold = max(120, 3 * self.config.max_wait_seconds)
         for s in seats:
             p = parts.get(s["seat"])
             if p is not None and p["last_seen"]:
@@ -2267,7 +2294,7 @@ class MeetingService:
                 raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "会议不存在。", http_status=404)
             seats = get_seats(conn, room_id)
             parts = {x["seat"]: x for x in get_active_participants(conn, room_id)}
-            threshold = max(60, 3 * self.config.default_wait_seconds)
+            threshold = max(120, 3 * self.config.max_wait_seconds)
             member_details = []
             for s in seats:
                 p = parts.get(s["seat"])

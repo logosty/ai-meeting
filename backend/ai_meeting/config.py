@@ -29,9 +29,9 @@ class AppConfig:
     db_path: Path | None = None
     policies_path: Path | None = None
     default_wait_seconds: int = 15
-    max_wait_seconds: int = 25
-    max_empty_waits: int = 12
-    default_lease_seconds: int = 180
+    max_wait_seconds: int = 45
+    max_empty_waits: int = 30
+    default_lease_seconds: int = 600
     default_active_budget_minutes: int = 45
     default_absolute_ttl_hours: int = 24
     finalizing_timeout_seconds: int = 60
@@ -41,6 +41,12 @@ class AppConfig:
     allow_non_loopback: bool = False
 
     def __post_init__(self) -> None:
+        if self.max_wait_seconds == 45 and os.environ.get("AI_MEETING_MAX_WAIT_SECONDS"):
+            self.max_wait_seconds = int(os.environ["AI_MEETING_MAX_WAIT_SECONDS"])
+        if self.max_empty_waits == 30 and os.environ.get("AI_MEETING_MAX_EMPTY_WAITS"):
+            self.max_empty_waits = int(os.environ["AI_MEETING_MAX_EMPTY_WAITS"])
+        if self.default_lease_seconds == 600 and os.environ.get("AI_MEETING_DEFAULT_LEASE_SECONDS"):
+            self.default_lease_seconds = int(os.environ["AI_MEETING_DEFAULT_LEASE_SECONDS"])
         self.data_dir = Path(self.data_dir).expanduser().resolve()
         if self.db_path is None:
             self.db_path = self.data_dir / "ai_meeting.db"
