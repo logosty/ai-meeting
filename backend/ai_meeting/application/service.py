@@ -1043,7 +1043,7 @@ class MeetingService:
         room_id: str,
         binding: str,
         wait_seconds: int | None = None,
-        cursor: int = 0,
+        cursor: int | None = None,
     ) -> dict[str, Any]:
         for attempt in range(2):
             token = self.notifier.current_token(room_id)
@@ -1069,13 +1069,29 @@ class MeetingService:
                         "SELECT report_id, rendered_md FROM reports WHERE room_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
                         (room_id,),
                     ).fetchone()
+                    full_md = rpt["rendered_md"] if rpt else ""
+                    is_host = p["seat"] == room["host_seat"]
+                    if is_host or len(full_md) <= 800:
+                        delivered_md = full_md
+                        truncated = False
+                        inst = (
+                            "会议已结束。report_md 已包含完整报告（无需重复调用 meeting_report），"
+                            "请向用户汇报后调用 meeting_ack_end 并停止轮询。"
+                            if is_host
+                            else "会议已结束，请简要确认结论并调用 meeting_ack_end 后停止轮询。"
+                        )
+                    else:
+                        delivered_md = full_md[:800] + "\n\n...（完整报告已精简，如需全文请调用 meeting_report）"
+                        truncated = True
+                        inst = "会议已结束，以上为结论摘要；请调用 meeting_ack_end 后退出（如需全文可调 meeting_report）。"
                     return self._envelope(
                         {
                             "action": NextActionType.END.value,
                             "outcome": room["outcome"] or MeetingOutcome.STOPPED.value,
                             "report_id": rpt["report_id"] if rpt else None,
-                            "report_md": rpt["rendered_md"] if rpt else "",
-                            "instruction": "会议已结束，请向用户汇报（如为主持人）并调用 meeting_ack_end 后停止轮询。",
+                            "report_md": delivered_md,
+                            "report_truncated": truncated,
+                            "instruction": inst,
                         },
                         room_version=int(room["version"]),
                     )
@@ -1121,13 +1137,14 @@ class MeetingService:
                         "UPDATE participants SET state = ?, empty_waits = 0 WHERE participant_id = ?",
                         (ParticipantState.WORKING.value, p["participant_id"]),
                     )
+                    effective_cursor = int(p["last_delivered_seq"] or 0) if cursor is None else int(cursor)
                     events = conn.execute(
                         """
                         SELECT seq, type, actor, content_json, created_at FROM events
                         WHERE room_id = ? AND visibility = 'PUBLIC' AND seq > ?
                         ORDER BY seq ASC LIMIT 50
                         """,
-                        (room_id, cursor),
+                        (room_id, effective_cursor),
                     ).fetchall()
                     ev_list = [
                         {
@@ -1139,7 +1156,12 @@ class MeetingService:
                         }
                         for e in events
                     ]
-                    next_cur = ev_list[-1]["seq"] if ev_list else cursor
+                    next_cur = ev_list[-1]["seq"] if ev_list else effective_cursor
+                    if next_cur > int(p["last_delivered_seq"] or 0):
+                        conn.execute(
+                            "UPDATE participants SET last_delivered_seq = ? WHERE participant_id = ?",
+                            (next_cur, p["participant_id"]),
+                        )
                     return self._envelope(
                         {
                             "action": NextActionType.TASK.value,
@@ -1490,6 +1512,7 @@ class MeetingService:
         room_id: str,
         binding: str,
         report_id: str | None = None,
+        include_facts: bool = False,
     ) -> dict[str, Any]:
         with self.db.write() as conn:
             room, p = self._auth_participant(conn, room_id, binding)
@@ -1508,16 +1531,15 @@ class MeetingService:
                 "UPDATE deliveries SET claimed_at = COALESCE(claimed_at, ?), display_status = CASE WHEN display_status = 'GENERATED' THEN 'CLAIMED' ELSE display_status END WHERE report_id = ? AND participant_id = ?",
                 (now, rpt["report_id"], p["participant_id"]),
             )
-            return self._envelope(
-                {
-                    "report_id": rpt["report_id"],
-                    "outcome": rpt["outcome"],
-                    "rendered_md": rpt["rendered_md"],
-                    "facts": json.loads(rpt["facts_json"]),
-                    "created_at": rpt["created_at"],
-                },
-                room_version=int(room["version"]),
-            )
+            data: dict[str, Any] = {
+                "report_id": rpt["report_id"],
+                "outcome": rpt["outcome"],
+                "rendered_md": rpt["rendered_md"],
+                "created_at": rpt["created_at"],
+            }
+            if include_facts:
+                data["facts"] = json.loads(rpt["facts_json"])
+            return self._envelope(data, room_version=int(room["version"]))
 
     async def leave(
         self,

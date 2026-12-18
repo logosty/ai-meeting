@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ai_meeting.domain.enums import (
     DeveloperReplyAction,
@@ -59,10 +59,26 @@ class RespondPayload(StrictModel):
     responses: list[ResponseItem] = Field(min_length=1)
 
 
-class ResolvePayload(StrictModel):
+class ResolveItem(StrictModel):
     issue_id: str = Field(min_length=1)
     decision: str = Field(min_length=1)  # CLOSE | KEEP_OPEN
     reason: str = Field(min_length=1)
+
+
+class ResolvePayload(StrictModel):
+    # 支持单条字段或批量 resolutions 列表
+    issue_id: str | None = Field(default=None, min_length=1)
+    decision: str | None = Field(default=None, min_length=1)
+    reason: str | None = Field(default=None, min_length=1)
+    resolutions: list[ResolveItem] | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_single_or_batch(self) -> "ResolvePayload":
+        has_single = bool(self.issue_id and self.decision and self.reason)
+        has_batch = bool(self.resolutions)
+        if not has_single and not has_batch:
+            raise ValueError("必须提供单条 (issue_id/decision/reason) 或批量 resolutions 列表。")
+        return self
 
 
 class SynthesizePayload(StrictModel):

@@ -138,8 +138,8 @@ def advance_discussion_in_tx(
                     assignee=sname,
                     stage_rev=new_stage,
                     kind=TaskKind.CRITIQUE,
-                    prompt=f"全部独立提案已揭晓，请重点评估 {target} 席的方案（也可给出有依据的认可或提出异议）。",
-                    meta={"assigned_target": target, "drafts": revealed},
+                    prompt=f"全部独立提案已揭晓（见事件 #{seq}），请重点评估 {target} 席的方案（也可给出有依据的认可或提出异议）。",
+                    meta={"assigned_target": target, "drafts_event_seq": seq},
                 )
         return seq
 
@@ -278,15 +278,26 @@ def advance_discussion_in_tx(
                     "UPDATE rooms SET phase = ?, stage_rev = ?, updated_at = ? WHERE room_id = ?",
                     (MeetingPhase.RESOLVE.value, new_stage, now, room_id),
                 )
+                # 按提出者 (owner) 合并为一个批量 RESOLVE 任务，避免同人重复多轮轮询
+                by_owner: dict[str, list[str]] = {}
                 for iss in recheck_rows:
+                    by_owner.setdefault(iss["owner"], []).append(iss["issue_id"])
+                for owner_seat, iids in by_owner.items():
+                    if len(iids) == 1:
+                        prompt_txt = f"请原提问者核实问题 {iids[0]} 的回应并决定 CLOSE 或 KEEP_OPEN。"
+                    else:
+                        prompt_txt = (
+                            f"请原提问者一次性核实问题 {', '.join(iids)} 的回应，"
+                            "使用 resolutions 列表（每项含 issue_id, decision, reason）批量提交 CLOSE 或 KEEP_OPEN。"
+                        )
                     service._create_task_row(
                         conn,
                         room_id=room_id,
-                        assignee=iss["owner"],
+                        assignee=owner_seat,
                         stage_rev=new_stage,
                         kind=TaskKind.RESOLVE,
-                        prompt=f"请原提问者核实问题 {iss['issue_id']} 的回应并决定 CLOSE 或 KEEP_OPEN。",
-                        meta={"issue": dict(iss)},
+                        prompt=prompt_txt,
+                        meta={"issue_ids": iids},
                     )
             else:
                 conn.execute(
@@ -304,15 +315,19 @@ def advance_discussion_in_tx(
         return seq
 
     if kind == TaskKind.RESOLVE:
-        iid = payload["issue_id"]
-        iss = conn.execute("SELECT * FROM issues WHERE room_id = ? AND issue_id = ?", (room_id, iid)).fetchone()
-        if iss is None or iss["owner"] != seat:
-            raise MeetingError(ErrorCode.FORBIDDEN, "仅原提出者可确认关闭或保留该问题。", http_status=403)
-        new_state = IssueState.CONFIRMED_FIXED.value if payload["decision"] == "CLOSE" else IssueState.OPEN.value
-        conn.execute(
-            "UPDATE issues SET state = ?, updated_at = ? WHERE room_id = ? AND issue_id = ?",
-            (new_state, now, room_id, iid),
-        )
+        items = payload.get("resolutions") or [
+            {"issue_id": payload["issue_id"], "decision": payload["decision"], "reason": payload["reason"]}
+        ]
+        for item in items:
+            iid = item["issue_id"]
+            iss = conn.execute("SELECT * FROM issues WHERE room_id = ? AND issue_id = ?", (room_id, iid)).fetchone()
+            if iss is None or iss["owner"] != seat:
+                raise MeetingError(ErrorCode.FORBIDDEN, f"仅原提出者可确认关闭或保留问题 {iid}。", http_status=403)
+            new_state = IssueState.CONFIRMED_FIXED.value if item["decision"] == "CLOSE" else IssueState.OPEN.value
+            conn.execute(
+                "UPDATE issues SET state = ?, updated_at = ? WHERE room_id = ? AND issue_id = ?",
+                (new_state, now, room_id, iid),
+            )
         seq = append_event(
             conn,
             room_id=room_id,
@@ -340,7 +355,7 @@ def advance_discussion_in_tx(
                 stage_rev=new_stage,
                 kind=TaskKind.SYNTHESIZE,
                 prompt="请主持人综合全部意见及未决问题，形成候选方案版本（SYNTHESIZE）。",
-                meta={"open_issues": open_issues},
+                meta={"open_issue_ids": [i["issue_id"] for i in open_issues]},
             )
         return seq
 
@@ -382,7 +397,7 @@ def advance_discussion_in_tx(
                     "proposal_rev": new_prop_rev,
                     "digest": digest,
                     "vote_round": new_vote_round,
-                    "open_issues": open_issues,
+                    "open_issue_ids": [i["issue_id"] for i in open_issues],
                 },
             )
         return seq
@@ -506,8 +521,8 @@ def advance_discussion_in_tx(
                 assignee=room["host_seat"],
                 stage_rev=new_stage,
                 kind=TaskKind.SYNTHESIZE,
-                prompt="未达成全员 AGREE（或存在未关闭阻塞项），请主持人根据各席意见与条件修订候选方案。",
-                meta={"ballots": [dict(b) for b in ballots], "open_issues": open_issues},
+                prompt=f"未达成全员 AGREE（见事件 #{seq}），请主持人根据各席意见与条件修订候选方案。",
+                meta={"ballots_event_seq": seq, "open_issue_ids": [i["issue_id"] for i in open_issues]},
             )
         return seq
 

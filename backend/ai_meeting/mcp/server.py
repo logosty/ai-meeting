@@ -163,7 +163,7 @@ def build_mcp_server(service: Any) -> MCPServer:
         room_id: str,
         binding: str,
         wait_seconds: int | None = None,
-        cursor: int = 0,
+        cursor: int | None = None,
     ) -> dict[str, Any]:
         return await _guard(
             service.next_step(
@@ -254,14 +254,20 @@ def build_mcp_server(service: Any) -> MCPServer:
             )
         )
 
-    @mcp.tool(description="获取已生成的会议报告与事实摘要。")
+    @mcp.tool(description="获取已生成的会议报告（默认只返回 rendered_md，传 include_facts=True 可附带结构化 facts）。")
     async def meeting_report(
         room_id: str,
         binding: str,
         report_id: str | None = None,
+        include_facts: bool = False,
     ) -> dict[str, Any]:
         return await _guard(
-            service.get_report(room_id=room_id, binding=binding, report_id=report_id)
+            service.get_report(
+                room_id=room_id,
+                binding=binding,
+                report_id=report_id,
+                include_facts=include_facts,
+            )
         )
 
     @mcp.tool(description="主动退出会议并撤销当前参会凭据，非终态关键席离开将触发暂停。")
