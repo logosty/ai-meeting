@@ -1,0 +1,73 @@
+# AI Meeting · 本机多 IDE MCP 协作与代码审查协调服务
+
+AI Meeting 是一个运行在 macOS 单机上的本地协调服务（默认 `127.0.0.1:8765`），让 **Antigravity、TRAE CN、Kiro** 等多个 IDE 聊天会话通过 MCP 协议围绕同一议题进行**独立提案、交叉质疑、候选综合与表决**，或进行**绑定代码快照与真实测试证据的双人开发审查循环**。
+
+## 1. Mac 本地安装与启动
+
+### 环境要求
+- macOS（实测 macOS 26.6.2）
+- Python 3.12+ 与 `uv`
+- Node.js 20+（仅构建前端面板时需要）
+
+### 安装与构建
+
+```bash
+cd /path/to/ai-meeting
+uv sync --python 3.12 --extra dev
+cd frontend && npm install && npm run build && cd ..
+```
+
+### 启动与常用运维命令
+
+```bash
+# 前台启动（同时托管 MCP /mcp 与中文 Web 面板 http://127.0.0.1:8765）
+.venv/bin/ai-meeting start
+
+# 后台守护启动 / 查看状态 / 停止
+.venv/bin/ai-meeting start --daemon
+.venv/bin/ai-meeting status
+.venv/bin/ai-meeting stop
+
+# 查看或修改本机 Web 面板管理密码（默认 0827，登录 http://127.0.0.1:8765）
+.venv/bin/ai-meeting token
+
+# 运行环境与数据库自检（脱敏输出）
+.venv/bin/ai-meeting doctor
+
+# 备份与停服恢复
+.venv/bin/ai-meeting backup
+.venv/bin/ai-meeting restore ~/Library/Application\ Support/AI-Meeting/backups/ai-meeting-<时间戳>.db
+```
+
+## 2. 逐 IDE MCP 配置（只需配置一次）
+
+所有 IDE 共用同一个本地服务 `http://127.0.0.1:8765/mcp`（无需提供模型 API Key）：
+
+- **Antigravity**：合并 [configs/antigravity.mcp.json](configs/antigravity.mcp.json) 到 `~/.gemini/config/mcp_config.json`
+- **Trae CN**：合并 [configs/trae.mcp.json](configs/trae.mcp.json) 到 `~/Library/Application Support/Trae CN/User/mcp.json`
+- **Kiro**：合并 [configs/kiro.mcp.json](configs/kiro.mcp.json) 到 `~/.kiro/settings/mcp.json`
+- **Codex（可选）**：参考 [configs/codex.config.toml](configs/codex.config.toml)
+
+通用参会规则见 [prompts/universal-rules.md](prompts/universal-rules.md)。
+
+## 3. 实机开会话术示例
+
+1. **Antigravity（A 席 / 主持）**：
+   > 创建 1001 讨论会议，你是 A，等 B 和 C 加入后自动开始。讨论在线聊天系统如何维护用户在线状态。只讨论，不改代码。先独立提案，再互评，最后向我汇报。请遵循参会规则持续领取任务直到结束。
+2. **Trae CN（B 席 / 架构师）**：
+   > 加入 1001 的 B 席。作为服务端架构师独立提案并评估他人方案，持续领取任务直到结束。
+3. **Kiro（C 席 / 业务审查）**：
+   > 加入 1001 的 C 席。核对业务约束与验证成本，独立提案并参与表决直到结束。
+
+## 4. 代码审查演示仓库
+
+```bash
+.venv/bin/python scripts/demo_review_repo.py --path /tmp/ai-meeting-demo-repo
+```
+
+## 5. 文档与测试
+
+- 兼容性矩阵与实机复现步骤：[docs/compatibility.md](docs/compatibility.md)
+- 安全边界、B 席只读配置与运维手册：[docs/setup-and-operations.md](docs/setup-and-operations.md)
+- 完整测试报告：[docs/test-report.md](docs/test-report.md)
+- 运行全量测试：`.venv/bin/pytest -v`

@@ -1,0 +1,18 @@
+{
+  "demo-signin": {
+    "project_root": "/tmp/ai-meeting-demo-repo",
+    "developer_seat": "A",
+    "reviewer_seats": ["B"],
+    "arbiter_seat": null,
+    "allowed_paths": ["src/", "tests/"],
+    "required_checks": ["unit_tests"],
+    "checks": {
+      "unit_tests": {
+        "argv": ["pytest", "-q"],
+        "cwd": ".",
+        "env_allowlist": ["PATH", "HOME", "LANG", "LC_ALL"],
+        "timeout_sec": 60
+      }
+    }
+  }
+}

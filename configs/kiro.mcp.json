@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "ai-meeting": {
+      "url": "http://127.0.0.1:8765/mcp",
+      "disabled": false
+    },
+    "ai-meeting-stdio-fallback": {
+      "command": "/path/to/ai-meeting/.venv/bin/ai-meeting-stdio",
+      "args": [],
+      "env": {
+        "AI_MEETING_MCP_URL": "http://127.0.0.1:8765/mcp"
+      },
+      "disabled": true
+    }
+  }
+}
