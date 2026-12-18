@@ -3,8 +3,9 @@
 ## 1. 安装与首次启动
 
 ```bash
-cd /path/to/ai-meeting
-uv sync --python 3.12
+git clone https://github.com/logosty/ai-meeting.git
+cd ai-meeting
+uv sync --python 3.12 --extra dev
 cd frontend && npm install && npm run build && cd ..
 ```
 
@@ -18,7 +19,7 @@ cd frontend && npm install && npm run build && cd ..
 .venv/bin/ai-meeting start --daemon
 ```
 
-查看本机管理令牌（登录 `http://127.0.0.1:8765` Web 面板使用）：
+查看本机管理密码（默认 `0827`，登录 `http://127.0.0.1:8765` Web 面板使用）：
 
 ```bash
 .venv/bin/ai-meeting token
@@ -96,3 +97,30 @@ cd frontend && npm install && npm run build && cd ..
 rm -rf ~/Library/Application\ Support/AI-Meeting
 ```
 并从各 IDE 的 MCP 配置文件中移除 `"ai-meeting"` 条目即可。
+
+---
+
+## 5. 换设备与新机器迁移指南
+
+1. **旧设备导出数据（如无需保留历史会议可跳过）**：
+   ```bash
+   .venv/bin/ai-meeting backup --output ~/Desktop/ai-meeting-backup.db
+   ```
+   如需保留项目审查策略配置，可一并拷贝 `~/Library/Application Support/AI-Meeting/policies.json`（注意核对新机器上的 `project_root` 路径）。
+2. **新设备拉取代码并构建**：
+   - 安装前置环境：Python 3.12+、`uv`、Node.js 20+。
+   - 执行：
+     ```bash
+     git clone https://github.com/logosty/ai-meeting.git
+     cd ai-meeting
+     uv sync --python 3.12 --extra dev
+     cd frontend && npm install && npm run build && cd ..
+     ```
+3. **导入历史数据（可选）**：
+   ```bash
+   .venv/bin/ai-meeting restore ~/Desktop/ai-meeting-backup.db
+   ```
+4. **启动与配置验证**：
+   - 启动服务：`.venv/bin/ai-meeting start --daemon`
+   - 运行自检：`.venv/bin/ai-meeting doctor`（确认 `http_listening: true` 与迁移版本 `[1, 2]`）
+   - 按第 2 节为新机器上的 IDE 添加 `"ai-meeting"` MCP 配置；浏览器打开 `http://127.0.0.1:8765/` 使用默认密码 `0827`（或通过 `AI_MEETING_ADMIN_PASSWORD` 自定义）登录。

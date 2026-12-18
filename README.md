@@ -12,10 +12,31 @@ AI Meeting 是一个运行在 macOS 单机上的本地协调服务（默认 `127
 ### 安装与构建
 
 ```bash
-cd /path/to/ai-meeting
+git clone https://github.com/logosty/ai-meeting.git
+cd ai-meeting
 uv sync --python 3.12 --extra dev
 cd frontend && npm install && npm run build && cd ..
 ```
+
+### 换设备 / 新机器快速迁移
+
+1. 在新设备上安装 Python 3.12+、[`uv`](https://docs.astral.sh/uv/) 与 Node.js 20+。
+2. 克隆仓库并构建：
+   ```bash
+   git clone https://github.com/logosty/ai-meeting.git
+   cd ai-meeting
+   uv sync --python 3.12 --extra dev
+   cd frontend && npm install && npm run build && cd ..
+   ```
+3. 启动服务并做一次自检：
+   ```bash
+   .venv/bin/ai-meeting start --daemon
+   .venv/bin/ai-meeting doctor
+   ```
+4. 按第 2 节为新设备上的 Antigravity / Trae CN / Kiro 配置一次 `"ai-meeting": {"url": "http://127.0.0.1:8765/mcp"}`（Web 管理面板默认密码为 `0827`）。
+5. **（可选）迁移旧设备历史会议数据**：
+   - 旧设备执行：`.venv/bin/ai-meeting backup --output ~/Desktop/ai-meeting-backup.db`
+   - 拷贝到新设备后执行：`.venv/bin/ai-meeting stop && .venv/bin/ai-meeting restore ~/Desktop/ai-meeting-backup.db && .venv/bin/ai-meeting start --daemon`
 
 ### 启动与常用运维命令
 
