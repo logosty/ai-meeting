@@ -100,6 +100,7 @@ const sending = ref(false);
 const errorMsg = ref("");
 const showGuides = ref(false);
 const listEl = ref<HTMLElement | null>(null);
+const inputEl = ref<HTMLTextAreaElement | null>(null);
 const nowTs = ref(Date.now());
 let pollTimer: number | null = null;
 
@@ -487,6 +488,21 @@ function onNewChannelKeydown(e: KeyboardEvent) {
   }
 }
 
+function syncInputHeight() {
+  const el = inputEl.value;
+  if (!el) return;
+  if (!inputText.value) {
+    el.style.height = "";
+    el.style.overflowY = "hidden";
+    return;
+  }
+  el.style.height = "auto";
+  const maxH = parseFloat(window.getComputedStyle(el).maxHeight) || 200;
+  const nextH = Math.min(el.scrollHeight, maxH);
+  el.style.height = `${nextH}px`;
+  el.style.overflowY = el.scrollHeight > maxH ? "auto" : "hidden";
+}
+
 function onInputKeydown(e: KeyboardEvent) {
   if (e.isComposing) return;
   if (e.key === "Enter" && e.altKey) {
@@ -494,6 +510,10 @@ function onInputKeydown(e: KeyboardEvent) {
     sendMessage();
   }
 }
+
+watch(inputText, () => {
+  nextTick(syncInputHeight);
+});
 
 watch(
   () => props.refreshTick,
@@ -504,6 +524,8 @@ watch(
 );
 
 onMounted(async () => {
+  window.addEventListener("resize", syncInputHeight);
+  nextTick(syncInputHeight);
   await loadChannels();
   await loadState(true);
   // 定时刷新成员心跳秒数与进行中委派耗时（即使没有新消息也能及时更新）
@@ -515,6 +537,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener("resize", syncInputHeight);
   if (pollTimer) clearInterval(pollTimer);
 });
 </script>
@@ -815,11 +838,13 @@ onUnmounted(() => {
 
         <div class="row" style="gap: 8px; align-items: flex-end">
           <textarea
+            ref="inputEl"
             v-model="inputText"
-            rows="2"
+            rows="3"
+            class="chat-input"
             data-testid="chat-input"
             :placeholder="selectedThreadId ? '输入追问内容（Option/Alt+Enter 发送，Enter 换行）' : sendMode === 'chat' ? '公开聊天，@B 仅提醒 B，未点名时默认全体响应（Alt+Enter 发送）' : '输入任务内容，未指定参与者时默认全员参与（Alt+Enter 发送）'"
-            style="flex: 1; resize: vertical; min-height: 46px"
+            @input="syncInputHeight"
             @keydown="onInputKeydown"
           ></textarea>
           <button class="btn primary" data-testid="chat-send-btn" :disabled="sending || followupBlocked || !inputText.trim()" @click="sendMessage" style="height: 46px; padding: 0 18px">
@@ -845,3 +870,22 @@ onUnmounted(() => {
     </section>
   </div>
 </template>
+
+<style scoped>
+.chat-input {
+  flex: 1;
+  min-height: 76px;
+  max-height: min(220px, 30vh);
+  line-height: 1.5;
+  resize: none;
+  overflow-y: hidden;
+  box-sizing: border-box;
+}
+
+@media (max-height: 720px) {
+  .chat-input {
+    min-height: 58px;
+    max-height: min(140px, 24vh);
+  }
+}
+</style>
