@@ -80,7 +80,7 @@ async def test_chatroom_full_lifecycle_privacy_and_persistent_heartbeat(tmp_path
     assert len(json.dumps(idle, ensure_ascii=False).encode("utf-8")) < 220
 
     # 2. 用户派活：「你们审核一下 app/login.py 代码」-> 进入 INDEPENDENT
-    s1 = await svc.user_send(text="你们审核一下 app/login.py 代码")
+    s1 = await svc.user_send(text="你们审核一下 app/login.py 代码", mode="review")
     th1 = s1["thread"]["thread_id"]
     assert s1["thread"]["kind"] == "REVIEW"
     assert s1["thread"]["phase"] == "INDEPENDENT"
@@ -129,7 +129,7 @@ async def test_chatroom_full_lifecycle_privacy_and_persistent_heartbeat(tmp_path
     assert done_res["thread_done"] is True
 
     # 3. 同一批在线 AI 直接承接第二件事：「B 席位你作为主持人商量一个缓存方案出来」
-    s2 = await svc.user_send(text="B 席位你作为主持人商量一个缓存方案出来")
+    s2 = await svc.user_send(text="B 席位你作为主持人商量一个缓存方案出来", mode="discuss")
     assert s2["thread"]["kind"] == "DISCUSS"
     assert s2["thread"]["host_seat"] == "B"
     assert set(s2["thread"]["participants"]) == {"A", "B", "C"}
@@ -171,7 +171,7 @@ async def test_chatroom_mcp_tools_end_to_end(tmp_path: Path) -> None:
             resp = httpx.post(
                 f"{base_url}/api/v1/chat/channels/lobby/send",
                 headers={"Authorization": f"Bearer {admin_tok}"},
-                json={"text": "@A 简单问候一下"},
+                json={"text": "@A 简单问候一下", "mode": "qa"},
                 timeout=3.0,
             )
             assert resp.status_code == 200
@@ -276,3 +276,55 @@ async def test_latest_chat_page_and_read_only_status(tmp_path: Path) -> None:
     page = svc.get_channel_state(after_seq=-1, limit=250)["messages"]
     assert [m["content"] for m in page] == [str(i) for i in range(1, 251)]
     assert svc.get_channel_state(after_seq=page[-2]["seq"])["messages"] == page[-1:]
+
+
+@pytest.mark.asyncio
+async def test_free_chat_and_seat_delivery(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    a = (await svc.join_channel(seat="A"))["binding"]
+    b = (await svc.join_channel(seat="B"))["binding"]
+    assert (await svc.user_send(text="讨论交叉审核"))["thread"] is None
+    chat = await svc.user_send(text="@b 讨论审核", mode="auto")
+    assert chat["notified"] == ["B"] and chat["thread"] is None
+    assert not svc.get_channel_state()["threads"]
+    assert (await svc.wait_next(binding=b))["seq"] == chat["seq"]
+    note = await svc.contact_seat(binding=a, to_seat="B", content="补充背景")
+    msg = await svc.wait_next(binding=b, ack_seq=chat["seq"])
+    assert msg["seq"] == note["seq"] and msg["from"] == "A"
+    with pytest.raises(MeetingError):
+        await svc.contact_seat(binding=a, to_seat="A", content="循环")
+    with pytest.raises(MeetingError):
+        await svc.contact_seat(binding=a, to_seat="C", content="离线")
+    await svc.user_send(text="@A 分析", mode="qa")
+    parent = await svc.wait_next(binding=a)
+    job = await svc.contact_seat(binding=a, to_seat="B", content="核查", delegate=True)
+    with pytest.raises(MeetingError):
+        await svc.contact_seat(binding=b, to_seat="A", content="回派", delegate=True)
+    # 即使未确认刚收到的提醒，也能领取后续任务。
+    task = await svc.wait_next(binding=b)
+    assert task["kind"] == "DELEGATE" and task["thread_id"] == job["thread_id"]
+    args = dict(binding=b, thread_id=job["thread_id"], task_id=task["task_id"], content="核查完毕")
+    receipt = await svc.submit_reply(**args)
+    assert receipt["thread_done"] and await svc.submit_reply(**args) == receipt
+    result = await svc.wait_next(binding=a, skip_task_id=parent["task_id"])
+    assert result["type"] == "RESULT" and result["content"] == "核查完毕"
+    a = (await svc.join_channel(seat="A"))["binding"]
+    assert await svc.wait_next(binding=a) == result
+    assert (await svc.wait_next(binding=a, ack_seq=result["seq"]))["task_id"] == parent["task_id"]
+
+
+@pytest.mark.asyncio
+async def test_optional_cross_review(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    a = (await svc.join_channel(seat="A"))["binding"]
+    b = (await svc.join_channel(seat="B"))["binding"]
+    assert parse_user_intent("@a 审核", ["A", "B"], explicit_mode="review").participants == ["A"]
+    await svc.user_send(text="方案", mode="discuss", cross_review=False, host_seat="A")
+    for binding in (a, b):
+        task = await svc.wait_next(binding=binding)
+        await svc.submit_reply(
+            binding=binding, thread_id=task["thread_id"], task_id=task["task_id"], content="建议",
+        )
+    assert (await svc.wait_next(binding=a))["phase"] == "SYNTHESIZING"

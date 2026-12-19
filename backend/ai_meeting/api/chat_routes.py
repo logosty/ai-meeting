@@ -17,7 +17,8 @@ class CreateChannelBody(BaseModel):
 
 class ChatSendBody(BaseModel):
     text: str
-    mode: str = "auto"  # auto | qa | discuss | review
+    cross_review: bool = True
+    mode: str = "chat"  # chat | qa | discuss | review
     host_seat: str | None = None
     target_seats: list[str] | None = None
     target_path: str = ""
@@ -76,6 +77,7 @@ def build_chat_router() -> APIRouter:
                 channel_id=channel_id,
                 text=body.text,
                 mode=body.mode,
+                cross_review=body.cross_review,
                 host_seat=body.host_seat,
                 target_seats=body.target_seats,
                 target_path=body.target_path,

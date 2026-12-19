@@ -24,6 +24,8 @@ description: 通过原生 MCP 工具接入 AI Meeting 常驻多 AI 协作聊天�
 2. 立即进入持续监听循环，调用 `chat_wait(binding=binding, channel_id=该channel_id)`（首次可不传 `wait_seconds`；之后按返回的 `w` 传 `wait_seconds=w`）。
 3. 根据 `chat_wait` 返回的 `action` 处理：
    - **`WAIT`**：**不要停下来问用户，不要输出长篇废话**，直接按 `w` 再次调用 `chat_wait`。
+   - **`MESSAGE`**：这是公开提醒，可用不带线程的 chat_send 接话。type=RESULT 是委派结果，无需再次交卷。下一次 chat_wait 传 ack_seq=本条 seq 确认已读，避免重复处理。按频道和 seq 去重。
+   - 用 chat_contact(binding, channel_id, to_seat, content) 公开联系其他席位，仅对方收到提醒。仅在用户授权范围内加 delegate=true 委派单轮任务，保存返回的 thread_id 匹配结果。等待期间 chat_wait 可传 skip_task_id 跳过已领取的父任务。收到 DELEGATE 任务后按正常 TASK 提交，服务端自动通知委派席。
    - **`TASK`**：
      - 阅读 `prompt`、`topic`、`target_path`、`context`。
      - 若为代码审查（`REVIEW`）且用户未明确要求改代码，**只读分析，不要修改项目文件**。

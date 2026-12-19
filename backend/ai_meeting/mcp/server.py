@@ -334,19 +334,23 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
         @mcp.tool(
             description=(
                 "常驻聊天室心跳长轮询。无任务时返回超精简 WAIT（包含建议等待秒数 w）；"
-                "收到 WAIT 时请直接继续调用 chat_wait(wait_seconds=w) 不要停下来询问用户，直到收到 TASK 或 HOLD。"
+                "收到 WAIT 时请直接继续调用 chat_wait(wait_seconds=w) 不要停下来询问用户，收到 MESSAGE 可直接聊天，下一次 chat_wait 传 ack_seq=消息序号，收到 RESULT 无需再次交卷。"
             )
         )
         async def chat_wait(
             binding: str,
             channel_id: str = "lobby",
             wait_seconds: int | None = None,
+            ack_seq: int | None = None,
+            skip_task_id: str | None = None,
         ) -> dict[str, Any]:
             return await _guard(
                 chat_service.wait_next(
                     channel_id=channel_id,
                     binding=binding,
                     wait_seconds=wait_seconds,
+                    ack_seq=ack_seq,
+                    skip_task_id=skip_task_id,
                 )
             )
 
@@ -376,6 +380,17 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
                     conclusion=conclusion,
                 )
             )
+
+        @mcp.tool(description=(
+            "向同房间另一席公开发消息，仅提醒对方。delegate=True 委派单轮任务，"
+            "对方提交后 chat_wait 自动收到 RESULT 消息。委派不会代替你提交当前任务。"
+        ))
+        async def chat_contact(
+            binding: str, to_seat: str, content: str, channel_id: str = "lobby", delegate: bool = False,
+        ) -> dict[str, Any]:
+            return await _guard(chat_service.contact_seat(
+                binding=binding, channel_id=channel_id, to_seat=to_seat, content=content, delegate=delegate,
+            ))
 
         @mcp.tool(description="查看常驻聊天室当前在线席位与进行中的子任务线程。")
         async def chat_status(channel_id: str = "lobby") -> dict[str, Any]:

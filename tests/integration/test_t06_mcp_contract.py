@@ -85,15 +85,16 @@ async def test_t06_13_tools_contract_shared_connection_and_cli(tmp_path) -> None
                 "meeting_leave",
                 "meeting_ack_end",
             }
-            expected_chat_5 = {
+            expected_chat_tools = {
                 "chat_join",
                 "chat_wait",
                 "chat_send",
+                "chat_contact",
                 "chat_status",
                 "chat_leave",
             }
             assert expected_13.issubset(tools)
-            assert expected_chat_5.issubset(tools)
+            assert expected_chat_tools.issubset(tools)
 
             # 2. 创建与加入（独立连接）
             ca = _parse(

@@ -39,7 +39,7 @@ interface ThreadTask {
 
 interface ChatThread {
   thread_id: string;
-  kind: "QA" | "DISCUSS" | "REVIEW";
+  kind: "DELEGATE" | "QA" | "DISCUSS" | "REVIEW";
   topic: string;
   target_path: string;
   host_seat: string | null;
@@ -90,7 +90,9 @@ const messages = ref<ChatMessage[]>([]);
 const selectedThreadId = ref<string | null>(null);
 
 const inputText = ref("");
-const sendMode = ref<"auto" | "qa" | "discuss" | "review">("auto");
+const supportsFreeChat = ref(false);
+const crossReview = ref(true);
+const sendMode = ref<"chat" | "qa" | "discuss" | "review">("chat");
 const hostSeat = ref("");
 const targetSeats = ref<string[]>([]);
 const targetPath = ref("");
@@ -112,7 +114,7 @@ const onlineCount = computed(
 
 const missingGuides = computed(() => {
   const joinedSeats = new Set(members.value.map((m) => m.seat.toUpperCase()));
-  return joinGuides.value.filter((g) => !joinedSeats.has(g.seat.toUpperCase()) && g.seat !== "D");
+  return joinGuides.value.filter((g) => !joinedSeats.has(g.seat.toUpperCase()));
 });
 
 const displayedGuides = computed(() => {
@@ -137,7 +139,8 @@ const statusLabel: Record<string, string> = {
 };
 
 const kindLabel: Record<string, string> = {
-  QA: "自由问答",
+  DELEGATE: "席位委派",
+  QA: "单轮问答",
   DISCUSS: "方案讨论",
   REVIEW: "独立审查",
 };
@@ -170,7 +173,7 @@ function renderMd(txt: string): string {
   return renderSafeMarkdown(txt);
 }
 
-function fillExample(mode: "auto" | "qa" | "discuss" | "review", text: string) {
+function fillExample(mode: "chat" | "qa" | "discuss" | "review", text: string) {
   sendMode.value = mode;
   inputText.value = text;
 }
@@ -201,6 +204,7 @@ async function loadChannels() {
 async function selectChannel(cid: string) {
   if (channelId.value === cid && !selectedThreadId.value) return;
   channelId.value = cid;
+  sendMode.value = "chat";
   selectedThreadId.value = null;
   targetSeats.value = [];
   errorMsg.value = "";
@@ -256,6 +260,7 @@ async function loadState(autoScroll = false) {
   try {
     const prevSeq = messages.value[messages.value.length - 1]?.seq ?? 0;
     const data = await props.api<{
+      supports_free_chat?: boolean;
       channel: { channel_id: string; name: string };
       members: ChatMember[];
       join_guides: JoinGuide[];
@@ -266,6 +271,7 @@ async function loadState(autoScroll = false) {
     if (data.channel?.name) {
       currentChannelName.value = data.channel.name;
     }
+    supportsFreeChat.value = data.supports_free_chat === true;
     members.value = data.members;
     joinGuides.value = data.join_guides;
     threads.value = data.threads;
@@ -283,6 +289,10 @@ async function loadState(autoScroll = false) {
 async function sendMessage() {
   const txt = inputText.value.trim();
   if (!txt || sending.value || followupBlocked.value) return;
+  if (!selectedThreadId.value && !supportsFreeChat.value && sendMode.value !== "qa") {
+    errorMsg.value = "当前后端尚未支持自由聊天和新派单规则，请重启 AI Meeting 服务后刷新。";
+    return;
+  }
   errorMsg.value = "";
   sending.value = true;
   try {
@@ -300,13 +310,17 @@ async function sendMessage() {
         body: JSON.stringify({
           text: txt,
           mode: sendMode.value,
-          host_seat: hostSeat.value || null,
+          cross_review: crossReview.value,
+          host_seat: ["review", "discuss"].includes(sendMode.value) ? hostSeat.value || null : null,
           target_seats: targetSeats.value.length ? targetSeats.value : null,
           target_path: targetPath.value.trim(),
         }),
       });
     }
     inputText.value = "";
+    sendMode.value = "chat";
+    targetSeats.value = [];
+    hostSeat.value = "";
     targetPath.value = "";
     await loadState(true);
   } catch (e: any) {
@@ -513,7 +527,7 @@ onUnmounted(() => {
             回主群聊
           </button>
         </div>
-        <div v-if="!threads.length" class="muted" style="font-size: 12px">暂无任务，在右侧输入框发话即可自动发起。</div>
+        <div v-if="!threads.length" class="muted" style="font-size: 12px">暂无任务。选择单轮问答、讨论方案或独立审查即可发起。</div>
         <div style="max-height: 280px; overflow-y: auto">
           <div
             v-for="th in threads"
@@ -541,7 +555,7 @@ onUnmounted(() => {
             </div>
             <div class="muted" style="font-size: 11px; margin-top: 2px">
               参与: {{ th.participants.join("/") }}
-              <span v-if="th.host_seat && th.kind !== 'QA'"> ｜ 主持: {{ th.host_seat }}</span>
+              <span v-if="th.host_seat && th.kind !== 'QA'"> ｜ {{ th.kind === "DELEGATE" ? "委派人" : "主持" }} {{ th.host_seat }}</span>
             </div>
           </div>
         </div>
@@ -559,7 +573,7 @@ onUnmounted(() => {
             {{
               selectedThreadId
                 ? "仅已完成的任务可追问。点左侧「回主群聊」可发起新任务。"
-                : "你发话派活 → AI 各自独立完成并讨论收敛 → 结论发回群聊 → 自动回到待命状态。"
+                : "自由聊天不会发起任务。@ 席位可提醒对方，消息在群内公开。"
             }}
           </div>
         </div>
@@ -587,7 +601,7 @@ onUnmounted(() => {
             {{ msg.content }}
           </div>
           <div v-else-if="msg.sender_type === 'USER'" class="msg-bubble user">
-            <div class="msg-meta">我 · {{ formatTime(msg.created_at) }}</div>
+            <div class="msg-meta">我 <span v-if="!msg.thread_id && msg.target_seats.length">→ {{ msg.target_seats.join("、") }}</span> · {{ formatTime(msg.created_at) }}</div>
             <div style="white-space: pre-wrap">{{ msg.content }}</div>
           </div>
           <div v-else class="msg-bubble ai" :class="{ conclusion: msg.msg_type === 'CONCLUSION', private: msg.visibility === 'PRIVATE' }">
@@ -595,6 +609,9 @@ onUnmounted(() => {
               <div class="row" style="gap: 6px">
                 <span class="badge">{{ msg.sender_seat }}</span>
                 <strong style="font-size: 13px">{{ msg.sender_name || msg.sender_seat }}</strong>
+                <span v-if="msg.target_seats.length" class="badge">
+                  {{ msg.msg_type === 'DELEGATE' ? '委派' : msg.msg_type === 'RESULT' ? '交付' : '提醒' }} → {{ msg.target_seats.join("、") }}
+                </span>
                 <span v-if="msg.msg_type === 'CONCLUSION'" class="badge ok">最终结论</span>
                 <span v-else-if="msg.msg_type === 'REVIEW_FINDING'" class="badge warn">独立审查</span>
                 <span v-else-if="msg.visibility === 'PRIVATE'" class="badge">待揭晓</span>
@@ -619,11 +636,14 @@ onUnmounted(() => {
       <!-- 底部总控输入栏（自然语言 + 快捷模式双模式） -->
       <div class="chat-composer">
         <div v-if="!selectedThreadId" class="row" style="margin-bottom: 8px; gap: 6px">
-          <button class="filter-pill" :class="{ active: sendMode === 'auto' }" @click="sendMode = 'auto'">自动识别</button>
-          <button class="filter-pill" :class="{ active: sendMode === 'qa' }" @click="sendMode = 'qa'">自由问答</button>
+          <button class="filter-pill" :class="{ active: sendMode === 'chat' }" @click="sendMode = 'chat'">自由聊天</button>
+          <button class="filter-pill" :class="{ active: sendMode === 'qa' }" @click="sendMode = 'qa'">单轮问答</button>
           <button class="filter-pill" :class="{ active: sendMode === 'discuss' }" @click="sendMode = 'discuss'">讨论方案</button>
           <button class="filter-pill" :class="{ active: sendMode === 'review' }" @click="sendMode = 'review'">独立审查</button>
 
+          <label v-if="sendMode === 'discuss' || sendMode === 'review'" title="取消勾选后，独立意见收齐即由主持人总结">
+            <input type="checkbox" v-model="crossReview" style="width: auto" /> 交叉讨论
+          </label>
           <select
             v-if="sendMode === 'discuss' || sendMode === 'review'"
             v-model="hostSeat"
@@ -641,7 +661,7 @@ onUnmounted(() => {
           />
 
           <span v-if="targetSeats.length" class="badge" style="cursor: pointer" @click="targetSeats = []">
-            仅发给: {{ targetSeats.join(", ") }} ×
+            {{ sendMode === "chat" ? "提醒" : "参与" }} {{ targetSeats.join(", ") }} ×
           </span>
         </div>
 
@@ -650,12 +670,12 @@ onUnmounted(() => {
             v-model="inputText"
             rows="2"
             data-testid="chat-input"
-            :placeholder="selectedThreadId ? '输入追问内容（Option/Alt+Enter 发送，Enter 换行）' : '发话推动进展：例如「你们审核一下 xxx 代码」或「A 你作为主持人商量一个 xxx 方案出来」（Option/Alt+Enter 发送）'"
+            :placeholder="selectedThreadId ? '输入追问内容（Option/Alt+Enter 发送，Enter 换行）' : sendMode === 'chat' ? '公开聊天，@B 提醒 B，未点名时仅发到群里（Alt+Enter 发送）' : '输入任务内容，未指定参与者时默认全员参与（Alt+Enter 发送）'"
             style="flex: 1; resize: vertical; min-height: 46px"
             @keydown="onInputKeydown"
           ></textarea>
           <button class="btn primary" data-testid="chat-send-btn" :disabled="sending || followupBlocked || !inputText.trim()" @click="sendMessage" style="height: 46px; padding: 0 18px">
-            {{ sending ? "发送中..." : "发送" }}
+            {{ sending ? "发送中..." : selectedThreadId ? "追问" : sendMode === "chat" ? "发送" : "发起任务" }}
           </button>
         </div>
 
