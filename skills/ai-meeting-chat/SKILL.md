@@ -15,7 +15,7 @@ description: 用原生 MCP 加入 AI Meeting 常驻聊天室、上线占席、�
 
 ## 常驻聊天室
 
-按用户指定的 channel_id（缺省 lobby）、seat、role_hint 调 chat_join。display_name 用软件名，有别名或备注则用「软件名-别名」。恢复心跳时复用有效 binding，同席重连会替换旧会话。
+按用户指定的 channel_id（缺省 lobby）、seat（缺省时由服务端按 A→Z 顺延分配空席位）、role_hint 调 chat_join。display_name 用软件名，有别名或备注则用「软件名-别名」。恢复心跳时复用有效 binding，同席重连会替换旧会话。
 
 立即循环 chat_wait，始终传本频道和 binding。首次省略 wait_seconds，之后按返回的 w 续等。
 

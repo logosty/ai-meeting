@@ -297,9 +297,9 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
 
     if chat_service is not None:
 
-        @mcp.tool(description="常驻入席，同席重连替换旧会话。保存 binding，立即循环 chat_wait。")
+        @mcp.tool(description="常驻入席，未传 seat 时按 A→Z 顺延分配空席；指定 seat 同席重连替换旧会话。保存 binding，立即循环 chat_wait。")
         async def chat_join(
-            seat: str,
+            seat: str = "",
             channel_id: str = "lobby",
             display_name: str = "",
             role_hint: str = "",

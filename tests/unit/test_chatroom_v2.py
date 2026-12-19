@@ -496,3 +496,41 @@ async def test_repeated_topic_followup_survives_context_window(tmp_path: Path) -
             assert task["context"][-1]["text"] == topic
         await svc.submit_reply(binding=binding, thread_id=tid, task_id=task["task_id"], content=f"核对 {i}")
         await svc.thread_followup(thread_id=tid, text=topic)
+
+
+@pytest.mark.asyncio
+async def test_join_channel_auto_assigns_seats_atomically(tmp_path: Path) -> None:
+    """未传 seat 时按 A→Z 顺延分配空席，离席后可复用空位，并发调用不撞席，满 26 席报冲突。"""
+    import asyncio
+    import string
+    from ai_meeting.domain.enums import ErrorCode
+    from ai_meeting.domain.errors import MeetingError
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+
+    first = await svc.join_channel(channel_id="103", display_name="Client1")
+    second = await svc.join_channel(channel_id="103", seat="   ", display_name="Client2")
+    assert first["seat"] == "A"
+    assert second["seat"] == "B"
+
+    # A 席离开后，下次自动分配应补回 A 席；再下次顺延到 C 席
+    await svc.leave_channel(channel_id="103", binding=first["binding"])
+    refill = await svc.join_channel(channel_id="103")
+    third = await svc.join_channel(channel_id="103")
+    assert refill["seat"] == "A" and refill["display_name"] == "A席"
+    assert third["seat"] == "C" and third["display_name"] == "C席"
+
+    # 并发无 seat 加入应分配互不冲突的连续席位
+    concurrent = await asyncio.gather(
+        *(svc.join_channel(channel_id="103", display_name=f"P{i}") for i in range(4))
+    )
+    assert sorted(r["seat"] for r in concurrent) == ["D", "E", "F", "G"]
+
+    # 填满剩余 A–Z 席位后，继续缺省加入应返回 REQUEST_CONFLICT
+    for _ in range(len(string.ascii_uppercase) - 7):
+        await svc.join_channel(channel_id="103")
+    with pytest.raises(MeetingError) as exc:
+        await svc.join_channel(channel_id="103")
+    assert exc.value.code == ErrorCode.REQUEST_CONFLICT
+

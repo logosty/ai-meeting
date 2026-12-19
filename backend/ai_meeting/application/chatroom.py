@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import string
 import time
 import uuid
 from dataclasses import dataclass
@@ -580,20 +581,36 @@ class ChatRoomService:
 
     # ---------------- MCP 端工具方法 ----------------
 
+    @staticmethod
+    def _allocate_seat_in_tx(conn: sqlite3.Connection, channel_id: str) -> str:
+        """在写事务内按 A-Z 顺序分配首个未占用席位，避免并发撞席。"""
+        occupied = {
+            r["seat"].strip().upper()
+            for r in conn.execute(
+                "SELECT seat FROM chat_members WHERE channel_id = ? AND left_at IS NULL",
+                (channel_id,),
+            ).fetchall()
+        }
+        for seat in string.ascii_uppercase:
+            if seat not in occupied:
+                return seat
+        raise MeetingError(
+            ErrorCode.REQUEST_CONFLICT,
+            "当前聊天室 A-Z 席位已全部占满，请指定席位名或移除离线成员。",
+            http_status=409,
+        )
+
     async def join_channel(
         self,
         *,
-        seat: str,
+        seat: str = "",
         channel_id: str = DEFAULT_CHANNEL_ID,
         display_name: str = "",
         role_hint: str = "",
         adapter_type: str = "mcp",
     ) -> dict[str, Any]:
-        """连入常驻聊天室并获取专属 binding（同一席位重连时自动替换旧会话）。"""
-        norm_seat = seat.strip().upper()
-        if not norm_seat:
-            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "席位不能为空。", http_status=400)
-        name = display_name.strip() or f"{norm_seat}席"
+        """连入常驻聊天室并获取专属 binding（未传 seat 时按 A-Z 自动分配空席；指定 seat 同席重连时替换旧会话）。"""
+        requested_seat = (seat or "").strip().upper()
         now = self.clock.now().isoformat()
         binding = generate_binding()
         b_hash = hash_secret(binding)
@@ -601,6 +618,8 @@ class ChatRoomService:
 
         with self.db.write() as conn:
             self._ensure_channel_in_tx(conn, channel_id)
+            norm_seat = requested_seat or self._allocate_seat_in_tx(conn, channel_id)
+            name = display_name.strip() or f"{norm_seat}席"
             # 替换同席位旧会话并收集旧 member_id 以立即释放其内存租约。
             replaced_ids = [
                 r["member_id"]
