@@ -103,6 +103,16 @@ const creatingChannel = ref(false);
 const members = ref<ChatMember[]>([]);
 const removedSeats = ref<RemovedSeat[]>([]);
 const freeDiscussion = ref(false);
+const freeDiscussionUsed = ref<number | null>(null);
+const freeDiscussionLimit = ref<number | null>(null);
+const LIMIT_DEFAULT = 30;
+const LIMIT_MIN = 1;
+const LIMIT_MAX = 200;
+const freeDiscussionLimitDraft = ref(String(LIMIT_DEFAULT));
+const editingFreeDiscussionLimit = ref(false);
+const savingFreeDiscussionLimit = ref(false);
+const limitNotice = ref("");
+let limitNoticeTimer: number | null = null;
 const togglingFreeDiscussion = ref(false);
 const reinvitingSeat = ref("");
 const inviteFallback = ref<{ seat: string; prompt: string } | null>(null);
@@ -497,6 +507,13 @@ const displayedGuides = computed(() => {
   return showGuides.value ? joinGuides.value : missingGuides.value;
 });
 
+const freeDiscussionQuotaLabel = computed(() => {
+  const limit = freeDiscussionLimit.value;
+  if (limit === null) return "";
+  const used = freeDiscussionUsed.value ?? 0;
+  return used >= limit ? `已达上限 ${used}/${limit}` : `本轮 AI 互见 ${used}/${limit}`;
+});
+
 const headerTitle = computed(() => {
   if (selectedThreadId.value) return "任务线程对话（追问模式）";
   const cid = channelId.value;
@@ -707,6 +724,16 @@ async function selectChannel(cid: string) {
   hostSeat.value = "";
   removedSeats.value = [];
   freeDiscussion.value = false;
+  freeDiscussionUsed.value = null;
+  freeDiscussionLimit.value = null;
+  freeDiscussionLimitDraft.value = String(LIMIT_DEFAULT);
+  editingFreeDiscussionLimit.value = false;
+  savingFreeDiscussionLimit.value = false;
+  limitNotice.value = "";
+  if (limitNoticeTimer) {
+    window.clearTimeout(limitNoticeTimer);
+    limitNoticeTimer = null;
+  }
   togglingFreeDiscussion.value = false;
   reinvitingSeat.value = "";
   inviteFallback.value = null;
@@ -767,6 +794,8 @@ async function loadState(autoScroll = false) {
     const data = await props.api<{
       supports_free_chat?: boolean;
       free_discussion?: boolean;
+      free_discussion_used?: number;
+      free_discussion_limit?: number;
       channel: { channel_id: string; name: string };
       config?: { max_wait_seconds?: number };
       members: ChatMember[];
@@ -785,6 +814,20 @@ async function loadState(autoScroll = false) {
     maxWaitSeconds.value = typeof mw === "number" && Number.isFinite(mw) && mw > 0 ? mw : null;
     supportsFreeChat.value = data.supports_free_chat === true;
     freeDiscussion.value = data.free_discussion === true;
+    const limitBeforeSync = freeDiscussionLimit.value ?? LIMIT_DEFAULT;
+    const shouldSyncLimitDraft =
+      !editingFreeDiscussionLimit.value && freeDiscussionLimitDraft.value.trim() === String(limitBeforeSync);
+    const fdUsedRaw = data.free_discussion_used;
+    if (typeof fdUsedRaw === "number" && Number.isFinite(fdUsedRaw) && fdUsedRaw >= 0) {
+      freeDiscussionUsed.value = Math.floor(fdUsedRaw);
+    }
+    const fdLimitRaw = data.free_discussion_limit;
+    if (typeof fdLimitRaw === "number" && Number.isFinite(fdLimitRaw) && fdLimitRaw > 0) {
+      freeDiscussionLimit.value = Math.floor(fdLimitRaw);
+    }
+    if (shouldSyncLimitDraft) {
+      freeDiscussionLimitDraft.value = String(freeDiscussionLimit.value ?? LIMIT_DEFAULT);
+    }
     members.value = data.members;
     removedSeats.value = Array.isArray(data.removed_seats) ? data.removed_seats : [];
     defaultJoinPrompt.value = data.default_join_prompt || "";
@@ -921,6 +964,60 @@ async function toggleFreeDiscussion() {
   }
 }
 
+function showLimitNotice(msg: string) {
+  limitNotice.value = msg;
+  if (limitNoticeTimer) window.clearTimeout(limitNoticeTimer);
+  limitNoticeTimer = window.setTimeout(() => {
+    limitNotice.value = "";
+    limitNoticeTimer = null;
+  }, 2500);
+}
+
+async function saveFreeDiscussionLimit() {
+  if (savingFreeDiscussionLimit.value) return;
+  const raw = freeDiscussionLimitDraft.value.trim();
+  if (!/^\d+$/.test(raw)) {
+    errorMsg.value = `广播上限需为 ${LIMIT_MIN}~${LIMIT_MAX} 的整数。`;
+    return;
+  }
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < LIMIT_MIN || num > LIMIT_MAX) {
+    errorMsg.value = `广播上限需为 ${LIMIT_MIN}~${LIMIT_MAX} 的整数。`;
+    return;
+  }
+  const channel = channelId.value;
+  savingFreeDiscussionLimit.value = true;
+  errorMsg.value = "";
+  try {
+    const res = await props.api<{ free_discussion_limit?: number }>(
+      `/api/v1/chat/channels/${encodeURIComponent(channel)}/free-discussion`,
+      { method: "PUT", body: JSON.stringify({ limit: num }) }
+    );
+    if (channel !== channelId.value) return;
+    const saved =
+      typeof res?.free_discussion_limit === "number" && Number.isFinite(res.free_discussion_limit)
+        ? Math.floor(res.free_discussion_limit)
+        : num;
+    freeDiscussionLimit.value = saved;
+    freeDiscussionLimitDraft.value = String(saved);
+    showLimitNotice(`已保存广播上限：${saved} 条`);
+    await loadState(false);
+  } catch (e: any) {
+    if (channel === channelId.value) errorMsg.value = e.message || "保存广播上限失败";
+  } finally {
+    if (channel === channelId.value) savingFreeDiscussionLimit.value = false;
+  }
+}
+
+function confirmReinviteProtected(seat: string, displayName?: string) {
+  const name = displayName ? `（${displayName}）` : "";
+  props.askConfirm(
+    `确认生成 ${seat} 席换席邀请？`,
+    `将轮换该席位旧的邀请码，旧指令立即失效；新指令入席后会替换当前在线会话${name}。`,
+    () => reinviteSeat(seat)
+  );
+}
+
 async function reinviteSeat(seat: string) {
   if (reinvitingSeat.value) return;
   const channel = channelId.value;
@@ -1024,6 +1121,7 @@ onUnmounted(() => {
   window.removeEventListener("resize", syncInputHeight);
   window.removeEventListener("keydown", onWindowKeydown);
   if (pollTimer) clearInterval(pollTimer);
+  if (limitNoticeTimer) clearTimeout(limitNoticeTimer);
 });
 </script>
 
@@ -1140,7 +1238,7 @@ onUnmounted(() => {
                 v-if="m.protected"
                 class="badge ok"
                 style="font-size: 10px; padding: 1px 6px"
-                title="该席位经手动重新邀请恢复，旧上线指令无法挤占；主动换席需再次点击「重新邀请（换席）」"
+                title="该席位经手动重新邀请恢复，旧上线指令无法挤占；主动换席需点击「换席邀请」"
               >
                 {{ m.invite_pending ? "受保护·已邀换席" : "受保护席位" }}
               </span>
@@ -1191,9 +1289,9 @@ onUnmounted(() => {
               :disabled="reinvitingSeat === m.seat"
               :data-testid="`member-reinvite-btn-${m.seat}`"
               :title="m.invite_pending ? '重新生成并复制换席指令，旧邀请码会被轮换' : '生成并复制带一次性授权的换席指令，用于主动替换当前受保护会话'"
-              @click="reinviteSeat(m.seat)"
+              @click="confirmReinviteProtected(m.seat, m.display_name)"
             >
-              {{ reinvitingSeat === m.seat ? "生成中..." : "重新邀请（换席）" }}
+              {{ reinvitingSeat === m.seat ? "生成中..." : "换席邀请" }}
             </button>
             <button
               class="btn"
@@ -1287,9 +1385,9 @@ onUnmounted(() => {
                   style="padding: 2px 8px; font-size: 11px"
                   :disabled="reinvitingSeat === g.seat"
                   :data-testid="`guide-reinvite-btn-${g.seat}`"
-                  @click="reinviteSeat(g.seat)"
+                  @click="g.protected && !g.removed ? confirmReinviteProtected(g.seat) : reinviteSeat(g.seat)"
                 >
-                  {{ reinvitingSeat === g.seat ? "生成中..." : "重新邀请" }}
+                  {{ reinvitingSeat === g.seat ? "生成中..." : g.protected && !g.removed ? "换席邀请" : "重新邀请" }}
                 </button>
                 <button v-else class="btn" style="padding: 2px 8px; font-size: 11px" @click="copyText(g.prompt, `${g.seat} 席上线指令`)">
                   复制上线指令
@@ -1410,12 +1508,49 @@ onUnmounted(() => {
                 @change="toggleFreeDiscussion"
               />
               <strong>自由讨论（AI 互见）：{{ freeDiscussion ? "已开启" : "已关闭" }}</strong>
+              <span class="badge" data-testid="free-discussion-scope-tag" style="font-size: 10px; padding: 1px 6px">频道级</span>
             </label>
+            <span
+              v-if="freeDiscussionQuotaLabel"
+              class="badge"
+              :class="freeDiscussionLimit !== null && (freeDiscussionUsed ?? 0) >= freeDiscussionLimit ? 'warn' : 'ok'"
+              data-testid="free-discussion-quota"
+              style="font-size: 10px; padding: 1px 6px"
+            >
+              {{ freeDiscussionQuotaLabel }}
+            </span>
+            <span class="row" style="gap: 4px; align-items: center; flex-shrink: 0">
+              <label class="muted" style="font-size: 11px" for="free-discussion-limit-input">广播上限</label>
+              <input
+                id="free-discussion-limit-input"
+                type="number"
+                min="1"
+                max="200"
+                step="1"
+                v-model="freeDiscussionLimitDraft"
+                data-testid="free-discussion-limit-input"
+                :disabled="savingFreeDiscussionLimit"
+                style="width: 64px; padding: 2px 6px; font-size: 11px"
+                title="频道级自由讨论每次用户群聊后的 AI 广播上限（1~200）"
+                @focus="editingFreeDiscussionLimit = true"
+                @blur="editingFreeDiscussionLimit = false"
+                @keydown.enter.prevent="saveFreeDiscussionLimit"
+              />
+              <button
+                class="btn"
+                style="padding: 2px 8px; font-size: 11px"
+                data-testid="free-discussion-limit-save"
+                :disabled="savingFreeDiscussionLimit"
+                @click="saveFreeDiscussionLimit"
+              >
+                {{ savingFreeDiscussionLimit ? "保存中..." : "保存" }}
+              </button>
+            </span>
             <span class="muted" data-testid="free-discussion-hint" style="font-size: 11px">
               {{
                 freeDiscussion
-                  ? "互见范围：同频道在线 AI 席位互见群聊发言（任务线程消息不互见）；每次用户群聊后最多 12 条 AI 广播。"
-                  : "默认关闭，AI 之间互不可见；开启后互见范围：同频道在线 AI 席位互见群聊发言（任务线程消息不互见），每次用户群聊后最多 12 条 AI 广播。"
+                  ? `互见范围：同频道在线 AI 席位互见群聊发言（任务线程消息不互见）；每次用户群聊后最多 ${freeDiscussionLimit ?? 30} 条 AI 广播，每发一条用户群聊自动重置额度，无新信息请精简发言。`
+                  : `默认关闭，AI 之间互不可见；开启后互见范围：同频道在线 AI 席位互见群聊发言（任务线程消息不互见），每次用户群聊后最多 ${freeDiscussionLimit ?? 30} 条 AI 广播，每发一条用户群聊自动重置额度，无新信息请精简发言。`
               }}
             </span>
           </div>
@@ -1467,6 +1602,14 @@ onUnmounted(() => {
                 <span v-if="msg.msg_type === 'CONCLUSION'" class="badge ok">最终结论</span>
                 <span v-else-if="msg.msg_type === 'REVIEW_FINDING'" class="badge warn">独立审查</span>
                 <span v-else-if="msg.visibility === 'PRIVATE'" class="badge">待揭晓</span>
+                <span
+                  v-if="msg.sender_type === 'AI' && msg.meta?.free_discussion_limit_reached === true"
+                  class="badge warn"
+                  style="font-size: 10px; padding: 1px 6px"
+                  title="本轮 AI 广播已达上限，该条发言未广播给其他席位"
+                >
+                  未广播 · 已达上限
+                </span>
               </div>
               <div class="row" style="gap: 6px">
                 <button
@@ -1795,6 +1938,8 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
+
+    <div v-if="limitNotice" class="copy-toast" data-testid="free-discussion-limit-toast">{{ limitNotice }}</div>
   </div>
 </template>
 

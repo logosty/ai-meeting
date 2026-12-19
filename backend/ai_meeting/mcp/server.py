@@ -363,7 +363,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
                 ack_seq = None
                 wait_seconds = min(result["w"], remaining)
 
-        @mcp.tool(description="群聊不带线程。交卷回传 thread_id、task_id 和建议类型，主持总结用 CONCLUSION。重试参数不变，提交后立即续调 chat_wait。")
+        @mcp.tool(description="群聊不带线程。交卷回传 thread_id、task_id 和建议类型，主持总结用 CONCLUSION；DELEGATE 交付前先处理中途提醒。重试参数不变，提交后立即续调 chat_wait。")
         async def chat_send(
             binding: str,
             content: str,
@@ -397,6 +397,19 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
         async def chat_status(channel_id: str = "lobby") -> dict[str, Any]:
             try:
                 return chat_service.get_public_status(channel_id=channel_id)
+            except MeetingError as exc:
+                return _error_envelope(exc, service.clock.now().isoformat())
+
+        @mcp.tool(description="只读查看频道公开聊天历史（不泄露未揭晓私有意见）。after_seq<=0 取最新 limit 条（1..100），after_seq>0 按增量升序返回。")
+        async def chat_history(
+            channel_id: str = "lobby",
+            after_seq: int = 0,
+            limit: int = 30,
+        ) -> dict[str, Any]:
+            try:
+                return chat_service.get_public_history(
+                    channel_id=channel_id, after_seq=after_seq, limit=limit
+                )
             except MeetingError as exc:
                 return _error_envelope(exc, service.clock.now().isoformat())
 

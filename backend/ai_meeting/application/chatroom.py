@@ -35,7 +35,13 @@ PRESET_SEAT_TAGS: tuple[str, ...] = tuple(
 )
 MAX_SEAT_TAGS = 6
 MAX_SEAT_TAG_LENGTH = 12
-FREE_DISCUSSION_MAX_BROADCASTS = 12
+MAX_IDE_NAME_LENGTH = 40
+FREE_DISCUSSION_MAX_BROADCASTS = 30
+FREE_DISCUSSION_LIMIT_MAX = 200
+_IDE_NAME_SEPARATORS: tuple[str, ...] = ("-", "_", " ", "（", "(", "/", ":")
+_TAG_TO_GROUP: dict[str, str] = {
+    tag: group_name for group_name, group_tags in SEAT_TAG_GROUPS for tag in group_tags
+}
 
 _REVIEW_RE = re.compile(r"(审核|审查|review|代码评审|检视代码|检查.*代码|看下.*代码|看看.*代码|排查.*代码)", re.IGNORECASE)
 _DISCUSS_RE = re.compile(r"(主持人|当主持|来主持|牵头|商量|讨论|设计.*方案|制定.*方案|方案出来|头脑风暴|评估.*方案|出个方案|给个方案)", re.IGNORECASE)
@@ -97,6 +103,75 @@ def normalize_seat_tags(raw_tags: Any) -> list[str]:
                 http_status=400,
             )
     return tags
+
+
+def normalize_ide_name(raw_name: Any) -> tuple[str, str]:
+    """校验 IDE 名称并返回 (大小写不敏感 key, 规范展示名)。"""
+    if not isinstance(raw_name, str):
+        raise MeetingError(ErrorCode.INVALID_PAYLOAD, "IDE 名称必须为字符串。", http_status=400)
+    clean = raw_name.strip()
+    if not clean:
+        raise MeetingError(ErrorCode.INVALID_PAYLOAD, "IDE 名称不能为空。", http_status=400)
+    if len(clean) > MAX_IDE_NAME_LENGTH:
+        raise MeetingError(
+            ErrorCode.INVALID_PAYLOAD,
+            f"IDE 名称长度不能超过 {MAX_IDE_NAME_LENGTH} 个字符。",
+            http_status=400,
+        )
+    return clean.lower(), clean
+
+
+def match_ide_default_tags(display_name: str, ide_tags_by_key: dict[str, list[str]]) -> list[str]:
+    """按精确匹配优先、分隔符前缀最长匹配次之，查找展示名对应的 IDE 默认标签。"""
+    name_lower = (display_name or "").strip().lower()
+    if not name_lower or not ide_tags_by_key:
+        return []
+    if name_lower in ide_tags_by_key:
+        return list(ide_tags_by_key[name_lower])
+    best_key = ""
+    for ide_key in ide_tags_by_key:
+        if (
+            len(ide_key) > len(best_key)
+            and name_lower.startswith(ide_key)
+            and len(name_lower) > len(ide_key)
+            and name_lower[len(ide_key)] in _IDE_NAME_SEPARATORS
+        ):
+            best_key = ide_key
+    return list(ide_tags_by_key[best_key]) if best_key else []
+
+
+def merge_effective_tags(
+    preset_tags: list[str], ide_default_tags: list[str]
+) -> tuple[list[str], list[str]]:
+    """合并席位预设标签与 IDE 默认标签（冲突或超上限一律以预设为准），返回 (生效标签, 继承标签)。"""
+    effective: list[str] = []
+    inherited: list[str] = []
+    seen: set[str] = set()
+    used_groups: set[str] = set()
+
+    for tag in preset_tags:
+        if tag in seen:
+            continue
+        seen.add(tag)
+        effective.append(tag)
+        if tag in _TAG_TO_GROUP:
+            used_groups.add(_TAG_TO_GROUP[tag])
+
+    for tag in ide_default_tags:
+        if len(effective) >= MAX_SEAT_TAGS:
+            break
+        if tag in seen:
+            continue
+        grp = _TAG_TO_GROUP.get(tag)
+        if grp is not None and grp in used_groups:
+            continue
+        seen.add(tag)
+        effective.append(tag)
+        inherited.append(tag)
+        if grp is not None:
+            used_groups.add(grp)
+
+    return effective, inherited
 
 
 @dataclass(slots=True)
@@ -214,7 +289,18 @@ class ChatRoomService:
         self.max_empty_waits = int(os.environ.get("AI_MEETING_CHAT_MAX_EMPTY_WAITS", "60"))
         self.task_lease_seconds = max(1, int(os.environ.get("AI_MEETING_CHAT_TASK_LEASE_SECONDS", "300")))
         self.message_retry_seconds = max(1, int(os.environ.get("AI_MEETING_CHAT_MESSAGE_RETRY_SECONDS", "60")))
-        self.free_discussion_max_broadcasts = FREE_DISCUSSION_MAX_BROADCASTS
+        self.free_discussion_max_broadcasts = max(
+            1,
+            min(
+                FREE_DISCUSSION_LIMIT_MAX,
+                int(
+                    os.environ.get(
+                        "AI_MEETING_FREE_DISCUSSION_MAX_BROADCASTS",
+                        str(FREE_DISCUSSION_MAX_BROADCASTS),
+                    )
+                ),
+            ),
+        )
         self._task_leases: dict[str, _TaskLease] = {}
         self._msg_deliveries: dict[tuple[str, str, int], float] = {}
         # 记录每个 (channel_id, seat) 已确认无 pending 的最大 seq，避免扫描历史已确认消息。
@@ -325,15 +411,114 @@ class ChatRoomService:
             "tags": norm_tags,
         }
 
-    def _is_free_discussion_enabled(self, conn: sqlite3.Connection, channel_id: str) -> bool:
+    def _load_ide_default_tags_map(self, conn: sqlite3.Connection) -> dict[str, list[str]]:
+        rows = conn.execute("SELECT ide_key, tags_json FROM chat_ide_default_tags").fetchall()
+        result: dict[str, list[str]] = {}
+        for row in rows:
+            try:
+                parsed = json.loads(row["tags_json"] or "[]")
+            except json.JSONDecodeError:
+                parsed = []
+            if isinstance(parsed, list):
+                result[row["ide_key"]] = [t for t in parsed if isinstance(t, str)]
+        return result
+
+    def _collect_channel_seqs(self, conn: sqlite3.Connection) -> list[tuple[str, int]]:
+        rows = conn.execute("SELECT channel_id FROM chat_channels").fetchall()
+        return [(r["channel_id"], self._next_seq(conn, r["channel_id"]) - 1) for r in rows]
+
+    def list_ide_default_tags(self) -> list[dict[str, Any]]:
+        """返回全局 IDE 默认标签配置列表（按 IDE 名称排序）。"""
+        with self.db.read() as conn:
+            rows = conn.execute(
+                """SELECT ide_name, tags_json, updated_at
+                   FROM chat_ide_default_tags
+                   ORDER BY ide_name COLLATE NOCASE ASC, ide_key ASC"""
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                parsed = json.loads(row["tags_json"] or "[]")
+            except json.JSONDecodeError:
+                parsed = []
+            items.append(
+                {
+                    "ide_name": row["ide_name"],
+                    "tags": [t for t in parsed if isinstance(t, str)] if isinstance(parsed, list) else [],
+                    "updated_at": row["updated_at"],
+                }
+            )
+        return items
+
+    async def set_ide_default_tags(self, *, ide_name: str, tags: list[str]) -> dict[str, Any]:
+        """设置或清空指定 IDE 的全局默认标签，仅广播各频道 WS 刷新不惊醒心跳。"""
+        ide_key, clean_name = normalize_ide_name(ide_name)
+        norm_tags = normalize_seat_tags(tags)
+        now = self.clock.now().isoformat()
+        with self.db.write() as conn:
+            if not norm_tags:
+                conn.execute("DELETE FROM chat_ide_default_tags WHERE ide_key = ?", (ide_key,))
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO chat_ide_default_tags(ide_key, ide_name, tags_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(ide_key) DO UPDATE SET
+                        ide_name = excluded.ide_name,
+                        tags_json = excluded.tags_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (ide_key, clean_name, json.dumps(norm_tags, ensure_ascii=False), now),
+                )
+            channel_seqs = self._collect_channel_seqs(conn)
+
+        for cid, latest_seq in channel_seqs:
+            self._broadcast_ws_update(cid, latest_seq)
+        return {
+            "ok": True,
+            "ide_name": clean_name,
+            "tags": norm_tags,
+        }
+
+    async def delete_ide_default_tags(self, *, ide_name: str) -> dict[str, Any]:
+        """删除指定 IDE 的全局默认标签，不存在时返回 404。"""
+        ide_key, clean_name = normalize_ide_name(ide_name)
+        with self.db.write() as conn:
+            cur = conn.execute("DELETE FROM chat_ide_default_tags WHERE ide_key = ?", (ide_key,))
+            if cur.rowcount == 0:
+                raise MeetingError(
+                    ErrorCode.ROOM_NOT_FOUND, f"IDE 默认标签配置不存在：{clean_name}。", http_status=404
+                )
+            channel_seqs = self._collect_channel_seqs(conn)
+
+        for cid, latest_seq in channel_seqs:
+            self._broadcast_ws_update(cid, latest_seq)
+        return {
+            "ok": True,
+            "ide_name": clean_name,
+            "deleted": True,
+        }
+
+    def _get_free_discussion_config(self, conn: sqlite3.Connection, channel_id: str) -> tuple[bool, int]:
         row = conn.execute(
-            "SELECT free_discussion FROM chat_channels WHERE channel_id = ?",
+            "SELECT free_discussion, free_discussion_limit FROM chat_channels WHERE channel_id = ?",
             (channel_id,),
         ).fetchone()
-        return bool(row["free_discussion"]) if row is not None else False
+        if row is None:
+            return False, self.free_discussion_max_broadcasts
+        raw_limit = row["free_discussion_limit"]
+        limit = (
+            int(raw_limit)
+            if raw_limit is not None and int(raw_limit) > 0
+            else self.free_discussion_max_broadcasts
+        )
+        return bool(row["free_discussion"]), limit
 
-    def _free_discussion_broadcast_count(self, conn: sqlite3.Connection, channel_id: str) -> int:
-        """统计自最近一次用户群聊以来本频道已触发的自由讨论 AI 广播条数。"""
+    def _is_free_discussion_enabled(self, conn: sqlite3.Connection, channel_id: str) -> bool:
+        return self._get_free_discussion_config(conn, channel_id)[0]
+
+    def _free_discussion_round_stats(self, conn: sqlite3.Connection, channel_id: str) -> tuple[int, int]:
+        """返回 (最近一次用户群聊 seq, 本轮已触发的自由讨论 AI 广播条数)。"""
         last_user_row = conn.execute(
             """SELECT COALESCE(MAX(seq), 0) AS last_seq
                FROM chat_messages
@@ -350,35 +535,63 @@ class ChatRoomService:
                  AND json_extract(meta_json, '$.free_discussion_broadcast') = 1""",
             (channel_id, last_user_seq),
         ).fetchone()
-        return int(cnt_row["cnt"]) if cnt_row else 0
+        return last_user_seq, int(cnt_row["cnt"]) if cnt_row else 0
+
+    def _free_discussion_broadcast_count(self, conn: sqlite3.Connection, channel_id: str) -> int:
+        """统计自最近一次用户群聊以来本频道已触发的自由讨论 AI 广播条数。"""
+        _, cnt = self._free_discussion_round_stats(conn, channel_id)
+        return cnt
 
     async def set_free_discussion(
         self,
         *,
         channel_id: str,
-        enabled: bool,
+        enabled: bool | None = None,
+        limit: int | None = None,
     ) -> dict[str, Any]:
-        """开关指定频道的自由讨论模式，仅广播面板刷新不惊醒心跳等待。"""
-        flag = bool(enabled)
+        """更新指定频道的自由讨论开关和/或广播上限，仅广播面板刷新不惊醒心跳等待。"""
+        if enabled is None and limit is None:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "请至少提供 enabled 或 limit 参数。", http_status=400)
+        if enabled is not None and not isinstance(enabled, bool):
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "enabled 必须为布尔值。", http_status=400)
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= FREE_DISCUSSION_LIMIT_MAX)
+        ):
+            raise MeetingError(
+                ErrorCode.INVALID_PAYLOAD,
+                f"limit 必须为 1 到 {FREE_DISCUSSION_LIMIT_MAX} 之间的整数。",
+                http_status=400,
+            )
+
         with self.db.write() as conn:
             ch = conn.execute(
-                "SELECT channel_id FROM chat_channels WHERE channel_id = ?",
+                "SELECT channel_id, free_discussion, free_discussion_limit FROM chat_channels WHERE channel_id = ?",
                 (channel_id,),
             ).fetchone()
             if ch is None:
                 raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "聊天室不存在。", http_status=404)
+            new_enabled = bool(ch["free_discussion"]) if enabled is None else enabled
+            cur_limit = (
+                int(ch["free_discussion_limit"])
+                if ch["free_discussion_limit"] is not None and int(ch["free_discussion_limit"]) > 0
+                else self.free_discussion_max_broadcasts
+            )
+            new_limit = cur_limit if limit is None else limit
             conn.execute(
-                "UPDATE chat_channels SET free_discussion = ? WHERE channel_id = ?",
-                (1 if flag else 0, channel_id),
+                "UPDATE chat_channels SET free_discussion = ?, free_discussion_limit = ? WHERE channel_id = ?",
+                (1 if new_enabled else 0, new_limit, channel_id),
             )
             latest_seq = self._next_seq(conn, channel_id) - 1
 
         self._broadcast_ws_update(channel_id, latest_seq)
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "channel_id": channel_id,
-            "free_discussion": flag,
+            "free_discussion": new_enabled,
         }
+        if limit is not None:
+            result["free_discussion_limit"] = new_limit
+        return result
 
     def _next_seq(self, conn: sqlite3.Connection, channel_id: str) -> int:
         row = conn.execute(
@@ -437,12 +650,15 @@ class ChatRoomService:
         ).fetchone()
         if exists is None:
             conn.execute(
-                "INSERT INTO chat_channels(channel_id, name, description, created_at) VALUES (?, ?, ?, ?)",
+                """INSERT INTO chat_channels(
+                       channel_id, name, description, created_at, free_discussion_limit
+                   ) VALUES (?, ?, ?, ?, ?)""",
                 (
                     channel_id,
                     name or (DEFAULT_CHANNEL_NAME if channel_id == DEFAULT_CHANNEL_ID else channel_id),
                     description or "常驻多 AI 协作群聊，上线一次保持心跳待命，由你随时发话派活。",
                     self.clock.now().isoformat(),
+                    self.free_discussion_max_broadcasts,
                 ),
             )
 
@@ -454,7 +670,7 @@ class ChatRoomService:
         self.ensure_default_channel()
         with self.db.read() as conn:
             rows = conn.execute(
-                "SELECT channel_id, name, description, created_at, free_discussion FROM chat_channels ORDER BY created_at ASC"
+                "SELECT channel_id, name, description, created_at, free_discussion, free_discussion_limit FROM chat_channels ORDER BY created_at ASC"
             ).fetchall()
             out = []
             for r in rows:
@@ -467,6 +683,12 @@ class ChatRoomService:
                     "SELECT COUNT(*) FROM chat_threads WHERE channel_id = ? AND status = 'ACTIVE'",
                     (cid,),
                 ).fetchone()[0]
+                raw_limit = r["free_discussion_limit"]
+                fd_limit = (
+                    int(raw_limit)
+                    if raw_limit is not None and int(raw_limit) > 0
+                    else self.free_discussion_max_broadcasts
+                )
                 out.append(
                     {
                         "channel_id": cid,
@@ -474,6 +696,7 @@ class ChatRoomService:
                         "description": r["description"],
                         "created_at": r["created_at"],
                         "free_discussion": bool(r["free_discussion"]),
+                        "free_discussion_limit": fd_limit,
                         "active_members": int(mcnt),
                         "active_threads": int(tcnt),
                     }
@@ -619,12 +842,15 @@ class ChatRoomService:
             channel_id = self._next_channel_number(conn)
             name = raw_topic if raw_topic else f"聊天室 {channel_id}"
             conn.execute(
-                "INSERT INTO chat_channels(channel_id, name, description, created_at) VALUES (?, ?, ?, ?)",
+                """INSERT INTO chat_channels(
+                       channel_id, name, description, created_at, free_discussion_limit
+                   ) VALUES (?, ?, ?, ?, ?)""",
                 (
                     channel_id,
                     name,
                     "独立协作聊天室，上线一次保持心跳待命，由你随时发话派活。",
                     now,
+                    self.free_discussion_max_broadcasts,
                 ),
             )
             seq = self._append_msg(
@@ -643,6 +869,7 @@ class ChatRoomService:
                 "name": name,
                 "created_at": now,
                 "free_discussion": False,
+                "free_discussion_limit": self.free_discussion_max_broadcasts,
                 "active_members": 0,
                 "active_threads": 0,
             },
@@ -855,18 +1082,26 @@ class ChatRoomService:
                 created_at=now,
             )
             seat_tags = self._load_seat_tags(conn, channel_id)
+            ide_tags_map = self._load_ide_default_tags_map(conn)
             online = [
                 {
                     "seat": r["seat"],
                     "display_name": r["display_name"],
                     "role_hint": r["role_hint"],
-                    "tags": seat_tags.get(r["seat"], []),
+                    "tags": merge_effective_tags(
+                        seat_tags.get(r["seat"], []),
+                        match_ide_default_tags(r["display_name"], ide_tags_map),
+                    )[0],
                 }
                 for r in conn.execute(
                     "SELECT seat, display_name, role_hint FROM chat_members WHERE channel_id = ? AND left_at IS NULL ORDER BY seat ASC",
                     (channel_id,),
                 ).fetchall()
             ]
+            self_tags = merge_effective_tags(
+                seat_tags.get(norm_seat, []),
+                match_ide_default_tags(name, ide_tags_map),
+            )[0]
         for old_id in replaced_ids:
             self._release_member_state(old_id)
         await self._after_commit(channel_id, seq)
@@ -876,7 +1111,7 @@ class ChatRoomService:
             "member_id": member_id,
             "seat": norm_seat,
             "display_name": name,
-            "tags": seat_tags.get(norm_seat, []),
+            "tags": self_tags,
             "binding": binding,
             "online_members": online,
             "next_step": "请保存本会话 binding（勿展示给他人），并立即循环调用 chat_wait 保持在线心跳待命。",
@@ -928,7 +1163,7 @@ class ChatRoomService:
                     phase="QA", round_num=1, now=now,
                     prompt=(
                         f"{seat} 委派（授权范围内）处理 topic，提交后自动通知；"
-                        "无默认截止或自动取消，受阻请直说。"
+                        "交付前先处理中途提醒；无默认截止或自动取消，受阻请直说。"
                     ),
                 )
             seq = self._append_msg(
@@ -1001,21 +1236,31 @@ class ChatRoomService:
             if prev_exp is None or now_ts >= prev_exp:
                 redelivered = prev_exp is not None
                 self._msg_deliveries[key] = now_ts + self.message_retry_seconds
-                return (
-                    {
-                        "ok": True,
-                        "action": "MESSAGE",
-                        "channel_id": channel_id,
-                        "from": row["sender_seat"] or row["sender_type"],
-                        "seq": row["seq"],
-                        "content": row["content"],
-                        "thread_id": row["thread_id"],
-                        "type": row["msg_type"],
-                        "redelivered": redelivered,
-                        "hint": f"公开提醒勿交卷；可 chat_send 接话，下次 chat_wait 传 ack_seq={row['seq']}。",
-                    },
-                    None,
-                )
+                fd_enabled, fd_limit = self._get_free_discussion_config(conn, channel_id)
+                hint = f"公开提醒勿交卷；可 chat_send 接话，下次 chat_wait 传 ack_seq={row['seq']}。"
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "action": "MESSAGE",
+                    "channel_id": channel_id,
+                    "from": row["sender_seat"] or row["sender_type"],
+                    "seq": row["seq"],
+                    "content": row["content"],
+                    "thread_id": row["thread_id"],
+                    "type": row["msg_type"],
+                    "redelivered": redelivered,
+                    "free_discussion": fd_enabled,
+                }
+                if fd_enabled:
+                    _, fd_used = self._free_discussion_round_stats(conn, channel_id)
+                    fd_left = max(0, fd_limit - fd_used)
+                    if fd_left > 0:
+                        payload["broadcast_left"] = fd_left
+                        if fd_left <= 3:
+                            hint += f" 自由讨论仅剩 {fd_left} 条广播，请合并发言准备收口。"
+                    else:
+                        hint += " 本轮自由讨论广播额度已用尽，后续发言仅落面板不再互投。"
+                payload["hint"] = hint
+                return payload, None
             if next_retry_at is None or prev_exp < next_retry_at:
                 next_retry_at = prev_exp
         return None, next_retry_at
@@ -1250,19 +1495,62 @@ class ChatRoomService:
                 (now, m["member_id"]),
             )
 
+            chat_extra: dict[str, Any] = {}
+            reply_seq: int | None = None
             if not thread_id:
                 chat_meta: dict[str, Any] = {}
-                if self._is_free_discussion_enabled(conn, channel_id):
+                need_limit_notice = False
+                fd_enabled, fd_limit = self._get_free_discussion_config(conn, channel_id)
+                if fd_enabled:
                     other_seats = [s for s in self._online_members(conn, channel_id) if s != seat]
+                    last_user_seq, fd_used = self._free_discussion_round_stats(conn, channel_id)
                     if other_seats:
-                        if self._free_discussion_broadcast_count(conn, channel_id) < self.free_discussion_max_broadcasts:
+                        if fd_used < fd_limit:
                             chat_meta = {
                                 "pending": other_seats,
                                 "free_discussion_broadcast": True,
                             }
+                            chat_extra = {
+                                "free_discussion": True,
+                                "broadcasted": True,
+                                "broadcast_used": fd_used + 1,
+                                "broadcast_limit": fd_limit,
+                            }
                         else:
                             chat_meta = {"free_discussion_limit_reached": True}
-                latest_seq = self._append_msg(
+                            chat_extra = {
+                                "free_discussion": True,
+                                "broadcasted": False,
+                                "broadcast_used": fd_used,
+                                "broadcast_limit": fd_limit,
+                                "reason": "FREE_DISCUSSION_LIMIT_REACHED",
+                                "hint": (
+                                    f"本轮自由讨论 AI 广播已达上限（{fd_used}/{fd_limit}），"
+                                    "本条仅落面板未推给其他 AI，需等用户发新群聊重置额度。"
+                                ),
+                            }
+                            noticed = conn.execute(
+                                """SELECT 1 FROM chat_messages
+                                   WHERE channel_id = ? AND seq > ?
+                                     AND sender_type = 'SYSTEM' AND msg_type = 'SYSTEM'
+                                     AND json_extract(meta_json, '$.free_discussion_limit_notice') = 1
+                                   LIMIT 1""",
+                                (channel_id, last_user_seq),
+                            ).fetchone()
+                            need_limit_notice = noticed is None
+                    else:
+                        chat_extra = {
+                            "free_discussion": True,
+                            "broadcasted": False,
+                            "broadcast_used": fd_used,
+                            "broadcast_limit": fd_limit,
+                        }
+                else:
+                    chat_extra = {
+                        "free_discussion": False,
+                        "broadcasted": False,
+                    }
+                reply_seq = self._append_msg(
                     conn,
                     channel_id=channel_id,
                     thread_id=None,
@@ -1274,6 +1562,21 @@ class ChatRoomService:
                     meta=chat_meta,
                     created_at=now,
                 )
+                latest_seq = reply_seq
+                if need_limit_notice:
+                    latest_seq = self._append_msg(
+                        conn,
+                        channel_id=channel_id,
+                        thread_id=None,
+                        sender_type="SYSTEM",
+                        msg_type="SYSTEM",
+                        content=(
+                            f"本轮自由讨论 AI 广播已达上限（{fd_limit} 条），"
+                            "后续 AI 发言仅显示在面板不再互投；用户发送新群聊后自动重置额度。"
+                        ),
+                        meta={"free_discussion_limit_notice": True},
+                        created_at=now,
+                    )
             else:
                 th = conn.execute(
                     "SELECT * FROM chat_threads WHERE thread_id = ? AND channel_id = ?",
@@ -1324,6 +1627,45 @@ class ChatRoomService:
                 if not task:
                     raise MeetingError(ErrorCode.REQUEST_CONFLICT, "任务已失效或未领取，请重新 chat_wait。", http_status=409)
                 task_id = task["task_id"]
+                # DELEGATE 交付前强制先看完并确认本轮派发后的中途提醒，避免忽略最新要求。
+                if th["kind"] == "DELEGATE":
+                    anchor_row = conn.execute(
+                        """SELECT COALESCE(MAX(seq), 0) AS anchor_seq
+                           FROM chat_messages
+                           WHERE channel_id = ? AND thread_id = ?
+                             AND (msg_type = 'DELEGATE' OR (sender_type = 'USER' AND msg_type = 'CHAT'))""",
+                        (channel_id, thread_id),
+                    ).fetchone()
+                    anchor_seq = int(anchor_row["anchor_seq"]) if anchor_row else 0
+                    pending_rows = conn.execute(
+                        """SELECT seq, sender_seat, sender_type, content
+                           FROM chat_messages
+                           WHERE channel_id = ? AND seq > ? AND visibility = 'PUBLIC'
+                             AND EXISTS (SELECT 1 FROM json_each(meta_json, '$.pending') WHERE value = ?)
+                           ORDER BY seq ASC""",
+                        (channel_id, anchor_seq, seat),
+                    ).fetchall()
+                    if pending_rows:
+                        pending_seqs = [int(r["seq"]) for r in pending_rows]
+                        for p_seq in pending_seqs:
+                            self._msg_deliveries.pop((channel_id, m["member_id"], p_seq), None)
+                        previews = [
+                            f"#{r['seq']}({r['sender_seat'] or r['sender_type']}): {(r['content'] or '').strip()[:80]}"
+                            for r in pending_rows[:5]
+                        ]
+                        seq_list = ", ".join(str(s) for s in pending_seqs)
+                        more_txt = f"（仅展示前 5 条，共 {len(pending_rows)} 条）" if len(pending_rows) > 5 else ""
+                        raise MeetingError(
+                            ErrorCode.REQUEST_CONFLICT,
+                            f"交付前尚有 {len(pending_rows)} 条中途提醒未处理（seq: {seq_list}）{more_txt}："
+                            + "；".join(previews),
+                            retryable=True,
+                            recovery_action=(
+                                f"请先调用 chat_wait（如任务租约将到期可传 skip_task_id='{task_id}'）"
+                                "逐条读取上述中途提醒并用 ack_seq=<seq> 确认，按最新要求调整后再重新调用 chat_send 交付。"
+                            ),
+                            http_status=409,
+                        )
                 # 独立阶段多人参与时先 PRIVATE 防剧透，交齐统一揭晓
                 vis = "PRIVATE" if (cur_phase == "INDEPENDENT" and len(participants) >= 2) else "PUBLIC"
                 is_result = th["kind"] == "DELEGATE" and cur_phase == "QA"
@@ -1478,10 +1820,15 @@ class ChatRoomService:
                     next_phase = cur_phase
 
             receipt = {
-                "ok": True, "seq": latest_seq, "thread_id": thread_id,
-                "thread_phase": next_phase, "thread_done": thread_done,
+                "ok": True,
+                "seq": reply_seq if not thread_id else latest_seq,
+                "thread_id": thread_id,
+                "thread_phase": next_phase,
+                "thread_done": thread_done,
                 "next_step": "立即续调 chat_wait。",
             }
+            if not thread_id:
+                receipt.update(chat_extra)
             if thread_id:
                 meta = {"task_id": task_id, "submitted_type": norm_type, "receipt": receipt}
                 if is_result:
@@ -1950,7 +2297,7 @@ class ChatRoomService:
         now = self.clock.now()
         with self.db.read() as conn:
             ch = conn.execute(
-                "SELECT channel_id, name, description, created_at, free_discussion FROM chat_channels WHERE channel_id = ?",
+                "SELECT channel_id, name, description, created_at, free_discussion, free_discussion_limit FROM chat_channels WHERE channel_id = ?",
                 (channel_id,),
             ).fetchone()
             if ch is None:
@@ -1961,16 +2308,22 @@ class ChatRoomService:
             ).fetchall()
             busy_seats = self._busy_seats(conn, channel_id)
             seat_tags = self._load_seat_tags(conn, channel_id)
+            ide_tags_map = self._load_ide_default_tags_map(conn)
             members = []
             for m in member_rows:
                 status, idle_s = self._compute_online_status(m, m["seat"] in busy_seats, now)
+                effective_tags, inherited_tags = merge_effective_tags(
+                    seat_tags.get(m["seat"], []),
+                    match_ide_default_tags(m["display_name"], ide_tags_map),
+                )
                 members.append(
                     {
                         "member_id": m["member_id"],
                         "seat": m["seat"],
                         "display_name": m["display_name"],
                         "role_hint": m["role_hint"],
-                        "tags": seat_tags.get(m["seat"], []),
+                        "tags": effective_tags,
+                        "inherited_tags": inherited_tags,
                         "adapter_type": m["adapter_type"],
                         "online_status": status,
                         "idle_seconds": idle_s,
@@ -2095,6 +2448,15 @@ class ChatRoomService:
                     if r["visibility"] == "PRIVATE"
                     else r["content"]
                 )
+                raw_meta = json.loads(r["meta_json"] or "{}")
+                if r["sender_type"] == "AI":
+                    msg_meta = (
+                        {"free_discussion_limit_reached": True}
+                        if raw_meta.get("free_discussion_limit_reached") is True
+                        else {}
+                    )
+                else:
+                    msg_meta = raw_meta
                 messages.append(
                     {
                         "seq": int(r["seq"]),
@@ -2106,17 +2468,27 @@ class ChatRoomService:
                         "visibility": r["visibility"],
                         "target_seats": json.loads(r["target_seats_json"] or "[]"),
                         "content": content_text,
-                        "meta": {} if r["sender_type"] == "AI" else json.loads(r["meta_json"] or "{}"),
+                        "meta": msg_meta,
                         "created_at": r["created_at"],
                     }
                 )
 
             free_discussion = bool(ch["free_discussion"])
+            raw_fd_limit = ch["free_discussion_limit"]
+            free_discussion_limit = (
+                int(raw_fd_limit)
+                if raw_fd_limit is not None and int(raw_fd_limit) > 0
+                else self.free_discussion_max_broadcasts
+            )
+            _, free_discussion_used = self._free_discussion_round_stats(conn, channel_id)
             channel_info = dict(ch)
             channel_info["free_discussion"] = free_discussion
+            channel_info["free_discussion_limit"] = free_discussion_limit
             return {
                 "supports_free_chat": True,
                 "free_discussion": free_discussion,
+                "free_discussion_used": free_discussion_used,
+                "free_discussion_limit": free_discussion_limit,
                 "channel": channel_info,
                 "members": members,
                 "removed_seats": removed_seats,
@@ -2160,4 +2532,64 @@ class ChatRoomService:
                 for t in st["threads"]
                 if t["status"] == "ACTIVE"
             ],
+        }
+
+    def get_public_history(
+        self,
+        *,
+        channel_id: str = DEFAULT_CHANNEL_ID,
+        after_seq: int = 0,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        """只读获取频道公开消息历史，严格过滤 PRIVATE 意见与内部 meta。"""
+        clamped_limit = max(1, min(int(limit), 100))
+        cursor = int(after_seq)
+        with self.db.read() as conn:
+            ch = conn.execute(
+                "SELECT channel_id, free_discussion, free_discussion_limit FROM chat_channels WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+            if ch is None:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "聊天室不存在。", http_status=404)
+            fd_enabled, fd_limit = self._get_free_discussion_config(conn, channel_id)
+            _, fd_used = self._free_discussion_round_stats(conn, channel_id)
+            if cursor <= 0:
+                rows = conn.execute(
+                    """SELECT seq, thread_id, sender_type, sender_seat, sender_name,
+                              msg_type, content, created_at
+                       FROM chat_messages
+                       WHERE channel_id = ? AND visibility = 'PUBLIC'
+                       ORDER BY seq DESC LIMIT ?""",
+                    (channel_id, clamped_limit),
+                ).fetchall()
+                rows.reverse()
+            else:
+                rows = conn.execute(
+                    """SELECT seq, thread_id, sender_type, sender_seat, sender_name,
+                              msg_type, content, created_at
+                       FROM chat_messages
+                       WHERE channel_id = ? AND visibility = 'PUBLIC' AND seq > ?
+                       ORDER BY seq ASC LIMIT ?""",
+                    (channel_id, cursor, clamped_limit),
+                ).fetchall()
+
+        messages = [
+            {
+                "seq": int(r["seq"]),
+                "thread_id": r["thread_id"],
+                "from": r["sender_name"] or r["sender_seat"] or r["sender_type"],
+                "seat": r["sender_seat"],
+                "type": r["msg_type"],
+                "content": r["content"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+        return {
+            "ok": True,
+            "channel_id": channel_id,
+            "free_discussion": fd_enabled,
+            "free_discussion_used": fd_used,
+            "free_discussion_limit": fd_limit,
+            "messages": messages,
         }

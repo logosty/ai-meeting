@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import ChatRoom from "./components/ChatRoom.vue";
+import IdeDefaultTags from "./components/IdeDefaultTags.vue";
 import { renderSafeMarkdown } from "./safeMarkdown";
 
 interface SeatSummary {
@@ -63,7 +64,7 @@ const lastSeq = ref(0);
 const actionError = ref("");
 const toastMsg = ref("");
 
-const activeView = ref<"chat" | "meetings">("chat");
+const activeView = ref<"chat" | "meetings" | "ide-tags">("chat");
 const chatRefreshTick = ref(0);
 
 const showWizard = ref(false);
@@ -509,6 +510,14 @@ onUnmounted(() => {
           >
             会议面板（{{ rooms.length }}）
           </button>
+          <button
+            class="nav-tab"
+            :class="{ active: activeView === 'ide-tags' }"
+            data-testid="tab-ide-tags"
+            @click="activeView = 'ide-tags'"
+          >
+            IDE 默认标签
+          </button>
         </nav>
       </div>
       <div v-if="authed" class="row">
@@ -541,6 +550,14 @@ onUnmounted(() => {
           :copy-text="copyText"
           :ask-confirm="askConfirm"
           :refresh-tick="chatRefreshTick"
+        />
+
+        <!-- IDE 默认标签配置页：每次切换进入重新加载最新数据 -->
+        <IdeDefaultTags
+          v-if="activeView === 'ide-tags'"
+          :api="api"
+          :ask-confirm="askConfirm"
+          :show-toast="showToast"
         />
 
         <!-- 兼容视图：一次性会议面板与审查策略 -->

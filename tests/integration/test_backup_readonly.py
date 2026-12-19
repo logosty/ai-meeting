@@ -142,7 +142,7 @@ def test_backup_wal_keeps_committed_data_and_source_unchanged(tmp_path: Path) ->
         res = _run_cli(["backup", "--output", str(out)], data_dir)
         assert res.returncode == 0, res.stderr + res.stdout
         assert _integrity_ok(out)
-        assert _versions(out) == [1, 2, 3, 4, 5, 6, 7]
+        assert _versions(out) == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
         # 备份包含尚未 checkpoint 的 WAL 已提交数据
         conn = sqlite3.connect(str(out))

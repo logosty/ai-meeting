@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from ai_meeting.api.admin_routes import _verify_admin
+from ai_meeting.application.chatroom import MAX_SEAT_TAGS, MAX_SEAT_TAG_LENGTH, SEAT_TAG_GROUPS
 from ai_meeting.domain.errors import MeetingError
 
 
@@ -34,7 +35,8 @@ class SeatTagsBody(BaseModel):
 
 
 class FreeDiscussionBody(BaseModel):
-    enabled: bool
+    enabled: bool | None = None
+    limit: Any = None
 
 
 def build_chat_router() -> APIRouter:
@@ -114,7 +116,9 @@ def build_chat_router() -> APIRouter:
     ) -> dict[str, Any]:
         chat_svc = request.app.state.chat_service
         try:
-            return await chat_svc.set_free_discussion(channel_id=channel_id, enabled=body.enabled)
+            return await chat_svc.set_free_discussion(
+                channel_id=channel_id, enabled=body.enabled, limit=body.limit
+            )
         except MeetingError as exc:
             raise HTTPException(
                 status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
@@ -159,6 +163,39 @@ def build_chat_router() -> APIRouter:
         chat_svc = request.app.state.chat_service
         try:
             return await chat_svc.reinvite_seat(channel_id=channel_id, seat=seat)
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.get("/ide-tags", dependencies=[Depends(_verify_admin)])
+    async def list_ide_tags(request: Request) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        return {
+            "ok": True,
+            "items": chat_svc.list_ide_default_tags(),
+            "tag_groups": [{"group": g, "tags": list(ts)} for g, ts in SEAT_TAG_GROUPS],
+            "max_tags": MAX_SEAT_TAGS,
+            "max_tag_length": MAX_SEAT_TAG_LENGTH,
+        }
+
+    @router.put("/ide-tags/{ide_name}", dependencies=[Depends(_verify_admin)])
+    async def update_ide_tags(
+        ide_name: str, body: SeatTagsBody, request: Request
+    ) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.set_ide_default_tags(ide_name=ide_name, tags=body.tags)
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.delete("/ide-tags/{ide_name}", dependencies=[Depends(_verify_admin)])
+    async def remove_ide_tags(ide_name: str, request: Request) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.delete_ide_default_tags(ide_name=ide_name)
         except MeetingError as exc:
             raise HTTPException(
                 status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
