@@ -29,6 +29,10 @@ class ThreadFollowupBody(BaseModel):
     target_seats: list[str] | None = None
 
 
+class SeatTagsBody(BaseModel):
+    tags: list[str]
+
+
 def build_chat_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1/chat")
 
@@ -83,6 +87,18 @@ def build_chat_router() -> APIRouter:
                 target_path=body.target_path,
             )
             return res
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.put("/channels/{channel_id}/seats/{seat}/tags", dependencies=[Depends(_verify_admin)])
+    async def update_seat_tags(
+        channel_id: str, seat: str, body: SeatTagsBody, request: Request
+    ) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.set_seat_tags(channel_id=channel_id, seat=seat, tags=body.tags)
         except MeetingError as exc:
             raise HTTPException(
                 status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}

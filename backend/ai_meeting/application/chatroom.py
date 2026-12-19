@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,6 +23,16 @@ from ai_meeting.storage.database import Database
 
 DEFAULT_CHANNEL_ID = "lobby"
 DEFAULT_CHANNEL_NAME = "主聊天室"
+SEAT_TAG_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("职责", ("主要负责人", "执行主力", "辅助执行")),
+    ("能力", ("能力顶尖", "能力强", "擅长常规任务")),
+    ("额度", ("额度紧张", "额度充足", "额度近乎无限")),
+)
+PRESET_SEAT_TAGS: tuple[str, ...] = tuple(
+    tag for _, group_tags in SEAT_TAG_GROUPS for tag in group_tags
+)
+MAX_SEAT_TAGS = 6
+MAX_SEAT_TAG_LENGTH = 12
 
 _REVIEW_RE = re.compile(r"(审核|审查|review|代码评审|检视代码|检查.*代码|看下.*代码|看看.*代码|排查.*代码)", re.IGNORECASE)
 _DISCUSS_RE = re.compile(r"(主持人|当主持|来主持|牵头|商量|讨论|设计.*方案|制定.*方案|方案出来|头脑风暴|评估.*方案|出个方案|给个方案)", re.IGNORECASE)
@@ -44,6 +55,45 @@ def _compute_chat_backoff(empty_waits: int, max_wait_seconds: int) -> int:
     ladder = (30, 45, 60, 60)
     idx = min(max(empty_waits, 0), len(ladder) - 1)
     return max(1, min(ladder[idx], max_wait_seconds))
+
+
+def normalize_seat_tags(raw_tags: Any) -> list[str]:
+    """校验并保序去重席位标签（最多 6 个，每个最多 12 字符，空数组表示清除）。"""
+    if not isinstance(raw_tags, list):
+        raise MeetingError(ErrorCode.INVALID_PAYLOAD, "tags 必须为字符串数组。", http_status=400)
+    tags: list[str] = []
+    seen: set[str] = set()
+    for item in raw_tags:
+        if not isinstance(item, str):
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "标签必须为字符串。", http_status=400)
+        tag = item.strip()
+        if not tag:
+            continue
+        if len(tag) > MAX_SEAT_TAG_LENGTH:
+            raise MeetingError(
+                ErrorCode.INVALID_PAYLOAD,
+                f"单个标签长度不能超过 {MAX_SEAT_TAG_LENGTH} 个字符。",
+                http_status=400,
+            )
+        if tag in seen:
+            continue
+        seen.add(tag)
+        tags.append(tag)
+    if len(tags) > MAX_SEAT_TAGS:
+        raise MeetingError(
+            ErrorCode.INVALID_PAYLOAD,
+            f"每个席位最多设置 {MAX_SEAT_TAGS} 个标签。",
+            http_status=400,
+        )
+    for group_name, group_tags in SEAT_TAG_GROUPS:
+        matched = [tag for tag in tags if tag in group_tags]
+        if len(matched) > 1:
+            raise MeetingError(
+                ErrorCode.INVALID_PAYLOAD,
+                f"{group_name}标签不能同时设置：{'、'.join(matched)}。",
+                http_status=400,
+            )
+    return tags
 
 
 @dataclass(slots=True)
@@ -157,14 +207,79 @@ class ChatRoomService:
     def _notify_key(self, channel_id: str) -> str:
         return f"chat:{channel_id}"
 
+    def _broadcast_ws_update(self, channel_id: str, latest_seq: int) -> None:
+        for cb in list(self._ws_listeners):
+            try:
+                cb(channel_id, latest_seq)
+            except Exception:
+                pass
+
     async def _after_commit(self, channel_id: str, latest_seq: int | None = None) -> None:
         await self.notifier.notify(self._notify_key(channel_id))
         if latest_seq is not None:
-            for cb in list(self._ws_listeners):
-                try:
-                    cb(channel_id, latest_seq)
-                except Exception:
-                    pass
+            self._broadcast_ws_update(channel_id, latest_seq)
+
+    def _load_seat_tags(self, conn: sqlite3.Connection, channel_id: str) -> dict[str, list[str]]:
+        rows = conn.execute(
+            "SELECT seat, tags_json FROM chat_seat_tags WHERE channel_id = ?",
+            (channel_id,),
+        ).fetchall()
+        result: dict[str, list[str]] = {}
+        for row in rows:
+            try:
+                parsed = json.loads(row["tags_json"] or "[]")
+            except json.JSONDecodeError:
+                parsed = []
+            if isinstance(parsed, list):
+                result[row["seat"]] = [t for t in parsed if isinstance(t, str)]
+        return result
+
+    async def set_seat_tags(
+        self,
+        *,
+        channel_id: str,
+        seat: str,
+        tags: list[str],
+    ) -> dict[str, Any]:
+        """设置指定频道席位的持久标签，仅广播面板刷新不惊醒心跳等待。"""
+        norm_seat = seat.strip().upper()
+        if not norm_seat:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "席位不能为空。", http_status=400)
+        norm_tags = normalize_seat_tags(tags)
+        now = self.clock.now().isoformat()
+
+        with self.db.write() as conn:
+            ch = conn.execute(
+                "SELECT channel_id FROM chat_channels WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+            if ch is None:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "聊天室不存在。", http_status=404)
+            if not norm_tags:
+                conn.execute(
+                    "DELETE FROM chat_seat_tags WHERE channel_id = ? AND seat = ?",
+                    (channel_id, norm_seat),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO chat_seat_tags(channel_id, seat, tags_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(channel_id, seat) DO UPDATE SET
+                        tags_json = excluded.tags_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (channel_id, norm_seat, json.dumps(norm_tags, ensure_ascii=False), now),
+                )
+            latest_seq = self._next_seq(conn, channel_id) - 1
+
+        self._broadcast_ws_update(channel_id, latest_seq)
+        return {
+            "ok": True,
+            "channel_id": channel_id,
+            "seat": norm_seat,
+            "tags": norm_tags,
+        }
 
     def _next_seq(self, conn: sqlite3.Connection, channel_id: str) -> int:
         row = conn.execute(
@@ -479,8 +594,14 @@ class ChatRoomService:
                 content=f"{name}（{norm_seat} 席）已上线待命。",
                 created_at=now,
             )
+            seat_tags = self._load_seat_tags(conn, channel_id)
             online = [
-                {"seat": r["seat"], "display_name": r["display_name"], "role_hint": r["role_hint"]}
+                {
+                    "seat": r["seat"],
+                    "display_name": r["display_name"],
+                    "role_hint": r["role_hint"],
+                    "tags": seat_tags.get(r["seat"], []),
+                }
                 for r in conn.execute(
                     "SELECT seat, display_name, role_hint FROM chat_members WHERE channel_id = ? AND left_at IS NULL ORDER BY seat ASC",
                     (channel_id,),
@@ -493,6 +614,7 @@ class ChatRoomService:
             "member_id": member_id,
             "seat": norm_seat,
             "display_name": name,
+            "tags": seat_tags.get(norm_seat, []),
             "binding": binding,
             "online_members": online,
             "next_step": "请保存本会话 binding（勿展示给他人），并立即循环调用 chat_wait 保持在线心跳待命。",
@@ -599,7 +721,11 @@ class ChatRoomService:
     ) -> dict[str, Any]:
         """常驻心跳长轮询：有任务立刻返回，无任务时返回超短 WAIT 响应以极致节省 Token。"""
         notify_key = self._notify_key(channel_id)
-        for attempt in range(2):
+        started_at = time.monotonic()
+        deadline: float | None = None
+        pending_ack_seq = ack_seq
+        while True:
+            # 查库前先记录通知版本，防止查库与等待之间的唤醒竞态
             token = self.notifier.current_token(notify_key)
             with self.db.write() as conn:
                 m = self._auth_member(conn, channel_id, binding)
@@ -608,13 +734,15 @@ class ChatRoomService:
                     "UPDATE chat_members SET last_seen = ? WHERE member_id = ?",
                     (now, m["member_id"]),
                 )
-                wait_s = (
-                    _compute_chat_backoff(int(m["empty_waits"] or 0), self.max_wait_seconds)
-                    if wait_seconds is None
-                    else max(1, min(int(wait_seconds), self.max_wait_seconds))
-                )
+                if deadline is None:
+                    wait_s = (
+                        _compute_chat_backoff(int(m["empty_waits"] or 0), self.max_wait_seconds)
+                        if wait_seconds is None
+                        else max(1, min(int(wait_seconds), self.max_wait_seconds))
+                    )
+                    deadline = started_at + wait_s
 
-                message = self._next_message(conn, channel_id, m, ack_seq)
+                message = self._next_message(conn, channel_id, m, pending_ack_seq)
                 if message:
                     conn.execute(
                         "UPDATE chat_members SET empty_waits = 0, last_delivered_seq = ? WHERE member_id = ?",
@@ -714,10 +842,13 @@ class ChatRoomService:
                         ),
                     }
 
-            if attempt == 0:
-                changed = await self.notifier.wait_for_change(notify_key, token, timeout=wait_s)
-                if not changed:
-                    break
+            pending_ack_seq = None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            changed = await self.notifier.wait_for_change(notify_key, token, timeout=remaining)
+            if not changed:
+                break
 
         # 超时无任务：超精简心跳响应，最大限度省 Token
         with self.db.write() as conn:
@@ -1348,6 +1479,7 @@ class ChatRoomService:
                 (channel_id,),
             ).fetchall()
             busy_seats = self._busy_seats(conn, channel_id)
+            seat_tags = self._load_seat_tags(conn, channel_id)
             members = []
             for m in member_rows:
                 status, idle_s = self._compute_online_status(m, m["seat"] in busy_seats, now)
@@ -1357,6 +1489,7 @@ class ChatRoomService:
                         "seat": m["seat"],
                         "display_name": m["display_name"],
                         "role_hint": m["role_hint"],
+                        "tags": seat_tags.get(m["seat"], []),
                         "adapter_type": m["adapter_type"],
                         "online_status": status,
                         "idle_seconds": idle_s,
@@ -1483,6 +1616,7 @@ class ChatRoomService:
                     "display_name": m["display_name"],
                     "status": m["online_status"],
                     "idle_s": m["idle_seconds"],
+                    "tags": m["tags"],
                 }
                 for m in st["members"]
             ],

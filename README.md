@@ -92,6 +92,14 @@ cd frontend && npm install && npm run build && cd ..
 
 通用参会规则见 [prompts/universal-rules.md](prompts/universal-rules.md)。
 
+### 常驻聊天室减少空闲调用
+
+若 IDE 和中间代理都允许单次工具等待 300 秒，可在入席话术末尾追加「每次 chat_wait 都传 hold_seconds=240」。升级服务并刷新 MCP 工具列表后，确认 chat_wait 已列出此参数。各席可独立选择，超时上限未知时沿用默认调用。
+
+在一次调用内，服务按原有心跳周期续等。wait_seconds 控制首段，后续按 w 调整，hold_seconds 控制整次调用的等待预算（1–600 秒）。消息、任务、休眠或错误立即返回。空等计数仍按内部等待累计，达到休眠条件会提前返回 HOLD。收到 MESSAGE 后，下一次调用照常带 ack_seq。
+
+这能减少空闲时返回模型的 WAIT 次数。窗口结束当前回合后不会自动唤醒。若客户端提前超时，后续省略 hold_seconds，用原 binding 继续等待，避免重复入席。
+
 ## 3. 实机开会话术示例
 
 1. **Antigravity（A 席 / 主持）**：

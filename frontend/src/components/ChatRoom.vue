@@ -22,6 +22,7 @@ interface ChatMember {
   empty_waits: number;
   last_seen: string;
   wakeup_prompt: string;
+  tags?: string[];
 }
 
 interface JoinGuide {
@@ -99,6 +100,155 @@ const targetPath = ref("");
 const sending = ref(false);
 const errorMsg = ref("");
 const showGuides = ref(false);
+
+const SEAT_TAG_GROUPS = [
+  { key: "role", label: "职责", tags: ["主要负责人", "执行主力", "辅助执行"] },
+  { key: "ability", label: "能力", tags: ["能力顶尖", "能力强", "擅长常规任务"] },
+  { key: "quota", label: "额度", tags: ["额度紧张", "额度充足", "额度近乎无限"] },
+] as const;
+
+const SEAT_TAG_PRESET_COMBOS = [
+  { label: "负责人·顶尖·紧张", tags: ["主要负责人", "能力顶尖", "额度紧张"] },
+  { label: "主力·强·充足", tags: ["执行主力", "能力强", "额度充足"] },
+  { label: "辅助·常规·近乎无限", tags: ["辅助执行", "擅长常规任务", "额度近乎无限"] },
+] as const;
+
+const TAG_TO_GROUP = new Map<string, readonly string[]>(
+  SEAT_TAG_GROUPS.flatMap((g) => g.tags.map((t) => [t, g.tags] as const))
+);
+const ALL_GROUP_TAGS = new Set<string>(SEAT_TAG_GROUPS.flatMap((g) => [...g.tags]));
+const MAX_SEAT_TAGS = 6;
+const MAX_TAG_LENGTH = 12;
+
+const editingTagMember = ref<{ seat: string; displayName: string } | null>(null);
+const tagDraft = ref<string[]>([]);
+const customTagInput = ref("");
+const savingTags = ref(false);
+const tagErrorMsg = ref("");
+
+function getMemberTags(m: ChatMember): string[] {
+  if (!Array.isArray(m.tags)) return [];
+  return m.tags.map((t) => (typeof t === "string" ? t.trim() : "")).filter(Boolean);
+}
+
+function seatTagClass(tag: string): string {
+  if (tag === "主要负责人" || tag === "执行主力" || tag === "辅助执行") return "primary";
+  if (tag === "能力顶尖" || tag === "能力强" || tag === "擅长常规任务") return "strong";
+  if (tag === "额度充足" || tag === "额度近乎无限") return "ok";
+  if (tag === "额度紧张") return "warn";
+  return "custom";
+}
+
+function openTagEditor(m: ChatMember) {
+  editingTagMember.value = { seat: m.seat, displayName: m.display_name || `${m.seat}席` };
+  tagDraft.value = [...getMemberTags(m)].slice(0, MAX_SEAT_TAGS);
+  customTagInput.value = "";
+  tagErrorMsg.value = "";
+}
+
+function closeTagEditor() {
+  if (savingTags.value) return;
+  editingTagMember.value = null;
+  tagErrorMsg.value = "";
+}
+
+function togglePresetTag(tag: string) {
+  tagErrorMsg.value = "";
+  const idx = tagDraft.value.indexOf(tag);
+  if (idx >= 0) {
+    tagDraft.value.splice(idx, 1);
+    return;
+  }
+  const groupTags = TAG_TO_GROUP.get(tag);
+  const next = groupTags ? tagDraft.value.filter((t) => !groupTags.includes(t)) : [...tagDraft.value];
+  if (next.length >= MAX_SEAT_TAGS) {
+    tagErrorMsg.value = `最多可设置 ${MAX_SEAT_TAGS} 个标签`;
+    return;
+  }
+  next.push(tag);
+  tagDraft.value = next;
+}
+
+function applyTagCombo(comboTags: readonly string[]) {
+  tagErrorMsg.value = "";
+  // 替换三组预设标签，同时保留所有自定义标签
+  const customTags = tagDraft.value.filter((t) => !ALL_GROUP_TAGS.has(t));
+  const next = [...comboTags, ...customTags];
+  if (next.length > MAX_SEAT_TAGS) {
+    tagErrorMsg.value = `套用后超过 ${MAX_SEAT_TAGS} 个上限，请先精简自定义标签`;
+    return;
+  }
+  tagDraft.value = next;
+}
+
+function addCustomTag() {
+  tagErrorMsg.value = "";
+  const cleaned = customTagInput.value.trim();
+  if (!cleaned) return;
+  if (Array.from(cleaned).length > MAX_TAG_LENGTH) {
+    tagErrorMsg.value = `单个标签最多 ${MAX_TAG_LENGTH} 个字符`;
+    return;
+  }
+  if (tagDraft.value.includes(cleaned)) {
+    customTagInput.value = "";
+    return;
+  }
+  const groupTags = TAG_TO_GROUP.get(cleaned);
+  const next = groupTags ? tagDraft.value.filter((t) => !groupTags.includes(t)) : [...tagDraft.value];
+  if (next.length >= MAX_SEAT_TAGS) {
+    tagErrorMsg.value = `最多可设置 ${MAX_SEAT_TAGS} 个标签`;
+    return;
+  }
+  next.push(cleaned);
+  tagDraft.value = next;
+  customTagInput.value = "";
+}
+
+function onCustomTagKeydown(e: KeyboardEvent) {
+  if (e.isComposing) return;
+  if (e.key === "Enter") {
+    e.preventDefault();
+    addCustomTag();
+  }
+}
+
+function removeDraftTag(tag: string) {
+  tagErrorMsg.value = "";
+  tagDraft.value = tagDraft.value.filter((t) => t !== tag);
+}
+
+function clearDraftTags() {
+  tagErrorMsg.value = "";
+  tagDraft.value = [];
+}
+
+async function saveSeatTags() {
+  if (!editingTagMember.value || savingTags.value) return;
+  savingTags.value = true;
+  tagErrorMsg.value = "";
+  const seat = editingTagMember.value.seat;
+  try {
+    await props.api(
+      `/api/v1/chat/channels/${encodeURIComponent(channelId.value)}/seats/${encodeURIComponent(seat)}/tags`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ tags: tagDraft.value }),
+      }
+    );
+    editingTagMember.value = null;
+    await loadState(false);
+  } catch (e: any) {
+    tagErrorMsg.value = e.message || "保存标签失败";
+  } finally {
+    savingTags.value = false;
+  }
+}
+
+function onWindowKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape" && editingTagMember.value && !savingTags.value) {
+    closeTagEditor();
+  }
+}
 const listEl = ref<HTMLElement | null>(null);
 const inputEl = ref<HTMLTextAreaElement | null>(null);
 const nowTs = ref(Date.now());
@@ -330,6 +480,7 @@ async function selectChannel(cid: string) {
   sendMode.value = "chat";
   selectedThreadId.value = null;
   targetSeats.value = [];
+  editingTagMember.value = null;
   errorMsg.value = "";
   const url = new URL(window.location.href);
   url.searchParams.set("channel", cid);
@@ -525,6 +676,7 @@ watch(
 
 onMounted(async () => {
   window.addEventListener("resize", syncInputHeight);
+  window.addEventListener("keydown", onWindowKeydown);
   nextTick(syncInputHeight);
   await loadChannels();
   await loadState(true);
@@ -538,6 +690,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener("resize", syncInputHeight);
+  window.removeEventListener("keydown", onWindowKeydown);
   if (pollTimer) clearInterval(pollTimer);
 });
 </script>
@@ -632,7 +785,21 @@ onUnmounted(() => {
             <span v-if="m.role_hint">{{ m.role_hint }} ｜ </span>
             活跃 {{ m.idle_seconds }}s 前 ｜ 空等 {{ m.empty_waits }} 次
           </div>
+          <div
+            v-if="getMemberTags(m).length"
+            class="seat-tags"
+            title="点击编辑标签"
+            data-testid="seat-tags-list"
+            @click="openTagEditor(m)"
+          >
+            <span v-for="tag in getMemberTags(m)" :key="tag" class="seat-tag" :class="seatTagClass(tag)">
+              {{ tag }}
+            </span>
+          </div>
           <div class="row" style="margin-top: 6px; gap: 6px">
+            <button class="btn" style="padding: 2px 7px; font-size: 11px" data-testid="seat-tags-btn" @click="openTagEditor(m)">
+              {{ getMemberTags(m).length ? "改标签" : "+ 标签" }}
+            </button>
             <button class="btn" style="padding: 2px 7px; font-size: 11px" @click="copyText(m.wakeup_prompt, `${m.seat} 席唤醒词`)">
               复制唤醒词
             </button>
@@ -868,6 +1035,130 @@ onUnmounted(() => {
         <p v-if="errorMsg" class="muted" style="color: var(--danger); margin: 6px 0 0">{{ errorMsg }}</p>
       </div>
     </section>
+
+    <!-- 席位标签编辑轻量弹层 -->
+    <div v-if="editingTagMember" class="modal-mask" data-testid="seat-tags-modal" @click.self="closeTagEditor">
+      <div class="modal-box tag-modal" role="dialog" aria-modal="true">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px">
+          <strong style="font-size: 15px">
+            {{ editingTagMember.seat }} 席标签 · {{ editingTagMember.displayName }}
+          </strong>
+          <button class="btn" style="padding: 2px 8px; font-size: 12px" :disabled="savingTags" @click="closeTagEditor">
+            关闭
+          </button>
+        </div>
+
+        <div class="muted" style="font-size: 12px; margin-bottom: 10px">
+          按当前频道与席位保存（同席重连自动继承）。每组内单选（再点可取消），最多 {{ MAX_SEAT_TAGS }} 个，每个 ≤{{ MAX_TAG_LENGTH }} 字。
+        </div>
+
+        <div class="tag-section-label">常用组合（一键套用，保留自定义，需手动保存）</div>
+        <div class="row" style="gap: 6px; margin-bottom: 12px">
+          <button
+            v-for="combo in SEAT_TAG_PRESET_COMBOS"
+            :key="combo.label"
+            type="button"
+            class="btn tag-combo-btn"
+            :disabled="savingTags"
+            :data-testid="`combo-tag-${combo.label}`"
+            @click="applyTagCombo(combo.tags)"
+          >
+            {{ combo.label }}
+          </button>
+        </div>
+
+        <div v-for="group in SEAT_TAG_GROUPS" :key="group.key" class="tag-group-row">
+          <span class="tag-group-label">{{ group.label }}</span>
+          <div class="row" style="gap: 6px; flex: 1; min-width: 0">
+            <button
+              v-for="preset in group.tags"
+              :key="preset"
+              type="button"
+              class="filter-pill"
+              :class="{ active: tagDraft.includes(preset) }"
+              :disabled="savingTags"
+              :data-testid="`preset-tag-${preset}`"
+              @click="togglePresetTag(preset)"
+            >
+              {{ preset }}
+            </button>
+          </div>
+        </div>
+
+        <div class="tag-section-label">自定义标签</div>
+        <div class="row tag-custom-row" style="gap: 6px; margin-bottom: 12px">
+          <input
+            v-model="customTagInput"
+            :maxlength="MAX_TAG_LENGTH"
+            :disabled="savingTags"
+            data-testid="custom-tag-input"
+            placeholder="输入自定义标签，回车添加（≤12字）"
+            style="flex: 1; min-width: 0; padding: 6px 8px; font-size: 12px"
+            @keydown="onCustomTagKeydown"
+          />
+          <button
+            type="button"
+            class="btn"
+            style="padding: 6px 10px; font-size: 12px; flex-shrink: 0"
+            data-testid="add-custom-tag-btn"
+            :disabled="savingTags || !customTagInput.trim()"
+            @click="addCustomTag"
+          >
+            添加
+          </button>
+        </div>
+
+        <div class="tag-section-label">当前已选（{{ tagDraft.length }}/{{ MAX_SEAT_TAGS }}）</div>
+        <div class="tag-draft-box">
+          <span v-if="!tagDraft.length" class="muted" style="font-size: 12px">未设置标签（保存将清空）</span>
+          <button
+            v-for="tag in tagDraft"
+            :key="tag"
+            type="button"
+            class="seat-tag tag-draft-chip"
+            :class="seatTagClass(tag)"
+            :disabled="savingTags"
+            title="点击移除"
+            @click="removeDraftTag(tag)"
+          >
+            <span>{{ tag }}</span>
+            <span class="tag-remove-x">×</span>
+          </button>
+        </div>
+
+        <p v-if="tagErrorMsg" class="muted" style="color: var(--danger); font-size: 12px; margin: 8px 0 0">
+          {{ tagErrorMsg }}
+        </p>
+
+        <div class="row tag-modal-footer">
+          <button
+            type="button"
+            class="btn"
+            style="font-size: 12px"
+            data-testid="clear-tags-btn"
+            :disabled="savingTags || !tagDraft.length"
+            @click="clearDraftTags"
+          >
+            清空
+          </button>
+          <div class="row" style="gap: 8px">
+            <button type="button" class="btn" style="font-size: 12px" :disabled="savingTags" @click="closeTagEditor">
+              取消
+            </button>
+            <button
+              type="button"
+              class="btn primary"
+              style="font-size: 12px"
+              data-testid="save-tags-btn"
+              :disabled="savingTags"
+              @click="saveSeatTags"
+            >
+              {{ savingTags ? "保存中..." : "保存" }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -880,6 +1171,134 @@ onUnmounted(() => {
   resize: none;
   overflow-y: hidden;
   box-sizing: border-box;
+}
+
+.seat-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+  cursor: pointer;
+}
+
+.seat-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 1px solid transparent;
+}
+
+.seat-tag.primary {
+  background: #dbeafe;
+  color: #1d4ed8;
+  border-color: #bfdbfe;
+}
+
+.seat-tag.ok {
+  background: #dcfce7;
+  color: #166534;
+  border-color: #bbf7d0;
+}
+
+.seat-tag.warn {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fde68a;
+}
+
+.seat-tag.strong {
+  background: #ede9fe;
+  color: #5b21b6;
+  border-color: #ddd6fe;
+}
+
+.seat-tag.custom {
+  background: #eef2f6;
+  color: #334155;
+  border-color: #dbe3ec;
+}
+
+.tag-modal {
+  max-width: 460px;
+  max-height: 90dvh;
+  overflow-y: auto;
+  padding: 16px;
+}
+
+.tag-combo-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+  border-style: dashed;
+}
+
+.tag-group-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.tag-group-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  line-height: 26px;
+  flex-shrink: 0;
+  min-width: 28px;
+}
+
+.tag-section-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 6px;
+}
+
+.tag-draft-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 36px;
+  align-items: center;
+  padding: 8px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.tag-draft-chip {
+  cursor: pointer;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.tag-remove-x {
+  font-weight: 700;
+  opacity: 0.75;
+}
+
+.tag-modal-footer {
+  justify-content: space-between;
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+@media (max-width: 520px) {
+  .tag-modal {
+    padding: 14px;
+  }
+  .tag-custom-row {
+    flex-wrap: nowrap;
+  }
 }
 
 @media (max-height: 720px) {

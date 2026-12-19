@@ -7,7 +7,9 @@ import socket
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -137,6 +139,21 @@ async def test_chatroom_full_lifecycle_privacy_and_persistent_heartbeat(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_unrelated_notifications_share_wait_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    binding = (await svc.join_channel(seat="A"))["binding"]
+    ticks = iter([0.0, 0.0, 1.0, 2.0])
+    monkeypatch.setattr("ai_meeting.application.chatroom.time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    notify = AsyncMock(side_effect=[True, True, False])
+    monkeypatch.setattr(svc.notifier, "wait_for_change", notify)
+
+    idle = await svc.wait_next(binding=binding, wait_seconds=5)
+    assert [call.kwargs["timeout"] for call in notify.await_args_list] == [5, 4, 3]
+    assert idle["action"] == "WAIT" and idle["n"] == 1
+
+
+@pytest.mark.asyncio
 async def test_chatroom_mcp_tools_end_to_end(tmp_path: Path) -> None:
     port = _free_port()
     cfg = AppConfig(host="127.0.0.1", port=port, data_dir=tmp_path / "data")
@@ -167,6 +184,11 @@ async def test_chatroom_mcp_tools_end_to_end(tmp_path: Path) -> None:
             st = _parse(await sess.call_tool("chat_status", {}))
             assert st["online_members"][0]["seat"] == "A"
 
+            invalid = _parse(await sess.call_tool("chat_wait", {"binding": ba, "hold_seconds": 601}))
+            assert invalid["error"]["code"] == "INVALID_PAYLOAD"
+            idle = _parse(await sess.call_tool("chat_wait", {"binding": ba, "wait_seconds": 1, "hold_seconds": 3}))
+            assert idle["action"] == "WAIT" and idle["n"] == 2
+
             # 用户从管理 API 提问
             resp = httpx.post(
                 f"{base_url}/api/v1/chat/channels/lobby/send",
@@ -178,7 +200,7 @@ async def test_chatroom_mcp_tools_end_to_end(tmp_path: Path) -> None:
             tid = resp.json()["thread"]["thread_id"]
 
             # AI 通过 chat_wait 拿到任务并用 chat_send 回复
-            tk = _parse(await sess.call_tool("chat_wait", {"binding": ba, "wait_seconds": 1}))
+            tk = _parse(await sess.call_tool("chat_wait", {"binding": ba, "wait_seconds": 1, "hold_seconds": 60}))
             assert tk["action"] == "TASK"
             assert tk["thread_id"] == tid
 
