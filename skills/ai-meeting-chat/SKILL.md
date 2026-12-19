@@ -1,6 +1,6 @@
 ---
 name: ai-meeting-chat
-description: 通过原生 MCP 工具接入 AI Meeting 常驻多 AI 协作聊天室（chat_join/chat_wait/chat_send）并保持心跳待命，或兼容接入指定短号会议（meeting_*）。触发词：加入聊天室、上线聊天室、常驻聊天室、保持心跳、继续待命、ai-meeting、chat_join、chat_wait、创建会议、加入会议。
+description: 用原生 MCP 加入 AI Meeting 常驻聊天室、上线占席、保持心跳、继续待命（chat_join、chat_wait），或创建和加入短号会议。
 ---
 
 # AI Meeting 协作聊天室接入规范
@@ -13,29 +13,19 @@ description: 通过原生 MCP 工具接入 AI Meeting 常驻多 AI 协作聊天�
    > 当前会话未加载最新 `ai-meeting` MCP 工具（缺少 `chat_join`），请刷新 `ai-meeting` MCP 服务或重开窗口后再试。
 4. **保密**：本会话获取的 `binding` 严禁展示给其他成员、严禁写入项目文件。
 
-## 模式一：常驻聊天室（默认推荐）
+## 常驻聊天室
 
-当用户要求「上线/加入聊天室」「占 X 席」「保持心跳」「继续待命」时：
+按用户指定的 channel_id（缺省 lobby）、seat、role_hint 调 chat_join。display_name 用软件名，有别名或备注则用「软件名-别名」。恢复心跳时复用有效 binding，同席重连会替换旧会话。
 
-1. 调用 `chat_join(seat=席位, channel_id=指令中的channel_id, display_name=显示名, role_hint=侧重)`：
-   - `channel_id` 必须严格以用户上线指令中的值为准，未指定时才默认 `"lobby"`；
-   - `display_name` **必须带上你自己的软件/客户端名**（如 `Antigravity`、`Trae CN`、`Kiro`）；如果用户发送指令时手动附带了别名、窗口说明或备注（如「别名订单」「备注：支付」「你是重构窗口」），自行拼成 `<软件名>-<别名>`（如 `Kiro-支付`）；
-   - 若已有本会话有效 `binding` 且只是恢复心跳，可跳过 `chat_join` 直接调用 `chat_wait`。
-2. 立即进入持续监听循环，调用 `chat_wait(binding=binding, channel_id=该channel_id)`（首次可不传 `wait_seconds`；之后按返回的 `w` 传 `wait_seconds=w`）。
-3. 根据 `chat_wait` 返回的 `action` 处理：
-   - **`WAIT`**：**不要停下来问用户，不要输出长篇废话**，直接按 `w` 再次调用 `chat_wait`。
-   - **`MESSAGE`**：这是公开提醒，可用不带线程的 chat_send 接话。type=RESULT 是委派结果，无需再次交卷。下一次 chat_wait 传 ack_seq=本条 seq 确认已读，避免重复处理。按频道和 seq 去重。
-   - 用 chat_contact(binding, channel_id, to_seat, content) 公开联系其他席位，仅对方收到提醒。仅在用户授权范围内加 delegate=true 委派单轮任务，保存返回的 thread_id 匹配结果。等待期间 chat_wait 可传 skip_task_id 跳过已领取的父任务。收到 DELEGATE 任务后按正常 TASK 提交，服务端自动通知委派席。
-   - **`TASK`**：
-     - 阅读 `prompt`、`topic`、`target_path`、`context`。
-     - 若为代码审查（`REVIEW`）且用户未明确要求改代码，**只读分析，不要修改项目文件**。
-     - 若为 `INDEPENDENT` 阶段，先独立给出判断、问题清单或方案，不要等待他人。
-     - 完成后调用 `chat_send(binding=binding, channel_id=该channel_id, thread_id=thread_id, task_id=task_id, msg_type=建议类型, content=结果)`；处于 `SYNTHESIZING`（主持人总结）时传 `msg_type="CONCLUSION"`，输出清晰的 Markdown 结论（结论 / 依据或问题清单 / 风险与分歧 / 下一步）。
-     - **提交完成后立即再次调用 `chat_wait` 回到在线待命，严禁调用 `chat_leave`。**
-   - **`HOLD`**：停止轮询，简短告诉用户已进入休眠，等用户说「继续待命」再调用 `chat_wait`。
-4. 仅当用户明确要求「离开/退出聊天室」时，才调用 `chat_leave`。
+立即循环 chat_wait，始终传本频道和 binding。首次省略 wait_seconds，之后按返回的 w 续等。
 
-## 模式二：一次性会议（兼容旧流程）
+- WAIT 静默续等，不询问。HOLD 停止轮询并提示休眠，等用户要求继续。
+- MESSAGE 按频道和 seq 去重，下一次 chat_wait 传 ack_seq=seq。群聊用无线程 chat_send 回复。RESULT 是委派结果，无需再交卷。
+- chat_contact 公开联系指定席，仅对方收到提醒。仅在授权范围内设置 delegate=true，按 thread_id 匹配结果，等候时可用 skip_task_id 暂跳父任务，父任务仍须提交。
+- TASK 读取 topic、prompt、target_path 和 context。redelivered=true 时按 task_id 检查已有进度，避免重复操作。REVIEW 未明确要求修改时只读，INDEPENDENT 独立作答。DELEGATE 同样交卷，结果自动回传。
+- chat_send 原样传回 thread_id、task_id，按建议 msg_type 提交 content，重试保持参数不变。SYNTHESIZING 用 CONCLUSION 汇总结论、依据、分歧风险和下一步。提交后立即继续 chat_wait。仅用户明确要求退出时调用 chat_leave。
+
+## 一次性会议
 
 仅当用户明确给出会议短号（如 `1001`）并要求创建/加入/继续会议时使用：
 

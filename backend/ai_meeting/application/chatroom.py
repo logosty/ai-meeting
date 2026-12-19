@@ -543,8 +543,8 @@ class ChatRoomService:
                     conn, channel_id=channel_id, thread_id=thread_id, assignee_seat=target,
                     phase="QA", round_num=1, now=now,
                     prompt=(
-                        f"{seat} 席委派（仅限用户授权范围）请处理以下内容：{body}。"
-                        "提交后系统将自动通知委派人；本委派无默认截止时间且不会自动取消，若无法完成请直接回交阻碍说明。"
+                        f"{seat} 委派（授权范围内）处理 topic，提交后自动通知；"
+                        "无默认截止或自动取消，受阻请直说。"
                     ),
                 )
             seq = self._append_msg(
@@ -556,8 +556,8 @@ class ChatRoomService:
         await self._after_commit(channel_id, seq)
         return {
             "ok": True, "seq": seq, "thread_id": thread_id, "to_seat": target,
-            "hint": "等待结果时 chat_wait 可传 skip_task_id 暂时跳过自己正在处理的任务。"
-                    if delegate else "消息已公开发送，仅目标席位收到提醒。",
+            "hint": "等待时可传 skip_task_id 跳过当前任务。"
+                    if delegate else "已公开发送，仅目标收到提醒。",
         }
 
     @staticmethod
@@ -585,8 +585,7 @@ class ChatRoomService:
             "ok": True, "action": "MESSAGE", "channel_id": channel_id,
             "from": row["sender_seat"] or row["sender_type"], "seq": row["seq"],
             "content": row["content"], "thread_id": row["thread_id"], "type": row["msg_type"],
-            "hint": "公开消息，无需交卷。可用 chat_send 不带线程发言，或 chat_contact 定向联系。"
-                    "请立即继续 chat_wait 并传 ack_seq 为本条 seq 确认已读。",
+            "hint": f"公开提醒勿交卷；可 chat_send 接话，下次 chat_wait 传 ack_seq={row['seq']}。",
         }
 
     async def wait_next(
@@ -650,26 +649,46 @@ class ChatRoomService:
                         "UPDATE chat_members SET empty_waits = 0 WHERE member_id = ?",
                         (m["member_id"],),
                     )
-                    # 取该线程下公开上下文消息（折叠本人消息，最多最近 15 条控制 Token）
+                    # 仅去掉原始派单与 topic 的重复，保留与原题同文的追问。
+                    topic_text = task["thread_topic"]
                     ctx_rows = conn.execute(
                         """
-                        SELECT seq, sender_type, sender_seat, sender_name, msg_type, content, created_at
+                        SELECT seq, sender_type, sender_seat, sender_name, msg_type, content
                         FROM chat_messages
-                        WHERE thread_id = ? AND visibility = 'PUBLIC'
+                        WHERE thread_id = ? AND visibility = 'PUBLIC' AND msg_type != 'TASK_DISPATCH'
+                          AND NOT (content = ? AND (msg_type = 'DELEGATE' OR
+                              (sender_type = 'USER' AND json_type(meta_json, '$.intent_kind') IS NOT NULL)))
                         ORDER BY seq DESC LIMIT 15
                         """,
-                        (task["thread_id"],),
+                        (task["thread_id"], topic_text),
                     ).fetchall()
-                    ctx_msgs = [
-                        {
-                            "seq": r["seq"],
-                            "from": r["sender_name"] or r["sender_seat"] or r["sender_type"],
-                            "seat": r["sender_seat"],
-                            "type": r["msg_type"],
-                            "text": "(本人已提交)" if r["sender_seat"] == m["seat"] and r["msg_type"] in ("OPINION", "REVIEW_FINDING") else r["content"],
-                        }
-                        for r in reversed(ctx_rows)
-                    ]
+                    # 长线程追问可能被后续意见挤出窗口，仍需让接收人看到本轮指令。
+                    if task["round_num"] > 1 and not any(row["sender_type"] == "USER" for row in ctx_rows):
+                        followup = conn.execute(
+                            """SELECT seq, sender_type, sender_seat, sender_name, msg_type, content
+                               FROM chat_messages WHERE thread_id = ? AND visibility = 'PUBLIC'
+                               AND sender_type = 'USER' AND msg_type = 'CHAT'
+                               ORDER BY seq DESC LIMIT 1""",
+                            (task["thread_id"],),
+                        ).fetchone()
+                        if followup:
+                            ctx_rows.append(followup)
+                    ctx_msgs: list[dict[str, Any]] = []
+                    for r in reversed(ctx_rows):
+                        ctx_msgs.append(
+                            {
+                                "seq": r["seq"],
+                                "from": r["sender_name"] or r["sender_seat"] or r["sender_type"],
+                                "seat": r["sender_seat"],
+                                "type": r["msg_type"],
+                                "text": (
+                                    "(本人已提交)"
+                                    if r["sender_seat"] == m["seat"]
+                                    and r["msg_type"] in ("OPINION", "REVIEW_FINDING")
+                                    else r["content"]
+                                ),
+                            }
+                        )
                     suggested_type = (
                         "CONCLUSION"
                         if task["phase"] == "SYNTHESIZING"
@@ -684,15 +703,14 @@ class ChatRoomService:
                         "redelivered": redelivered,
                         "kind": task["thread_kind"],
                         "phase": task["phase"],
-                        "topic": task["thread_topic"],
+                        "topic": topic_text,
                         "target_path": task["thread_target_path"],
                         "host_seat": task["thread_host_seat"],
                         "prompt": task["prompt"],
                         "context": ctx_msgs,
                         "reply_instruction": (
-                            f"完成后调用 chat_send(channel_id='{channel_id}', binding=..., "
-                            f"thread_id='{task['thread_id']}', task_id='{task['task_id']}', msg_type='{suggested_type}', content=...)，"
-                            "提交后立即继续调用 chat_wait 保持在线心跳待命。"
+                            f"chat_send(binding=...,content=...,channel_id='{channel_id}',thread_id='{task['thread_id']}',"
+                            f"task_id='{task['task_id']}',msg_type='{suggested_type}') 提交后即 chat_wait。"
                         ),
                     }
 
@@ -714,7 +732,7 @@ class ChatRoomService:
                     "ok": True,
                     "action": "HOLD",
                     "n": new_empty,
-                    "hint": "长时间无新消息，请暂停等待并告诉用户已进入休眠；用户说「继续」后重新调用 chat_wait。",
+                    "hint": "长期无任务，暂停并告知休眠；说继续再 chat_wait。",
                 }
             next_w = _compute_chat_backoff(new_empty, self.max_wait_seconds)
             return {
@@ -722,7 +740,7 @@ class ChatRoomService:
                 "action": "WAIT",
                 "w": next_w,
                 "n": new_empty,
-                "hint": f"无新任务，直接继续调用 chat_wait(wait_seconds={next_w}) 保持在线，不要停下来问用户。",
+                "hint": f"续调 chat_wait(wait_seconds={next_w})，勿问用户。",
             }
 
     async def submit_reply(
@@ -908,8 +926,8 @@ class ChatRoomService:
                             host_label = th["host_seat"] or participants[0]
                             for p_seat in participants:
                                 prompt = (
-                                    f"全部独立{'审查' if th['kind'] == 'REVIEW' else '提案'}已揭晓（主题：{th['topic']}）。"
-                                    f"请结合他人意见补充质疑、认可或收敛建议，之后由 {host_label} 席汇总最终结论。"
+                                    f"独立{'审查' if th['kind'] == 'REVIEW' else '提案'}已揭晓："
+                                    f"结合 context 质疑、认可或收敛，待 {host_label} 汇总。"
                                 )
                                 self._create_task_in_tx(
                                     conn,
@@ -941,10 +959,7 @@ class ChatRoomService:
                             assignee_seat=host_seat,
                             phase="SYNTHESIZING",
                             round_num=int(th["round_num"]),
-                            prompt=(
-                                f"各方意见已收齐（主题：{th['topic']}）。请作为主持人输出清晰的最终结论 Markdown"
-                                "（包含：结论、主要依据/问题清单、分歧与风险、建议下一步），用 msg_type='CONCLUSION' 提交。"
-                            ),
+                            prompt="意见已收齐：输出结论 Markdown（结论/依据或问题/分歧风险/下一步），msg_type='CONCLUSION'。",
                             now=now,
                         )
                         latest_seq = self._append_msg(
@@ -979,7 +994,7 @@ class ChatRoomService:
             receipt = {
                 "ok": True, "seq": latest_seq, "thread_id": thread_id,
                 "thread_phase": next_phase, "thread_done": thread_done,
-                "next_step": "请立即继续调用 chat_wait 保持在线心跳待命，不要退出聊天室。",
+                "next_step": "立即续调 chat_wait。",
             }
             if thread_id:
                 meta = {"task_id": task_id, "submitted_type": norm_type, "receipt": receipt}
@@ -1159,19 +1174,13 @@ class ChatRoomService:
 
             for p_seat in intent.participants:
                 if intent.kind == "REVIEW":
-                    target_tip = f"（重点路径：{intent.target_path}）" if intent.target_path else ""
-                    prompt = (
-                        f"【独立代码审查】用户要求：{body}{target_tip}。"
-                        "请先独立检查代码并给出问题清单（严重度/位置/影响/建议），全员交齐前彼此不可见。"
-                    )
+                    target_tip = "（见 target_path）" if intent.target_path else ""
+                    prompt = f"独立审查 topic{target_tip}：按严重度/位置/影响/建议列清单；交齐前互不可见。"
                 elif intent.kind == "DISCUSS":
-                    role_note = f"你是本次主持人（{p_seat} 席）。" if p_seat == intent.host_seat else f"本次由 {intent.host_seat} 席主持。"
-                    prompt = (
-                        f"【独立提案】用户要求：{body}。{role_note}"
-                        "请先独立提出你的方案、依据与权衡，全员交齐后统一揭晓并进入讨论。"
-                    )
+                    role_note = f"你主持({p_seat})" if p_seat == intent.host_seat else f"{intent.host_seat} 主持"
+                    prompt = f"独立提案：针对 topic 给方案/依据/权衡（{role_note}）；交齐后揭晓讨论。"
                 else:
-                    prompt = f"【群聊问答】用户提问：{body}。请直接简洁回答。"
+                    prompt = "针对 topic 简洁回答。"
 
                 tid = self._create_task_in_tx(
                     conn,
@@ -1193,7 +1202,7 @@ class ChatRoomService:
                         task_id=tid,
                         phase=init_phase,
                         prompt=prompt,
-                        meta={"kind": intent.kind, "target_path": intent.target_path},
+                        meta={"kind": intent.kind, "target_path": intent.target_path, "topic": body},
                     )
                 )
 
@@ -1268,7 +1277,7 @@ class ChatRoomService:
                     assignee_seat=p_seat,
                     phase=phase,
                     round_num=new_round,
-                    prompt=f"用户追问/补充指示：{body}。请结合本线程上下文继续讨论回应。",
+                    prompt="回应 context 最新追问。",
                     now=now,
                 )
         await self._after_commit(channel_id, latest_seq)

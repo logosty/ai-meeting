@@ -376,3 +376,84 @@ async def test_redelivered_flag_and_result_delivery_once(tmp_path: Path) -> None
 
     # 完成后受委派人不再重复领取该任务
     assert (await svc.wait_next(binding=b, wait_seconds=1))["action"] == "WAIT"
+
+
+@pytest.mark.asyncio
+async def test_task_payload_dedup_and_compact_hints(tmp_path: Path) -> None:
+    """验证 TASK 消除 topic/prompt/context 三重重复，保留必要上下文、重投、ACK 与回执语义。"""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    a = (await svc.join_channel(seat="A"))["binding"]
+    b = (await svc.join_channel(seat="B"))["binding"]
+
+    wait_resp = await svc.wait_next(binding=a, wait_seconds=1)
+    assert set(("ok", "action", "w", "n", "hint")).issubset(wait_resp)
+    assert f"wait_seconds={wait_resp['w']}" in wait_resp["hint"]
+
+    await svc.contact_seat(binding=a, to_seat="B", content="轻量提醒")
+    msg = await svc.wait_next(binding=b, wait_seconds=1)
+    assert msg["action"] == "MESSAGE" and f"ack_seq={msg['seq']}" in msg["hint"]
+    assert (await svc.wait_next(binding=b, ack_seq=msg["seq"], wait_seconds=1))["action"] == "WAIT"
+
+    long_topic = "核查常驻聊天室多轮委派与任务负载中的冗余字段，保留重投、ACK 与幂等回执语义。" * 3
+    job = await svc.contact_seat(binding=a, to_seat="B", content=long_topic, delegate=True)
+    task = await svc.wait_next(binding=b, wait_seconds=1)
+    assert task["action"] == "TASK" and task["topic"] == long_topic
+    assert task["redelivered"] is False
+    assert long_topic not in task["prompt"]
+    assert all(m["text"] != long_topic and m["type"] != "TASK_DISPATCH" for m in task["context"])
+    assert task["task_id"] in task["reply_instruction"] and task["thread_id"] in task["reply_instruction"]
+    assert "无默认截止" in task["prompt"] and "topic" in task["prompt"]
+
+    # 未提交重投仍返回同 task_id 且 redelivered=True
+    retry_task = await svc.wait_next(binding=b, wait_seconds=1)
+    assert retry_task["task_id"] == task["task_id"] and retry_task["redelivered"] is True
+
+    rec = await svc.submit_reply(binding=b, thread_id=job["thread_id"], task_id=task["task_id"], content="首轮结果")
+    assert rec["thread_done"] is True and "chat_wait" in rec["next_step"]
+    res_msg = await svc.wait_next(binding=a, wait_seconds=1)
+    assert res_msg["type"] == "RESULT" and res_msg["content"] == "首轮结果"
+    await svc.wait_next(binding=a, ack_seq=res_msg["seq"], wait_seconds=1)
+
+    # 追问：新追问正文仅出现在 context，不重复进 prompt；保留前轮结果供重连后追问
+    followup = "补充核对：若连续追问两次该如何展示？"
+    await svc.thread_followup(thread_id=job["thread_id"], text=followup)
+    fu_task = await svc.wait_next(binding=b, wait_seconds=1)
+    assert followup not in fu_task["prompt"]
+    assert sum(1 for m in fu_task["context"] if m["text"] == followup) == 1
+    assert any(m["type"] == "RESULT" and m["text"] == "首轮结果" for m in fu_task["context"])
+    assert long_topic not in json.dumps(fu_task["context"], ensure_ascii=False)
+    await svc.submit_reply(binding=b, thread_id=job["thread_id"], task_id=fu_task["task_id"], content="已补充")
+    res_msg2 = await svc.wait_next(binding=a, wait_seconds=1)
+    assert res_msg2["type"] == "RESULT" and res_msg2["content"] == "已补充"
+    assert (await svc.wait_next(binding=a, ack_seq=res_msg2["seq"], wait_seconds=1))["action"] == "WAIT"
+
+    # 审查三阶段：topic 均不重复进 prompt 或 context，他人意见完整保留
+    review_topic = "独立审查长轮询与增量裁剪逻辑并输出清单。" * 2
+    await svc.user_send(text=review_topic, mode="review", target_seats=["A", "B"])
+    ra = await svc.wait_next(binding=a, wait_seconds=1)
+    rb = await svc.wait_next(binding=b, wait_seconds=1)
+    assert review_topic not in ra["prompt"] and all(m["text"] != review_topic for m in ra["context"])
+    await svc.submit_reply(binding=a, thread_id=ra["thread_id"], task_id=ra["task_id"], msg_type="REVIEW_FINDING", content="发现A")
+    await svc.submit_reply(binding=b, thread_id=rb["thread_id"], task_id=rb["task_id"], msg_type="REVIEW_FINDING", content="发现B")
+    da = await svc.wait_next(binding=a, wait_seconds=1)
+    assert da["phase"] == "DISCUSSION" and review_topic not in da["prompt"]
+    assert any(m["text"] == "发现B" for m in da["context"])
+    assert any(m["text"] == "(本人已提交)" for m in da["context"])
+    assert all(m["type"] != "TASK_DISPATCH" and m["text"] != review_topic for m in da["context"])
+
+
+@pytest.mark.asyncio
+async def test_repeated_topic_followup_survives_context_window(tmp_path: Path) -> None:
+    """原题同文追问即使在长线程中也必须可见。"""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    binding = (await svc.join_channel(seat="A"))["binding"]
+    topic = "重新核对上次结果"
+    tid = (await svc.user_send(text=topic, mode="qa"))["thread"]["thread_id"]
+    for i in range(9):
+        task = await svc.wait_next(binding=binding, wait_seconds=1)
+        if i:
+            assert task["context"][-1]["text"] == topic
+        await svc.submit_reply(binding=binding, thread_id=tid, task_id=task["task_id"], content=f"核对 {i}")
+        await svc.thread_followup(thread_id=tid, text=topic)

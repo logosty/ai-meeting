@@ -1,4 +1,4 @@
-"""基于官方 MCP SDK (MCPServer) 的 13 个工具契约注册与统一错误处理。"""
+"""基于官方 MCP SDK (MCPServer) 的工具契约注册与统一错误处理。"""
 
 from __future__ import annotations
 
@@ -34,12 +34,8 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
     """构建绑定到指定 MeetingService（及可选常驻 ChatRoomService）的 MCPServer 实例。"""
     mcp = MCPServer(
         name="ai-meeting",
-        instructions=(
-            "本服务支持两种协作模式："
-            "1) 常驻聊天室（推荐）：用户要求连入/加入聊天室时调用 chat_join，保存 binding 并循环调用 chat_wait 保持心跳待命；"
-            "收到 WAIT 直接继续调用 chat_wait 不要停下问用户；收到 TASK 按要求完成并调用 chat_send 提交，随后立即回到 chat_wait，不要退出。"
-            "2) 一次性会议（兼容）：用户明确要求创建或加入某短号会议时调用 meeting_create/meeting_join -> meeting_ready -> meeting_next -> meeting_submit -> meeting_ack_end。"
-        ),
+        # 部分客户端会把全局说明附到每个工具，流程指引只写在相关工具上。
+        instructions="binding 保密。常驻用 chat_*，短号会议用 meeting_*。" if chat_service is not None else "binding 保密。",
     )
 
     async def _guard(coro: Any) -> dict[str, Any]:
@@ -56,13 +52,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             )
             return _error_envelope(err, service.clock.now().isoformat())
 
-    @mcp.tool(
-        description=(
-            "创建新的 AI Meeting 会议并占用主持席位。列出工具不会自动注册。"
-            "注意：若需 3 人或 4 人参会，必须在 seats 参数中显式传入全部席位列表（如 A/B/C）；"
-            "不传 seats 时默认仅创建 A、B 两席。"
-        )
-    )
+    @mcp.tool(description="创建短号会议并占主持席。默认 A/B，三人以上须列全 seats。随后 meeting_ready。")
     async def meeting_create(
         code: str,
         topic: str,
@@ -94,7 +84,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             )
         )
 
-    @mcp.tool(description="主动加入指定短号的会议并占领指定席位，返回仅属于本会话的 binding。")
+    @mcp.tool(description="按短号入席，保存私有 binding，随后 meeting_ready。")
     async def meeting_join(
         code: str,
         seat: str,
@@ -112,7 +102,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             )
         )
 
-    @mcp.tool(description="确认本席位已就绪，评估启动条件，或在空等超限后重置空等计数。")
+    @mcp.tool(description="就绪或重置空等计数，随后循环 meeting_next。")
     async def meeting_ready(
         room_id: str,
         binding: str,
@@ -130,7 +120,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             )
         )
 
-    @mcp.tool(description="主持席位控制：start、pause、resume、invite（候场邀席）。高权限变更请走管理面板。")
+    @mcp.tool(description="主持操作 start/pause/resume/invite，高权限操作用管理面板。")
     async def meeting_control(
         room_id: str,
         binding: str,
@@ -152,20 +142,14 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             )
         )
 
-    @mcp.tool(description="查看本场会议状态、缺席成员、版本、预算及恢复说明。")
+    @mcp.tool(description="查询状态、缺席、版本、预算和恢复指引。")
     async def meeting_status(
         room_id: str,
         binding: str,
     ) -> dict[str, Any]:
         return await _guard(service.status(room_id=room_id, binding=binding))
 
-    @mcp.tool(
-        description=(
-            "长轮询领取下一步任务或等待/暂停/结束指令。返回 TASK、WAIT、HOLD 或 END。"
-            "若不传 wait_seconds，服务端会自动使用渐进退避长轮询（15s→25s→35s→45s）；"
-            "收到 WAIT 时请按 recommended_wait_seconds 直接继续调用 meeting_next，不要停下来询问用户，直到收到 TASK、HOLD 或 END。"
-        )
-    )
+    @mcp.tool(description="长轮询，默认退避。WAIT 按 recommended_wait_seconds 继续，TASK 交 meeting_submit，HOLD 暂停，END 调 meeting_ack_end。")
     async def meeting_next(
         room_id: str,
         binding: str,
@@ -181,7 +165,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             )
         )
 
-    @mcp.tool(description="延长当前本人持有任务的有效租约。")
+    @mcp.tool(description="续租本人任务。")
     async def meeting_renew(
         room_id: str,
         binding: str,
@@ -201,7 +185,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             )
         )
 
-    @mcp.tool(description="提交当前租约任务的结构化结果。")
+    @mcp.tool(description="按 payload_template 交卷，继续 meeting_next。")
     async def meeting_submit(
         room_id: str,
         binding: str,
@@ -225,7 +209,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             )
         )
 
-    @mcp.tool(description="发送公开会议消息（可选定向席位与引用序号）。独立提案阶段受限。")
+    @mcp.tool(description="发公开消息，可定向或引用。独立提案阶段受限。")
     async def meeting_message(
         room_id: str,
         binding: str,
@@ -245,7 +229,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             )
         )
 
-    @mcp.tool(description="按游标读取本人有权查看的会议历史事件（默认 50 条，上限 100）。")
+    @mcp.tool(description="按游标读可见事件，默认 50 条，最多 100。")
     async def meeting_history(
         room_id: str,
         binding: str,
@@ -261,7 +245,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             )
         )
 
-    @mcp.tool(description="获取已生成的会议报告（默认只返回 rendered_md，传 include_facts=True 可附带结构化 facts）。")
+    @mcp.tool(description="取 rendered_md，include_facts 可附结构化事实。")
     async def meeting_report(
         room_id: str,
         binding: str,
@@ -277,7 +261,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             )
         )
 
-    @mcp.tool(description="主动退出会议并撤销当前参会凭据，非终态关键席离开将触发暂停。")
+    @mcp.tool(description="离会并撤销凭据，未结束时关键席离开会暂停会议。")
     async def meeting_leave(
         room_id: str,
         binding: str,
@@ -288,7 +272,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             service.leave(room_id=room_id, binding=binding, request_id=_ensure_id(request_id, "req"), reason=reason)
         )
 
-    @mcp.tool(description="确认已领取结束通知或已向用户展示报告，随后停止轮询。")
+    @mcp.tool(description="确认收到结束通知或已展示报告，停止轮询。")
     async def meeting_ack_end(
         room_id: str,
         binding: str,
@@ -310,12 +294,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
 
     if chat_service is not None:
 
-        @mcp.tool(
-            description=(
-                "连入常驻多 AI 协作聊天室（默认 channel_id='lobby'），占领指定席位并获取本会话 binding。"
-                "同一席位重连会自动替换旧会话。拿到 binding 后请立即循环调用 chat_wait 保持心跳待命。"
-            )
-        )
+        @mcp.tool(description="常驻入席，同席重连替换旧会话。保存 binding，立即循环 chat_wait。")
         async def chat_join(
             seat: str,
             channel_id: str = "lobby",
@@ -331,12 +310,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
                 )
             )
 
-        @mcp.tool(
-            description=(
-                "常驻聊天室心跳长轮询。无任务时返回超精简 WAIT（包含建议等待秒数 w）；"
-                "收到 WAIT 时请直接继续调用 chat_wait(wait_seconds=w) 不要停下来询问用户，收到 MESSAGE 可直接聊天，下一次 chat_wait 传 ack_seq=消息序号，收到 RESULT 无需再次交卷。"
-            )
-        )
+        @mcp.tool(description="心跳长轮询。WAIT 直接按 w 续等，MESSAGE 下次传 ack_seq=seq，RESULT 无需交卷，TASK 用 chat_send，HOLD 暂停。")
         async def chat_wait(
             binding: str,
             channel_id: str = "lobby",
@@ -354,12 +328,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
                 )
             )
 
-        @mcp.tool(
-            description=(
-                "回复任务时请原样传回 chat_wait 的 thread_id 与 task_id，重试沿用相同参数。支持群聊回复、独立审查意见、交叉评议或主持人最终结论（msg_type='CONCLUSION'）。"
-                "提交完成后请立即继续调用 chat_wait 保持在线待命，不要退出聊天室。"
-            )
-        )
+        @mcp.tool(description="群聊不带线程。交卷回传 thread_id、task_id 和建议类型，主持总结用 CONCLUSION。重试参数不变，提交后立即续调 chat_wait。")
         async def chat_send(
             binding: str,
             content: str,
@@ -381,10 +350,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
                 )
             )
 
-        @mcp.tool(description=(
-            "向同房间另一席公开发消息，仅提醒对方。delegate=True 委派单轮任务，"
-            "对方提交后 chat_wait 自动收到 RESULT 消息。委派不会代替你提交当前任务。"
-        ))
+        @mcp.tool(description="公开联系，仅提醒目标。授权内 delegate=true 委派，chat_wait 收 RESULT，父任务仍须提交。")
         async def chat_contact(
             binding: str, to_seat: str, content: str, channel_id: str = "lobby", delegate: bool = False,
         ) -> dict[str, Any]:
@@ -392,14 +358,14 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
                 binding=binding, channel_id=channel_id, to_seat=to_seat, content=content, delegate=delegate,
             ))
 
-        @mcp.tool(description="查看常驻聊天室当前在线席位与进行中的子任务线程。")
+        @mcp.tool(description="查在线席位和活跃线程。")
         async def chat_status(channel_id: str = "lobby") -> dict[str, Any]:
             try:
                 return chat_service.get_public_status(channel_id=channel_id)
             except MeetingError as exc:
                 return _error_envelope(exc, service.clock.now().isoformat())
 
-        @mcp.tool(description="主动退出常驻聊天室并下线（平时子任务完成后不要调用此工具，保持待命）。")
+        @mcp.tool(description="仅用户明确要求退出时下线。")
         async def chat_leave(
             binding: str,
             channel_id: str = "lobby",

@@ -50,11 +50,15 @@ _FOLD_SELF_EVENT_TYPES = {
     "CRITIQUE_SUBMITTED",
     "RESPOND_SUBMITTED",
     "RESOLVE_SUBMITTED",
+    "ISSUE_RESOLVED",
     "SYNTHESIZE_SUBMITTED",
+    "PROPOSAL_SYNTHESIZED",
     "IMPLEMENT_SUBMITTED",
     "ADDRESS_SUBMITTED",
     "REVIEW_SUBMITTED",
     "ARBITRATE_SUBMITTED",
+    "ARBITRATION_SUBMITTED",
+    "MEMBER_MESSAGE",
 }
 
 
@@ -604,7 +608,7 @@ class MeetingService:
                     "binding": binding,
                     "status": RoomStatus.LOBBY.value,
                     "missing_seats": missing,
-                    "next_step": "请调用 meeting_ready 确认就绪，然后循环调用 meeting_next。",
+                    "next_step": "先调 meeting_ready，再循环调 meeting_next。",
                 },
                 room_version=1,
             )
@@ -723,7 +727,7 @@ class MeetingService:
                     "binding": binding,
                     "status": room["status"],
                     "missing_seats": missing,
-                    "next_step": "请调用 meeting_ready 确认就绪，然后循环调用 meeting_next。",
+                    "next_step": "先调 meeting_ready，再循环调 meeting_next。",
                 },
                 room_version=new_ver,
             )
@@ -1088,15 +1092,14 @@ class MeetingService:
                         delivered_md = full_md
                         truncated = False
                         inst = (
-                            "会议已结束。report_md 已包含完整报告（无需重复调用 meeting_report），"
-                            "请向用户汇报后调用 meeting_ack_end 并停止轮询。"
+                            "已结束，report_md 为全文（勿重调 meeting_report）；汇报后调 meeting_ack_end 并停轮询。"
                             if is_host
-                            else "会议已结束，请简要确认结论并调用 meeting_ack_end 后停止轮询。"
+                            else "已结束，确认结论后调 meeting_ack_end 并停轮询。"
                         )
                     else:
-                        delivered_md = full_md[:800] + "\n\n...（完整报告已精简，如需全文请调用 meeting_report）"
+                        delivered_md = full_md[:800] + "\n\n...（已精简，全文调 meeting_report）"
                         truncated = True
-                        inst = "会议已结束，以上为结论摘要；请调用 meeting_ack_end 后退出（如需全文可调 meeting_report）。"
+                        inst = "已结束（摘要，全文调 meeting_report）；调 meeting_ack_end 后退出。"
                     return self._envelope(
                         {
                             "action": NextActionType.END.value,
@@ -1113,8 +1116,8 @@ class MeetingService:
                     return self._envelope(
                         {
                             "action": NextActionType.HOLD.value,
-                            "reason": f"会议当前处于 {room['status']} 状态，停止自动派发。",
-                            "recovery_hint": f"请在问题解决并恢复后输入「继续 {room['code']} 会议」。",
+                            "reason": f"会议处于 {room['status']}，已停派发。",
+                            "recovery_hint": f"恢复后输入「继续 {room['code']} 会议」。",
                         },
                         room_version=int(room["version"]),
                     )
@@ -1166,7 +1169,15 @@ class MeetingService:
                             continue
                         content_obj = json.loads(e["content_json"])
                         if e["actor"] == p["seat"] and etype in _FOLD_SELF_EVENT_TYPES:
-                            content_obj = {"self_submitted": True}
+                            if etype == "PROPOSAL_SYNTHESIZED" and isinstance(content_obj, dict):
+                                content_obj = {
+                                    "self_submitted": True,
+                                    "proposal_rev": content_obj.get("proposal_rev"),
+                                    "digest": content_obj.get("digest"),
+                                    "open_issues": content_obj.get("open_issues", []),
+                                }
+                            else:
+                                content_obj = {"self_submitted": True}
                         elif (
                             etype == "DRAFTS_REVEALED"
                             and isinstance(content_obj, dict)
@@ -1176,6 +1187,21 @@ class MeetingService:
                             drafts_copy = dict(content_obj["drafts"])
                             drafts_copy[p["seat"]] = {"self_draft_omitted": True}
                             content_obj = {**content_obj, "drafts": drafts_copy}
+                        elif (
+                            etype == "BALLOTS_REVEALED"
+                            and isinstance(content_obj, dict)
+                            and isinstance(content_obj.get("ballots"), list)
+                        ):
+                            # 折叠本人选票的长理由，保留表决 choice 与他人完整选票
+                            ballots_folded = [
+                                (
+                                    {**{k: v for k, v in b.items() if k != "reason"}, "self_ballot_omitted": True}
+                                    if isinstance(b, dict) and b.get("seat") == p["seat"]
+                                    else b
+                                )
+                                for b in content_obj["ballots"]
+                            ]
+                            content_obj = {**content_obj, "ballots": ballots_folded}
                         ev_list.append(
                             {
                                 "seq": e["seq"],
@@ -1203,7 +1229,7 @@ class MeetingService:
                             "payload_template": get_payload_template(TaskKind(task["kind"]), room["template"]),
                             "events": ev_list,
                             "next_cursor": next_cur,
-                            "constraints": "只完成本次任务并按 payload_template 结构调用 meeting_submit；禁止修改无关权限。",
+                            "constraints": "仅完成本任务，按 payload_template 调 meeting_submit，勿越权。",
                         },
                         room_version=int(room["version"]),
                     )
@@ -1231,8 +1257,8 @@ class MeetingService:
                 return self._envelope(
                     {
                         "action": NextActionType.HOLD.value,
-                        "reason": f"连续空等待已达上限（{new_empty}/{self.config.max_empty_waits}）。",
-                        "recovery_hint": f"请暂停轮询，稍后在原会话输入「继续 {room['code']} 会议」。",
+                        "reason": f"连续空等达上限（{new_empty}/{self.config.max_empty_waits}）。",
+                        "recovery_hint": f"已停轮询，稍后输入「继续 {room['code']} 会议」。",
                     },
                     room_version=int(room["version"]),
                 )
@@ -1245,7 +1271,7 @@ class MeetingService:
                 ).fetchall()
             ]
             wait_target_msg = (
-                f"正在等待 {', '.join(working_seats)} 处理中，" if working_seats else "暂无可领取任务，"
+                f"等 {','.join(working_seats)} 处理中，" if working_seats else "暂无任务，"
             )
             return self._envelope(
                 {
@@ -1255,7 +1281,7 @@ class MeetingService:
                     "empty_waits": new_empty,
                     "max_empty_waits": self.config.max_empty_waits,
                     "waiting_for": working_seats,
-                    "hint": f"{wait_target_msg}请直接继续调用 meeting_next(wait_seconds={next_wait_s})，不要中断询问用户，除非收到 HOLD 或 END。",
+                    "hint": f"{wait_target_msg}继续调 meeting_next(wait_seconds={next_wait_s})，勿问用户。",
                 },
                 room_version=int(room["version"]),
             )
@@ -1381,7 +1407,7 @@ class MeetingService:
                     "seq": seq,
                     "phase": room["phase"],
                     "status": room["status"],
-                    "next_action": "请继续调用 meeting_next 领取下一步任务或结束通知。",
+                    "next_action": "继续调 meeting_next。",
                 },
                 room_version=int(room["version"]),
             )
