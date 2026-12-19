@@ -284,11 +284,17 @@ async def test_free_chat_and_seat_delivery(tmp_path: Path) -> None:
     svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
     a = (await svc.join_channel(seat="A"))["binding"]
     b = (await svc.join_channel(seat="B"))["binding"]
-    assert (await svc.user_send(text="讨论交叉审核"))["thread"] is None
+    broadcast = await svc.user_send(text="讨论交叉审核")
+    assert broadcast["thread"] is None and broadcast["notified"] == ["A", "B"]
+    assert (await svc.wait_next(binding=a))["seq"] == broadcast["seq"]
+    assert (await svc.wait_next(binding=b))["seq"] == broadcast["seq"]
+    assert (await svc.wait_next(binding=a, ack_seq=broadcast["seq"], wait_seconds=1))["action"] == "WAIT"
+    offline_mention = await svc.user_send(text="@Z 单独找离线席位", mode="chat")
+    assert offline_mention["thread"] is None and offline_mention["notified"] == []
     chat = await svc.user_send(text="@b 讨论审核", mode="auto")
     assert chat["notified"] == ["B"] and chat["thread"] is None
     assert not svc.get_channel_state()["threads"]
-    assert (await svc.wait_next(binding=b))["seq"] == chat["seq"]
+    assert (await svc.wait_next(binding=b, ack_seq=broadcast["seq"]))["seq"] == chat["seq"]
     note = await svc.contact_seat(binding=a, to_seat="B", content="补充背景")
     msg = await svc.wait_next(binding=b, ack_seq=chat["seq"])
     assert msg["seq"] == note["seq"] and msg["from"] == "A"

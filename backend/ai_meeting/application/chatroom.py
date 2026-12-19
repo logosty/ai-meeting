@@ -1056,7 +1056,8 @@ class ChatRoomService:
                     targets = self._validate_targets(target_seats, online)
                 else:
                     mentions = {match[1].upper() for match in _MENTION_RE.finditer(body) if match[1]}
-                    targets = [seat for seat in online if seat in mentions]
+                    # 未点名时默认提醒全体在线席位；显式 @ 了离线席位时保持空列表，避免误唤醒全员。
+                    targets = [seat for seat in online if seat in mentions] if mentions else online
                 seq = self._append_msg(
                     conn, channel_id=channel_id, sender_type="USER", sender_name="我",
                     msg_type="CHAT", target_seats=targets, content=body,

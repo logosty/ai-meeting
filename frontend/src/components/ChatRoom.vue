@@ -670,7 +670,7 @@ onUnmounted(() => {
             v-model="inputText"
             rows="2"
             data-testid="chat-input"
-            :placeholder="selectedThreadId ? '输入追问内容（Option/Alt+Enter 发送，Enter 换行）' : sendMode === 'chat' ? '公开聊天，@B 提醒 B，未点名时仅发到群里（Alt+Enter 发送）' : '输入任务内容，未指定参与者时默认全员参与（Alt+Enter 发送）'"
+            :placeholder="selectedThreadId ? '输入追问内容（Option/Alt+Enter 发送，Enter 换行）' : sendMode === 'chat' ? '公开聊天，@B 仅提醒 B，未点名时默认全体响应（Alt+Enter 发送）' : '输入任务内容，未指定参与者时默认全员参与（Alt+Enter 发送）'"
             style="flex: 1; resize: vertical; min-height: 46px"
             @keydown="onInputKeydown"
           ></textarea>
