@@ -292,20 +292,91 @@ class ChatRoomService:
             return "ONLINE", idle_s
         return "STALE", idle_s
 
-    def _build_wakeup_prompt(self, channel_id: str, seat: str, display_name: str) -> str:
-        name = display_name or seat
+    def _next_channel_number(self, conn: sqlite3.Connection) -> str:
+        """分配递增数字聊天室编号（从 101 开始递增）。"""
+        rows = conn.execute("SELECT channel_id FROM chat_channels").fetchall()
+        nums = [int(r["channel_id"]) for r in rows if str(r["channel_id"]).isdigit()]
+        return str((max(nums) + 1) if nums else 101)
+
+    async def create_channel(self, *, topic: str = "") -> dict[str, Any]:
+        """新建多开聊天室：编号自动 +1，传入主题则用主题，未传则默认为「聊天室 {编号}」。"""
+        raw_topic = (topic or "").strip()
+        now = self.clock.now().isoformat()
+        with self.db.write() as conn:
+            channel_id = self._next_channel_number(conn)
+            name = raw_topic if raw_topic else f"聊天室 {channel_id}"
+            conn.execute(
+                "INSERT INTO chat_channels(channel_id, name, description, created_at) VALUES (?, ?, ?, ?)",
+                (
+                    channel_id,
+                    name,
+                    "独立协作聊天室，上线一次保持心跳待命，由你随时发话派活。",
+                    now,
+                ),
+            )
+            seq = self._append_msg(
+                conn,
+                channel_id=channel_id,
+                sender_type="SYSTEM",
+                msg_type="SYSTEM",
+                content=f"已创建【{name}】（编号 {channel_id}），请复制左侧席位指令让各 AI 上线。",
+                created_at=now,
+            )
+        await self._after_commit(channel_id, seq)
+        return {
+            "ok": True,
+            "channel": {
+                "channel_id": channel_id,
+                "name": name,
+                "created_at": now,
+                "active_members": 0,
+                "active_threads": 0,
+            },
+        }
+
+    async def delete_channel(self, *, channel_id: str) -> dict[str, Any]:
+        """删除非默认聊天室及其历史记录。"""
+        if channel_id == DEFAULT_CHANNEL_ID:
+            raise MeetingError(ErrorCode.FORBIDDEN, "默认主聊天室不可删除。", http_status=409)
+        with self.db.write() as conn:
+            exists = conn.execute(
+                "SELECT channel_id FROM chat_channels WHERE channel_id = ?", (channel_id,)
+            ).fetchone()
+            if exists is None:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, f"聊天室 {channel_id} 不存在。", http_status=404)
+            conn.execute("DELETE FROM chat_channels WHERE channel_id = ?", (channel_id,))
+        return {"ok": True, "deleted": True, "channel_id": channel_id}
+
+    def _format_topic_prefix(self, channel_id: str, channel_name: str) -> str:
+        name = (channel_name or "").strip() or (
+            DEFAULT_CHANNEL_NAME if channel_id == DEFAULT_CHANNEL_ID else f"聊天室 {channel_id}"
+        )
+        if channel_id.isdigit() and name != f"聊天室 {channel_id}":
+            return f"主题：{name}（聊天室 {channel_id}）。"
+        return f"主题：{name}（channel_id={channel_id}）。"
+
+    def _build_wakeup_prompt(self, channel_id: str, channel_name: str, seat: str, display_name: str) -> str:
+        name = display_name or f"{seat} 席"
+        prefix = self._format_topic_prefix(channel_id, channel_name)
         return (
-            f"继续在 AI Meeting 常驻聊天室（{channel_id}）的 {seat} 席（{name}）保持心跳待命。"
+            f"{prefix}"
+            f"继续在 AI Meeting 常驻聊天室 {seat} 席（{name}，channel_id={channel_id}）保持心跳待命。"
             "直接调用原生 MCP 工具 chat_wait（若丢失 binding 再调 chat_join）；"
-            "禁止读项目源码或用命令探测端口，若无 chat_wait 工具立刻停下提醒我刷新 MCP，收到 WAIT 不要停下来问我。"
+            "上线阶段勿搜/读 ai-meeting 协调服务本身源码或探测其端口，若无 chat_wait 工具立刻停下提醒我刷新 MCP，收到 WAIT 不要停下来问我。"
+            "接到聊天室派发的业务/审查任务后可正常读取目标业务代码。"
         )
 
-    def _build_join_prompt(self, channel_id: str, seat: str, display_name: str, role_hint: str) -> str:
+    def _build_join_prompt(
+        self, channel_id: str, channel_name: str, seat: str, display_name: str, role_hint: str
+    ) -> str:
+        prefix = self._format_topic_prefix(channel_id, channel_name)
         role_txt = f"，侧重：{role_hint}" if role_hint else ""
         return (
-            f"上线 AI Meeting 常驻聊天室 {seat} 席（{display_name}，channel_id={channel_id}{role_txt}）。"
+            f"{prefix}"
+            f"上线 AI Meeting 常驻聊天室 {seat} 席（昵称：{display_name}，channel_id={channel_id}{role_txt}）。"
             "直接调用原生 MCP 工具 chat_join 并循环调用 chat_wait 保持心跳（提交后立即回 chat_wait，勿退出）；"
-            "禁止读项目源码或用命令探测端口，若当前没有 chat_join 工具请立刻停下提醒我刷新 MCP。"
+            "上线阶段勿搜/读 ai-meeting 协调服务本身源码或探测其端口，若当前没有 chat_join 工具请立刻停下提醒我刷新 MCP。"
+            "接到聊天室派发的业务/审查任务后可正常读取目标业务代码。"
         )
 
     # ---------------- MCP 端工具方法 ----------------
@@ -1093,22 +1164,25 @@ class ChatRoomService:
                         "idle_seconds": idle_s,
                         "empty_waits": int(m["empty_waits"] or 0),
                         "last_seen": m["last_seen"],
-                        "wakeup_prompt": self._build_wakeup_prompt(channel_id, m["seat"], m["display_name"]),
+                        "wakeup_prompt": self._build_wakeup_prompt(
+                            channel_id, ch["name"], m["seat"], m["display_name"]
+                        ),
                     }
                 )
 
-            # 预置快捷上线指令（无论是否已连上都方便复制）
+            # 预置中性席位上线指令（不绑定具体 IDE 工具名，支持同工具多窗口参会）
             presets = [
-                ("A", "Antigravity", "主持与全局设计"),
-                ("B", "Trae CN", "架构与代码实现审查"),
-                ("C", "Kiro", "业务边界与测试审查"),
+                ("A", "A 席", "主持与全局设计"),
+                ("B", "B 席", "架构与代码实现审查"),
+                ("C", "C 席", "业务边界与测试审查"),
+                ("D", "D 席", "补充审查与验证"),
             ]
             join_guides = [
                 {
                     "seat": s,
                     "display_name": dn,
                     "role_hint": rh,
-                    "prompt": self._build_join_prompt(channel_id, s, dn, rh),
+                    "prompt": self._build_join_prompt(channel_id, ch["name"], s, dn, rh),
                 }
                 for s, dn, rh in presets
             ]

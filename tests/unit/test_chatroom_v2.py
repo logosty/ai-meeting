@@ -176,3 +176,46 @@ async def test_chatroom_mcp_tools_end_to_end(tmp_path: Path) -> None:
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_chatroom_multi_channel_numbering_neutral_seats_and_topic_prompt(tmp_path: Path) -> None:
+    """支持多开聊天室自动编号 +1、主题默认「聊天室 {编号}」、上线提示词开头体现主题且席位不绑定工具名。"""
+    from ai_meeting.domain.errors import MeetingError
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    db = Database(cfg.db_path)  # type: ignore[arg-type]
+    svc = ChatRoomService(db=db, config=cfg, clock=FakeClock())
+
+    # 1. 不填主题 -> 101 / 「聊天室 101」
+    c1 = (await svc.create_channel())["channel"]
+    assert c1["channel_id"] == "101"
+    assert c1["name"] == "聊天室 101"
+
+    # 2. 填主题 -> 102 / 自定义主题
+    c2 = (await svc.create_channel(topic="登录接口重构评审"))["channel"]
+    assert c2["channel_id"] == "102"
+    assert c2["name"] == "登录接口重构评审"
+
+    st2 = svc.get_channel_state(channel_id="102")
+    assert st2["channel"]["name"] == "登录接口重构评审"
+    guides = st2["join_guides"]
+    assert len(guides) == 4
+    first_prompt = guides[0]["prompt"]
+    assert first_prompt.startswith("主题：登录接口重构评审（聊天室 102）。")
+    assert "channel_id=102" in first_prompt
+    for g in guides:
+        for tool_name in ("Antigravity", "Trae", "Kiro"):
+            assert tool_name not in g["display_name"]
+            assert tool_name not in g["prompt"]
+
+    # 3. 两个聊天室互不串消息、默认主聊天室不可删
+    await svc.join_channel(channel_id="101", seat="A", display_name="A 席")
+    await svc.join_channel(channel_id="102", seat="A", display_name="A 席")
+    assert len(svc.get_channel_state(channel_id="101")["members"]) == 1
+    assert len(svc.get_channel_state(channel_id="102")["members"]) == 1
+
+    with pytest.raises(MeetingError):
+        await svc.delete_channel(channel_id="lobby")
+    assert (await svc.delete_channel(channel_id="101"))["deleted"] is True
+    assert all(c["channel_id"] != "101" for c in svc.list_channels())

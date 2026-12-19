@@ -11,6 +11,10 @@ from ai_meeting.api.admin_routes import _verify_admin
 from ai_meeting.domain.errors import MeetingError
 
 
+class CreateChannelBody(BaseModel):
+    topic: str = ""
+
+
 class ChatSendBody(BaseModel):
     text: str
     mode: str = "auto"  # auto | qa | discuss | review
@@ -30,6 +34,26 @@ def build_chat_router() -> APIRouter:
     @router.get("/channels", dependencies=[Depends(_verify_admin)])
     async def list_channels(request: Request) -> dict[str, Any]:
         return {"ok": True, "channels": request.app.state.chat_service.list_channels()}
+
+    @router.post("/channels", dependencies=[Depends(_verify_admin)])
+    async def create_channel(body: CreateChannelBody, request: Request) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.create_channel(topic=body.topic)
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.delete("/channels/{channel_id}", dependencies=[Depends(_verify_admin)])
+    async def delete_channel(channel_id: str, request: Request) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.delete_channel(channel_id=channel_id)
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
 
     @router.get("/channels/{channel_id}/state", dependencies=[Depends(_verify_admin)])
     async def get_state(

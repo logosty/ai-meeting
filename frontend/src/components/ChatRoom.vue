@@ -2,6 +2,15 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { renderSafeMarkdown } from "../safeMarkdown";
 
+interface ChatChannel {
+  channel_id: string;
+  name: string;
+  description: string;
+  created_at: string;
+  active_members: number;
+  active_threads: number;
+}
+
 interface ChatMember {
   member_id: string;
   seat: string;
@@ -61,10 +70,18 @@ interface ChatMessage {
 const props = defineProps<{
   api: <T = any>(path: string, init?: RequestInit) => Promise<T>;
   copyText: (text: string, label?: string) => Promise<void>;
+  askConfirm: (title: string, impact: string, fn: () => Promise<void>) => void;
   refreshTick: number;
 }>();
 
-const channelId = ref("lobby");
+const initialChannel = new URLSearchParams(window.location.search).get("channel") || "lobby";
+const channelId = ref(initialChannel);
+const channels = ref<ChatChannel[]>([]);
+const currentChannelName = ref("主聊天室");
+const showNewChannel = ref(false);
+const newChannelTopic = ref("");
+const creatingChannel = ref(false);
+
 const members = ref<ChatMember[]>([]);
 const joinGuides = ref<JoinGuide[]>([]);
 const threads = ref<ChatThread[]>([]);
@@ -91,6 +108,25 @@ const visibleMessages = computed(() => {
 const onlineCount = computed(
   () => members.value.filter((m) => m.online_status === "ONLINE" || m.online_status === "WORKING").length
 );
+
+const missingGuides = computed(() => {
+  const joinedSeats = new Set(members.value.map((m) => m.seat.toUpperCase()));
+  return joinGuides.value.filter((g) => !joinedSeats.has(g.seat.toUpperCase()) && g.seat !== "D");
+});
+
+const displayedGuides = computed(() => {
+  return showGuides.value ? joinGuides.value : missingGuides.value;
+});
+
+const headerTitle = computed(() => {
+  if (selectedThreadId.value) return "任务线程对话（追问模式）";
+  const cid = channelId.value;
+  const cname = currentChannelName.value || (cid === "lobby" ? "主聊天室" : `聊天室 ${cid}`);
+  if (/^\d+$/.test(cid) && cname !== `聊天室 ${cid}`) {
+    return `#${cid} · ${cname}`;
+  }
+  return `${cname} · 持续心跳待命`;
+});
 
 const statusLabel: Record<string, string> = {
   ONLINE: "在线待命",
@@ -145,15 +181,83 @@ async function scrollToBottom() {
   }
 }
 
+async function loadChannels() {
+  try {
+    const res = await props.api<{ channels: ChatChannel[] }>("/api/v1/chat/channels");
+    channels.value = res.channels;
+    const hit = res.channels.find((c) => c.channel_id === channelId.value);
+    if (hit) {
+      currentChannelName.value = hit.name;
+    } else if (res.channels.length) {
+      channelId.value = res.channels[0].channel_id;
+      currentChannelName.value = res.channels[0].name;
+    }
+  } catch {
+    // ignore channel list fetch errors
+  }
+}
+
+async function selectChannel(cid: string) {
+  if (channelId.value === cid && !selectedThreadId.value) return;
+  channelId.value = cid;
+  selectedThreadId.value = null;
+  targetSeats.value = [];
+  errorMsg.value = "";
+  const url = new URL(window.location.href);
+  url.searchParams.set("channel", cid);
+  window.history.replaceState({}, "", url.toString());
+  const hit = channels.value.find((c) => c.channel_id === cid);
+  if (hit) currentChannelName.value = hit.name;
+  await loadState(true);
+}
+
+async function createChannel() {
+  if (creatingChannel.value) return;
+  creatingChannel.value = true;
+  errorMsg.value = "";
+  try {
+    const res = await props.api<{ channel: ChatChannel }>("/api/v1/chat/channels", {
+      method: "POST",
+      body: JSON.stringify({ topic: newChannelTopic.value.trim() }),
+    });
+    newChannelTopic.value = "";
+    showNewChannel.value = false;
+    await loadChannels();
+    await selectChannel(res.channel.channel_id);
+  } catch (e: any) {
+    errorMsg.value = e.message || "创建聊天室失败";
+  } finally {
+    creatingChannel.value = false;
+  }
+}
+
+function confirmDeleteChannel(ch: ChatChannel) {
+  props.askConfirm(
+    `确认删除「${ch.name}」？`,
+    `将清除编号 ${ch.channel_id} 聊天室内的全部消息、任务与当前会话记录。`,
+    async () => {
+      await props.api(`/api/v1/chat/channels/${encodeURIComponent(ch.channel_id)}`, { method: "DELETE" });
+      await loadChannels();
+      if (channelId.value === ch.channel_id) {
+        await selectChannel("lobby");
+      }
+    }
+  );
+}
+
 async function loadState(autoScroll = false) {
   try {
     const prevLen = messages.value.length;
     const data = await props.api<{
+      channel: { channel_id: string; name: string };
       members: ChatMember[];
       join_guides: JoinGuide[];
       threads: ChatThread[];
       messages: ChatMessage[];
     }>(`/api/v1/chat/channels/${encodeURIComponent(channelId.value)}/state?after_seq=0&limit=250`);
+    if (data.channel?.name) {
+      currentChannelName.value = data.channel.name;
+    }
     members.value = data.members;
     joinGuides.value = data.join_guides;
     threads.value = data.threads;
@@ -211,6 +315,14 @@ async function cancelThread(tid: string) {
   }
 }
 
+function confirmRemoveMember(m: ChatMember) {
+  props.askConfirm(
+    `确认移除 ${m.seat} 席（${m.display_name}）？`,
+    `移除后 ${m.display_name} 当前会话的 binding 将立即失效，需要重新发送上线指令（chat_join）才能回到聊天室。`,
+    () => removeMember(m.member_id)
+  );
+}
+
 async function removeMember(mid: string) {
   try {
     await props.api(`/api/v1/chat/members/${encodeURIComponent(mid)}`, { method: "DELETE" });
@@ -221,7 +333,8 @@ async function removeMember(mid: string) {
 }
 
 function onInputKeydown(e: KeyboardEvent) {
-  if (e.key === "Enter" && !e.shiftKey) {
+  if (e.isComposing) return;
+  if (e.key === "Enter" && e.altKey) {
     e.preventDefault();
     sendMessage();
   }
@@ -230,14 +343,17 @@ function onInputKeydown(e: KeyboardEvent) {
 watch(
   () => props.refreshTick,
   () => {
+    loadChannels();
     loadState(false);
   }
 );
 
-onMounted(() => {
-  loadState(true);
+onMounted(async () => {
+  await loadChannels();
+  await loadState(true);
   // 定时刷新成员心跳秒数（即使没有新消息也能及时变黄提示超时）
   pollTimer = window.setInterval(() => {
+    loadChannels();
     loadState(false);
   }, 15000);
 });
@@ -249,8 +365,70 @@ onUnmounted(() => {
 
 <template>
   <div class="chat-layout" data-testid="chatroom-panel">
-    <!-- 左栏：在线席位 & 子任务线程 -->
+    <!-- 左栏：聊天室切换、在线席位 & 子任务线程 -->
     <aside class="chat-sidebar">
+      <div class="card" style="padding: 12px; margin-bottom: 12px" data-testid="channel-list-card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+          <strong style="font-size: 14px">聊天室（{{ channels.length }}）</strong>
+          <button
+            class="btn primary"
+            data-testid="toggle-new-channel-btn"
+            style="padding: 2px 8px; font-size: 12px"
+            @click="showNewChannel = !showNewChannel"
+          >
+            {{ showNewChannel ? "取消" : "+ 新建" }}
+          </button>
+        </div>
+
+        <div v-if="showNewChannel" class="row" style="margin-bottom: 8px; gap: 6px">
+          <input
+            v-model="newChannelTopic"
+            data-testid="new-channel-topic-input"
+            placeholder="可选主题（留空则自动命名为聊天室 编号）"
+            style="flex: 1; padding: 5px 8px; font-size: 12px"
+            @keyup.enter="createChannel"
+          />
+          <button
+            class="btn primary"
+            data-testid="create-channel-btn"
+            :disabled="creatingChannel"
+            style="padding: 5px 10px; font-size: 12px"
+            @click="createChannel"
+          >
+            创建
+          </button>
+        </div>
+
+        <div style="max-height: 150px; overflow-y: auto">
+          <div
+            v-for="ch in channels"
+            :key="ch.channel_id"
+            class="channel-item"
+            :class="{ selected: channelId === ch.channel_id }"
+            @click="selectChannel(ch.channel_id)"
+          >
+            <div class="row" style="justify-content: space-between; gap: 4px; flex-wrap: nowrap">
+              <div style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px">
+                <strong v-if="/^\d+$/.test(ch.channel_id)">#{{ ch.channel_id }}</strong>
+                <strong v-else>主</strong>
+                · {{ ch.name }}
+              </div>
+              <div class="row" style="gap: 4px; flex-shrink: 0">
+                <span class="muted" style="font-size: 11px">{{ ch.active_members }}人</span>
+                <button
+                  v-if="ch.channel_id !== 'lobby'"
+                  class="btn"
+                  style="padding: 0 5px; font-size: 11px; color: var(--danger)"
+                  @click.stop="confirmDeleteChannel(ch)"
+                >
+                  删
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="card" style="padding: 12px; margin-bottom: 12px">
         <div class="row" style="justify-content: space-between; margin-bottom: 8px">
           <strong style="font-size: 14px">在线 AI 席位（{{ onlineCount }}/{{ members.length }}）</strong>
@@ -282,19 +460,21 @@ onUnmounted(() => {
             <button class="btn" style="padding: 2px 7px; font-size: 11px" @click="toggleTargetSeat(m.seat)">
               {{ targetSeats.includes(m.seat) ? "取消@" : `@${m.seat}` }}
             </button>
-            <button class="btn" style="padding: 2px 7px; font-size: 11px; color: var(--danger)" @click="removeMember(m.member_id)">
+            <button class="btn" style="padding: 2px 7px; font-size: 11px; color: var(--danger)" @click="confirmRemoveMember(m)">
               移除
             </button>
           </div>
         </div>
 
-        <div v-if="showGuides || members.length === 0" style="margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 8px">
-          <div class="muted" style="font-size: 11px; margin-bottom: 6px">复制对应话术到 IDE 窗口（只需连一次）：</div>
-          <div v-for="g in joinGuides" :key="g.seat" class="guide-item">
+        <div v-if="displayedGuides.length" style="margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 8px">
+          <div class="muted" style="font-size: 11px; margin-bottom: 6px">
+            {{ showGuides ? "全部预设席位上线指令（只需连一次）：" : "待上线席位（点击复制直接粘贴到对应 IDE）：" }}
+          </div>
+          <div v-for="g in displayedGuides" :key="g.seat" class="guide-item">
             <div class="row" style="justify-content: space-between">
-              <span style="font-size: 12px"><strong>{{ g.seat }} 席</strong> · {{ g.display_name }}</span>
+              <span style="font-size: 12px"><strong>{{ g.display_name }}</strong></span>
               <button class="btn" style="padding: 2px 8px; font-size: 11px" @click="copyText(g.prompt, `${g.seat} 席上线指令`)">
-                复制
+                复制上线指令
               </button>
             </div>
             <div class="muted" style="font-size: 11px">{{ g.role_hint }}</div>
@@ -352,7 +532,7 @@ onUnmounted(() => {
       <div class="chat-header row" style="justify-content: space-between">
         <div>
           <strong style="font-size: 15px">
-            {{ selectedThreadId ? "任务线程对话（追问模式）" : "主聊天室 · 持续心跳待命" }}
+            {{ headerTitle }}
           </strong>
           <div class="muted" style="font-size: 12px">
             {{
@@ -449,7 +629,7 @@ onUnmounted(() => {
             v-model="inputText"
             rows="2"
             data-testid="chat-input"
-            :placeholder="selectedThreadId ? '输入追问内容（Enter 发送，Shift+Enter 换行）' : '发话推动进展：例如「你们审核一下 xxx 代码」或「A 你作为主持人商量一个 xxx 方案出来」'"
+            :placeholder="selectedThreadId ? '输入追问内容（Option/Alt+Enter 发送，Enter 换行）' : '发话推动进展：例如「你们审核一下 xxx 代码」或「A 你作为主持人商量一个 xxx 方案出来」（Option/Alt+Enter 发送）'"
             style="flex: 1; resize: vertical; min-height: 46px"
             @keydown="onInputKeydown"
           ></textarea>

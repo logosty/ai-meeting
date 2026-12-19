@@ -237,6 +237,19 @@ input, select, textarea {
   border-color: var(--primary);
   background: #eff6ff;
 }
+.channel-item {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 5px 8px;
+  margin-bottom: 5px;
+  cursor: pointer;
+  background: #fff;
+}
+.channel-item.selected {
+  border-color: var(--primary);
+  background: #eff6ff;
+  color: var(--primary);
+}
 .msg-row {
   display: flex;
   width: 100%;

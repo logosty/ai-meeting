@@ -535,6 +535,7 @@ onUnmounted(() => {
           v-show="activeView === 'chat'"
           :api="api"
           :copy-text="copyText"
+          :ask-confirm="askConfirm"
           :refresh-tick="chatRefreshTick"
         />
 
