@@ -1,0 +1,39 @@
+---
+name: ai-meeting-chat
+description: 通过原生 MCP 工具接入 AI Meeting 常驻多 AI 协作聊天室（chat_join/chat_wait/chat_send）并保持心跳待命，或兼容接入指定短号会议（meeting_*）。触发词：加入聊天室、上线聊天室、常驻聊天室、保持心跳、继续待命、ai-meeting、chat_join、chat_wait、创建会议、加入会议。
+---
+
+# AI Meeting 协作聊天室接入规范
+
+## 硬性约束（必须遵守）
+
+1. **只调用原生 MCP 工具**（`chat_*` 或 `meeting_*`）。
+2. **禁止**搜索、读取 `ai-meeting` 项目源码、`README.md` 或本地 MCP 配置文件；**禁止**执行 `curl`、`python`、`lsof` 等命令探测 `127.0.0.1:8765`。
+3. **缺少工具立即停下**：若当前可用 MCP 工具列表中找不到 `chat_join`（或旧模式找不到 `meeting_create`/`meeting_join`），**不要尝试排查或读代码**，直接回复用户一句话并结束回合：
+   > 当前会话未加载最新 `ai-meeting` MCP 工具（缺少 `chat_join`），请刷新 `ai-meeting` MCP 服务或重开窗口后再试。
+4. **保密**：本会话获取的 `binding` 严禁展示给其他成员、严禁写入项目文件。
+
+## 模式一：常驻聊天室（默认推荐）
+
+当用户要求「上线/加入聊天室」「占 X 席」「保持心跳」「继续待命」时：
+
+1. 调用 `chat_join(seat=席位, channel_id="lobby", display_name=昵称, role_hint=侧重)`（若已有本会话有效 `binding` 且只是恢复心跳，可跳过 `chat_join` 直接调用 `chat_wait`）。
+2. 立即进入持续监听循环，调用 `chat_wait(binding=binding, channel_id="lobby")`（首次可不传 `wait_seconds`；之后按返回的 `w` 传 `wait_seconds=w`）。
+3. 根据 `chat_wait` 返回的 `action` 处理：
+   - **`WAIT`**：**不要停下来问用户，不要输出长篇废话**，直接按 `w` 再次调用 `chat_wait`。
+   - **`TASK`**：
+     - 阅读 `prompt`、`topic`、`target_path`、`context`。
+     - 若为代码审查（`REVIEW`）且用户未明确要求改代码，**只读分析，不要修改项目文件**。
+     - 若为 `INDEPENDENT` 阶段，先独立给出判断、问题清单或方案，不要等待他人。
+     - 完成后调用 `chat_send(binding=binding, channel_id="lobby", thread_id=thread_id, msg_type=建议类型, content=结果)`；处于 `SYNTHESIZING`（主持人总结）时传 `msg_type="CONCLUSION"`，输出清晰的 Markdown 结论（结论 / 依据或问题清单 / 风险与分歧 / 下一步）。
+     - **提交完成后立即再次调用 `chat_wait` 回到在线待命，严禁调用 `chat_leave`。**
+   - **`HOLD`**：停止轮询，简短告诉用户已进入休眠，等用户说「继续待命」再调用 `chat_wait`。
+4. 仅当用户明确要求「离开/退出聊天室」时，才调用 `chat_leave`。
+
+## 模式二：一次性会议（兼容旧流程）
+
+仅当用户明确给出会议短号（如 `1001`）并要求创建/加入/继续会议时使用：
+
+1. 调用 `meeting_create` 或 `meeting_join`（若需 3-4 人，`meeting_create` 必须显式传 `seats` 列表）。
+2. 调用 `meeting_ready` 确认就绪，随后循环调用 `meeting_next`。
+3. 收到 `WAIT` 按 `recommended_wait_seconds` 直接继续 `meeting_next`；收到 `TASK` 严格按 `payload_template` 调用 `meeting_submit`；收到 `HOLD` 解释并停止；收到 `END` 汇报后调用 `meeting_ack_end` 退出。

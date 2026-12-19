@@ -30,6 +30,15 @@ cd frontend && npm install && npm run build && cd ..
 ./scripts/build_macos_app.sh --install
 ```
 
+### 安装配套 Skill（软链接到工作区 `.agents/skills/`）
+
+仓库内置 [skills/ai-meeting-chat/SKILL.md](skills/ai-meeting-chat/SKILL.md)，通过 [scripts/install_skills.sh](scripts/install_skills.sh) 一键软链接到上级工作区的 `.agents/skills/ai-meeting-chat`（也可传入自定义目标目录）：
+
+```bash
+./scripts/install_skills.sh
+# 或指定目录：./scripts/install_skills.sh /path/to/.agents/skills
+```
+
 ### 换设备 / 新机器快速迁移
 
 1. 在新设备上安装 Python 3.12+、[`uv`](https://docs.astral.sh/uv/) 与 Node.js 20+。

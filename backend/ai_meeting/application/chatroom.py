@@ -295,16 +295,17 @@ class ChatRoomService:
     def _build_wakeup_prompt(self, channel_id: str, seat: str, display_name: str) -> str:
         name = display_name or seat
         return (
-            f"继续在 AI Meeting 常驻聊天室（channel_id={channel_id}）的 {seat} 席（{name}）保持心跳待命。"
-            "若当前会话已丢失 binding 请先调用 chat_join 重新连入；否则直接循环调用 chat_wait 监听任务，收到 WAIT 不要停下来问用户。"
+            f"继续在 AI Meeting 常驻聊天室（{channel_id}）的 {seat} 席（{name}）保持心跳待命。"
+            "直接调用原生 MCP 工具 chat_wait（若丢失 binding 再调 chat_join）；"
+            "禁止读项目源码或用命令探测端口，若无 chat_wait 工具立刻停下提醒我刷新 MCP，收到 WAIT 不要停下来问我。"
         )
 
     def _build_join_prompt(self, channel_id: str, seat: str, display_name: str, role_hint: str) -> str:
         role_txt = f"，侧重：{role_hint}" if role_hint else ""
         return (
-            f"加入 AI Meeting 常驻聊天室（channel_id={channel_id}），占 {seat} 席，昵称 {display_name}{role_txt}。"
-            "先调用 chat_join，拿到 binding 后循环调用 chat_wait 保持在线心跳待命；"
-            "收到 TASK 后按要求完成并通过 chat_send 提交，提交后立即继续调用 chat_wait，不要退出聊天室。"
+            f"上线 AI Meeting 常驻聊天室 {seat} 席（{display_name}，channel_id={channel_id}{role_txt}）。"
+            "直接调用原生 MCP 工具 chat_join 并循环调用 chat_wait 保持心跳（提交后立即回 chat_wait，勿退出）；"
+            "禁止读项目源码或用命令探测端口，若当前没有 chat_join 工具请立刻停下提醒我刷新 MCP。"
         )
 
     # ---------------- MCP 端工具方法 ----------------
