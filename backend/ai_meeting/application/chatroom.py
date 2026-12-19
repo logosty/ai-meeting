@@ -188,7 +188,7 @@ class _TaskLease:
 class ParsedIntent:
     """从人类发言和显式模式参数中解析出的任务意图。"""
 
-    kind: str  # QA | DISCUSS | REVIEW
+    kind: str  # QA | DISCUSS | REVIEW | BLIND
     host_seat: str | None
     participants: list[str]
     target_path: str
@@ -225,7 +225,7 @@ def parse_user_intent(
 
     # 3. 解析模式
     mode = (explicit_mode or "auto").strip().lower()
-    if mode in ("qa", "discuss", "review"):
+    if mode in ("qa", "discuss", "review", "blind"):
         kind = mode.upper()
     elif _REVIEW_RE.search(text):
         kind = "REVIEW"
@@ -248,7 +248,7 @@ def parse_user_intent(
         participants = directed
     elif kind == "QA" and mentioned:
         participants = mentioned
-    elif kind in ("DISCUSS", "REVIEW") and len(mentioned) >= 2:
+    elif kind in ("DISCUSS", "REVIEW", "BLIND") and len(mentioned) >= 2:
         participants = mentioned
     else:
         participants = list(normalized_online)
@@ -1670,8 +1670,12 @@ class ChatRoomService:
                             ),
                             http_status=409,
                         )
-                # 独立阶段多人参与时先 PRIVATE 防剧透，交齐统一揭晓
-                vis = "PRIVATE" if (cur_phase == "INDEPENDENT" and len(participants) >= 2) else "PUBLIC"
+                # 独立阶段多人参与或盲交模式先 PRIVATE 防剧透，交齐/揭晓后统一公开
+                vis = (
+                    "PRIVATE"
+                    if (cur_phase == "INDEPENDENT" and (th["kind"] == "BLIND" or len(participants) >= 2))
+                    else "PUBLIC"
+                )
                 is_result = th["kind"] == "DELEGATE" and cur_phase == "QA"
                 latest_seq = self._append_msg(
                     conn,
@@ -1724,56 +1728,80 @@ class ChatRoomService:
                             "UPDATE chat_messages SET visibility = 'PUBLIC' WHERE thread_id = ? AND visibility = 'PRIVATE'",
                             (thread_id,),
                         )
-                        # 只读取发起人选定的流程，避免后续消息改变阶段安排。
-                        skip_discussion = conn.execute(
-                            """SELECT 1 FROM chat_messages WHERE thread_id = ? AND sender_type = 'USER'
-                               AND json_extract(meta_json, '$.cross_review') = 0 LIMIT 1""",
-                            (thread_id,),
-                        ).fetchone()
-                        if len(participants) < 2:
-                            conn.execute(
-                                "UPDATE chat_messages SET msg_type = 'CONCLUSION' WHERE channel_id = ? AND seq = ?",
-                                (channel_id, latest_seq),
-                            )
+                        if th["kind"] == "BLIND":
+                            summary_md, _ = self._build_blind_summary_in_tx(conn, thread_id)
                             conn.execute(
                                 "UPDATE chat_threads SET phase = 'DONE', status = 'DONE', summary_md = ?, closed_at = ? WHERE thread_id = ?",
-                                (text, now, thread_id),
+                                (summary_md, now, thread_id),
                             )
-                            next_phase = "DONE"
-                            thread_done = True
-                        elif not skip_discussion:
+                            online_set = self._online_members(conn, channel_id)
+                            online_participants = [s for s in participants if s in online_set]
                             latest_seq = self._append_msg(
                                 conn,
                                 channel_id=channel_id,
                                 thread_id=thread_id,
                                 sender_type="SYSTEM",
                                 msg_type="SYSTEM",
-                                content="全部独立意见已提交并揭晓！进入交叉讨论阶段。",
+                                content=f"全员盲交已收齐，现统一揭晓！\n\n{summary_md}",
+                                meta={"pending": online_participants} if online_participants else {},
                                 created_at=now,
                             )
-                            conn.execute(
-                                "UPDATE chat_threads SET phase = 'DISCUSSION' WHERE thread_id = ?",
+                            next_phase = "DONE"
+                            thread_done = True
+                        else:
+                            # 只读取发起人选定的流程，避免后续消息改变阶段安排。
+                            skip_discussion = conn.execute(
+                                """SELECT 1 FROM chat_messages WHERE thread_id = ? AND sender_type = 'USER'
+                                   AND json_extract(meta_json, '$.cross_review') = 0 LIMIT 1""",
                                 (thread_id,),
-                            )
-                            host_label = th["host_seat"] or participants[0]
-                            for p_seat in participants:
-                                prompt = (
-                                    f"独立{'审查' if th['kind'] == 'REVIEW' else '提案'}已揭晓："
-                                    f"结合 context 质疑、认可或收敛，待 {host_label} 汇总。"
+                            ).fetchone()
+                            if len(participants) < 2:
+                                conn.execute(
+                                    "UPDATE chat_messages SET msg_type = 'CONCLUSION' WHERE channel_id = ? AND seq = ?",
+                                    (channel_id, latest_seq),
                                 )
-                                self._create_task_in_tx(
+                                conn.execute(
+                                    "UPDATE chat_threads SET phase = 'DONE', status = 'DONE', summary_md = ?, closed_at = ? WHERE thread_id = ?",
+                                    (text, now, thread_id),
+                                )
+                                next_phase = "DONE"
+                                thread_done = True
+                            elif not skip_discussion:
+                                latest_seq = self._append_msg(
                                     conn,
-                                    thread_id=thread_id,
                                     channel_id=channel_id,
-                                    assignee_seat=p_seat,
-                                    phase="DISCUSSION",
-                                    round_num=int(th["round_num"]),
-                                    prompt=prompt,
-                                    now=now,
+                                    thread_id=thread_id,
+                                    sender_type="SYSTEM",
+                                    msg_type="SYSTEM",
+                                    content="全部独立意见已提交并揭晓！进入交叉讨论阶段。",
+                                    created_at=now,
                                 )
-                            next_phase = "DISCUSSION"
+                                conn.execute(
+                                    "UPDATE chat_threads SET phase = 'DISCUSSION' WHERE thread_id = ?",
+                                    (thread_id,),
+                                )
+                                host_label = th["host_seat"] or participants[0]
+                                for p_seat in participants:
+                                    prompt = (
+                                        f"独立{'审查' if th['kind'] == 'REVIEW' else '提案'}已揭晓："
+                                        f"结合 context 质疑、认可或收敛，待 {host_label} 汇总。"
+                                    )
+                                    self._create_task_in_tx(
+                                        conn,
+                                        thread_id=thread_id,
+                                        channel_id=channel_id,
+                                        assignee_seat=p_seat,
+                                        phase="DISCUSSION",
+                                        round_num=int(th["round_num"]),
+                                        prompt=prompt,
+                                        now=now,
+                                    )
+                                next_phase = "DISCUSSION"
                     if cur_phase == "DISCUSSION" or (
-                        cur_phase == "INDEPENDENT" and len(participants) >= 2 and skip_discussion
+                        cur_phase == "INDEPENDENT"
+                        and th["kind"] != "BLIND"
+                        and len(participants) >= 2
+                        and skip_discussion
                     ):
                         # 确定主持人（若原主持离线则取首个在线参与者）
                         online_set = self._online_members(conn, channel_id)
@@ -1934,7 +1962,7 @@ class ChatRoomService:
                 )
             await self._after_commit(channel_id, seq)
             return {"ok": True, "thread": None, "seq": seq, "notified": targets}
-        if mode not in ("qa", "review", "discuss"):
+        if mode not in ("qa", "review", "discuss", "blind"):
             raise MeetingError(ErrorCode.INVALID_PAYLOAD, "未知发送模式。", http_status=400)
         dispatches: list[SeatDispatchContext] = []
 
@@ -2008,16 +2036,22 @@ class ChatRoomService:
                 (thread_id, channel_id, user_seq),
             )
 
-            kind_label = {"QA": "问答", "DISCUSS": "方案讨论", "REVIEW": "独立代码审查"}[intent.kind]
-            host_txt = f"，主持人：{intent.host_seat} 席" if intent.host_seat and intent.kind != "QA" else ""
+            kind_label = {
+                "QA": "问答",
+                "DISCUSS": "方案讨论",
+                "REVIEW": "独立代码审查",
+                "BLIND": "盲交揭晓",
+            }[intent.kind]
+            host_txt = f"，主持人：{intent.host_seat} 席" if intent.host_seat and intent.kind not in ("QA", "BLIND") else ""
             path_txt = f"，目标：{intent.target_path}" if intent.target_path else ""
+            blind_suffix = "（交齐前互不可见）" if intent.kind == "BLIND" else ""
             latest_seq = self._append_msg(
                 conn,
                 channel_id=channel_id,
                 thread_id=thread_id,
                 sender_type="SYSTEM",
                 msg_type="TASK_DISPATCH",
-                content=f"已发起【{kind_label}】任务，参与席位：{'、'.join(intent.participants)}{host_txt}{path_txt}。",
+                content=f"已发起【{kind_label}】任务，参与席位：{'、'.join(intent.participants)}{host_txt}{path_txt}{blind_suffix}。",
                 created_at=now,
             )
 
@@ -2028,6 +2062,8 @@ class ChatRoomService:
                 elif intent.kind == "DISCUSS":
                     role_note = f"你主持({p_seat})" if p_seat == intent.host_seat else f"{intent.host_seat} 主持"
                     prompt = f"独立提案：针对 topic 给方案/依据/权衡（{role_note}）；交齐后揭晓讨论。"
+                elif intent.kind == "BLIND":
+                    prompt = "盲交（密封提交）：针对 topic 作答，提交后暂时保密；全员交齐或管理员提前揭晓后统一公开，请传 msg_type='OPINION'。"
                 else:
                     prompt = "针对 topic 简洁回答。"
 
@@ -2169,6 +2205,220 @@ class ChatRoomService:
             )
         await self._after_commit(channel_id, seq)
         return {"ok": True, "thread_id": thread_id, "status": "CANCELLED"}
+
+    @staticmethod
+    def _build_blind_summary_in_tx(
+        conn: sqlite3.Connection,
+        thread_id: str,
+        *,
+        pending_seats: list[str] | None = None,
+    ) -> tuple[str, int]:
+        """汇总盲交线程已提交内容，返回 (summary_md, revealed_count)。"""
+        rows = conn.execute(
+            """SELECT sender_seat, sender_name, content
+               FROM chat_messages
+               WHERE thread_id = ? AND sender_type = 'AI'
+               ORDER BY seq ASC""",
+            (thread_id,),
+        ).fetchall()
+        blocks: list[str] = []
+        for r in rows:
+            seat = r["sender_seat"] or "?"
+            name = r["sender_name"] or f"{seat} 席"
+            label = f"{seat} 席（{name}）" if name != f"{seat} 席" else f"{seat} 席"
+            blocks.append(f"**{label}**：\n{r['content']}")
+        if not blocks:
+            blocks.append("（暂无已提交内容）")
+        if pending_seats:
+            blocks.append(f"未提交席位：{'、'.join(pending_seats)}")
+        return "\n\n".join(blocks), len(rows)
+
+    async def open_blind_thread(
+        self,
+        *,
+        binding: str,
+        topic: str,
+        target_seats: list[str] | None = None,
+        channel_id: str = DEFAULT_CHANNEL_ID,
+    ) -> dict[str, Any]:
+        """由在线 AI 发起一轮盲交（密封提交）线程，交齐或提前揭晓后统一公开。"""
+        body = (topic or "").strip()
+        if not body:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "盲交主题不能为空。", http_status=400)
+        now = self.clock.now().isoformat()
+        dispatches: list[SeatDispatchContext] = []
+        with self.db.write() as conn:
+            sender = self._auth_member(conn, channel_id, binding)
+            host_seat = sender["seat"]
+            members_by_seat = self._online_members(conn, channel_id)
+            online_seats = list(members_by_seat)
+            if target_seats:
+                participants = self._validate_targets(target_seats, online_seats)
+            else:
+                participants = online_seats
+            if not participants:
+                raise MeetingError(ErrorCode.INVALID_PAYLOAD, "当前没有在线 AI 席位可参与盲交。", http_status=400)
+
+            thread_id = f"th-{uuid.uuid4().hex[:8]}"
+            conn.execute(
+                """
+                INSERT INTO chat_threads(
+                    thread_id, channel_id, kind, topic, target_path, host_seat,
+                    participants_json, phase, status, round_num, created_by, created_at
+                ) VALUES (?, ?, 'BLIND', ?, '', ?, ?, 'INDEPENDENT', 'ACTIVE', 1, ?, ?)
+                """,
+                (
+                    thread_id,
+                    channel_id,
+                    body,
+                    host_seat,
+                    json.dumps(participants, ensure_ascii=False),
+                    host_seat,
+                    now,
+                ),
+            )
+            prompt = "盲交（密封提交）：针对 topic 作答，提交后暂时保密；全员交齐或管理员提前揭晓后统一公开，请传 msg_type='OPINION'。"
+            latest_seq = self._append_msg(
+                conn,
+                channel_id=channel_id,
+                thread_id=thread_id,
+                sender_type="SYSTEM",
+                msg_type="TASK_DISPATCH",
+                content=f"已发起【盲交揭晓】任务，参与席位：{'、'.join(participants)}（交齐前互不可见）。",
+                created_at=now,
+            )
+            for p_seat in participants:
+                tid = self._create_task_in_tx(
+                    conn,
+                    thread_id=thread_id,
+                    channel_id=channel_id,
+                    assignee_seat=p_seat,
+                    phase="INDEPENDENT",
+                    round_num=1,
+                    prompt=prompt,
+                    now=now,
+                )
+                mr = members_by_seat.get(p_seat)
+                dispatches.append(
+                    SeatDispatchContext(
+                        channel_id=channel_id,
+                        seat=p_seat,
+                        display_name=mr["display_name"] if mr else p_seat,
+                        thread_id=thread_id,
+                        task_id=tid,
+                        phase="INDEPENDENT",
+                        prompt=prompt,
+                        meta={"kind": "BLIND", "topic": body},
+                    )
+                )
+
+        for ctx in dispatches:
+            mr = members_by_seat.get(ctx.seat)
+            adapter = self.adapters.get(mr["adapter_type"] if mr else "mcp")
+            await adapter.dispatch(ctx)
+
+        await self._after_commit(channel_id, latest_seq)
+        return {
+            "ok": True,
+            "channel_id": channel_id,
+            "thread_id": thread_id,
+            "kind": "BLIND",
+            "host_seat": host_seat,
+            "participants": participants,
+            "phase": "INDEPENDENT",
+            "seq": latest_seq,
+        }
+
+    async def reveal_blind_thread(
+        self,
+        *,
+        thread_id: str,
+        requester_seat: str | None = None,
+        channel_id: str | None = None,
+    ) -> dict[str, Any]:
+        """提前揭晓进行中的盲交线程：翻为公开、取消未交任务并释放租约、通知在线参与席位。"""
+        now = self.clock.now().isoformat()
+        with self.db.write() as conn:
+            th = conn.execute("SELECT * FROM chat_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+            if th is None or (channel_id is not None and th["channel_id"] != channel_id):
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "线程不存在。", http_status=404)
+            if th["kind"] != "BLIND":
+                raise MeetingError(ErrorCode.REQUEST_CONFLICT, "仅盲交线程支持提前揭晓。", http_status=409)
+            if th["status"] != "ACTIVE":
+                raise MeetingError(ErrorCode.REQUEST_CONFLICT, "仅进行中的盲交线程可提前揭晓。", http_status=409)
+            if requester_seat is not None:
+                norm_req = requester_seat.strip().upper()
+                host = (th["host_seat"] or "").strip().upper()
+                if not host or norm_req != host:
+                    raise MeetingError(ErrorCode.FORBIDDEN, "仅该盲交线程的发起席可提前揭晓。", http_status=403)
+
+            ch_id = th["channel_id"]
+            participants = json.loads(th["participants_json"] or "[]")
+            conn.execute(
+                "UPDATE chat_messages SET visibility = 'PUBLIC' WHERE thread_id = ? AND visibility = 'PRIVATE'",
+                (thread_id,),
+            )
+            unfinished = conn.execute(
+                """SELECT task_id, assignee_seat
+                   FROM chat_thread_tasks
+                   WHERE thread_id = ? AND state IN ('PENDING', 'DELIVERED')
+                   ORDER BY created_at ASC""",
+                (thread_id,),
+            ).fetchall()
+            cancelled_ids = [r["task_id"] for r in unfinished]
+            pending_seats = list(dict.fromkeys(r["assignee_seat"] for r in unfinished))
+            if cancelled_ids:
+                conn.execute(
+                    "UPDATE chat_thread_tasks SET state = 'CANCELLED' WHERE thread_id = ? AND state IN ('PENDING', 'DELIVERED')",
+                    (thread_id,),
+                )
+                self._release_task_leases(cancelled_ids)
+
+            summary_md, revealed_count = self._build_blind_summary_in_tx(
+                conn, thread_id, pending_seats=pending_seats
+            )
+            conn.execute(
+                "UPDATE chat_threads SET phase = 'DONE', status = 'DONE', summary_md = ?, closed_at = ? WHERE thread_id = ?",
+                (summary_md, now, thread_id),
+            )
+            online_set = self._online_members(conn, ch_id)
+            online_participants = [s for s in participants if s in online_set]
+            prefix = f"{requester_seat.strip().upper()} 席已提前揭晓盲交结果！" if requester_seat else "管理员已提前揭晓盲交结果！"
+            seq = self._append_msg(
+                conn,
+                channel_id=ch_id,
+                thread_id=thread_id,
+                sender_type="SYSTEM",
+                msg_type="SYSTEM",
+                content=f"{prefix}\n\n{summary_md}",
+                meta={"pending": online_participants} if online_participants else {},
+                created_at=now,
+            )
+
+        await self._after_commit(ch_id, seq)
+        return {
+            "ok": True,
+            "thread_id": thread_id,
+            "status": "DONE",
+            "revealed_count": revealed_count,
+            "pending_seats": pending_seats,
+            "summary_md": summary_md,
+        }
+
+    async def reveal_blind_thread_by_member(
+        self,
+        *,
+        binding: str,
+        thread_id: str,
+        channel_id: str = DEFAULT_CHANNEL_ID,
+    ) -> dict[str, Any]:
+        """由在线发起席调用的提前揭晓入口。"""
+        with self.db.read() as conn:
+            m = self._auth_member(conn, channel_id, binding)
+            requester_seat = m["seat"]
+        return await self.reveal_blind_thread(
+            thread_id=thread_id, requester_seat=requester_seat, channel_id=channel_id
+        )
 
     async def remove_member(self, *, member_id: str) -> dict[str, Any]:
         """移出指定成员并封锁该席位自动重连，直至管理员手动重新邀请。"""
@@ -2444,14 +2694,24 @@ class ChatRoomService:
             ).fetchall()
             if latest:
                 msg_rows.reverse()
+            blind_thread_ids = {
+                r["thread_id"]
+                for r in conn.execute(
+                    "SELECT thread_id FROM chat_threads WHERE channel_id = ? AND kind = 'BLIND'",
+                    (channel_id,),
+                ).fetchall()
+            }
             messages = []
             for r in msg_rows:
-                # 未揭晓的独立意见严格遮罩正文，避免群聊界面提前剧透
-                content_text = (
-                    "（已提交独立意见，等待本轮全员交齐后统一揭晓）"
-                    if r["visibility"] == "PRIVATE"
-                    else r["content"]
-                )
+                # 未揭晓的独立意见/盲交内容严格遮罩正文，避免群聊界面提前剧透
+                if r["visibility"] == "PRIVATE":
+                    content_text = (
+                        "（已密封提交，等待统一揭晓）"
+                        if r["thread_id"] in blind_thread_ids
+                        else "（已提交独立意见，等待本轮全员交齐后统一揭晓）"
+                    )
+                else:
+                    content_text = r["content"]
                 raw_meta = json.loads(r["meta_json"] or "{}")
                 if r["sender_type"] == "AI":
                     msg_meta = (

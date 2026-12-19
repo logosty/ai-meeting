@@ -56,7 +56,7 @@ interface ThreadTask {
 
 interface ChatThread {
   thread_id: string;
-  kind: "DELEGATE" | "QA" | "DISCUSS" | "REVIEW";
+  kind: "DELEGATE" | "QA" | "DISCUSS" | "REVIEW" | "BLIND";
   topic: string;
   target_path: string;
   host_seat: string | null;
@@ -115,6 +115,7 @@ const limitNotice = ref("");
 let limitNoticeTimer: number | null = null;
 const togglingFreeDiscussion = ref(false);
 const reinvitingSeat = ref("");
+const revealingThreadId = ref("");
 const inviteFallback = ref<{ seat: string; prompt: string } | null>(null);
 const defaultJoinPrompt = ref("");
 const joinGuides = ref<JoinGuide[]>([]);
@@ -125,7 +126,7 @@ const selectedThreadId = ref<string | null>(null);
 const inputText = ref("");
 const supportsFreeChat = ref(false);
 const crossReview = ref(true);
-const sendMode = ref<"chat" | "qa" | "discuss" | "review">("chat");
+const sendMode = ref<"chat" | "qa" | "discuss" | "review" | "blind">("chat");
 const hostSeat = ref("");
 const targetSeats = ref<string[]>([]);
 const targetPath = ref("");
@@ -536,6 +537,7 @@ const kindLabel: Record<string, string> = {
   QA: "单轮问答",
   DISCUSS: "方案讨论",
   REVIEW: "独立审查",
+  BLIND: "盲交揭晓",
 };
 
 const phaseLabel: Record<string, string> = {
@@ -687,7 +689,7 @@ function renderMd(txt: string): string {
   return renderSafeMarkdown(txt);
 }
 
-function fillExample(mode: "chat" | "qa" | "discuss" | "review", text: string) {
+function fillExample(mode: "chat" | "qa" | "discuss" | "review" | "blind", text: string) {
   sendMode.value = mode;
   inputText.value = text;
 }
@@ -736,6 +738,7 @@ async function selectChannel(cid: string) {
   }
   togglingFreeDiscussion.value = false;
   reinvitingSeat.value = "";
+  revealingThreadId.value = "";
   inviteFallback.value = null;
   editingTagMember.value = null;
   showCopyTagsModal.value = false;
@@ -919,6 +922,30 @@ async function cancelThread(tid: string) {
     await loadState(false);
   } catch (e: any) {
     errorMsg.value = e.message || "结束任务失败";
+  }
+}
+
+function confirmRevealBlind(th: ChatThread) {
+  props.askConfirm(
+    "确认提前揭晓？",
+    "将立即公开已提交的密封内容，并结束未提交席位的盲交任务。",
+    () => revealBlindThread(th.thread_id)
+  );
+}
+
+async function revealBlindThread(tid: string) {
+  if (revealingThreadId.value) return;
+  const channel = channelId.value;
+  revealingThreadId.value = tid;
+  errorMsg.value = "";
+  try {
+    await props.api(`/api/v1/chat/threads/${encodeURIComponent(tid)}/reveal`, { method: "POST" });
+    if (channel !== channelId.value) return;
+    await loadState(false);
+  } catch (e: any) {
+    if (channel === channelId.value) errorMsg.value = e.message || "提前揭晓失败";
+  } finally {
+    if (channel === channelId.value) revealingThreadId.value = "";
   }
 }
 
@@ -1429,7 +1456,7 @@ onUnmounted(() => {
             回主群聊
           </button>
         </div>
-        <div v-if="!threads.length" class="muted" style="font-size: 12px">暂无任务。选择单轮问答、讨论方案或独立审查即可发起。</div>
+        <div v-if="!threads.length" class="muted" style="font-size: 12px">暂无任务。选择单轮问答、讨论方案、独立审查或盲交揭晓即可发起。</div>
         <div style="max-height: 280px; overflow-y: auto">
           <div
             v-for="th in threads"
@@ -1450,6 +1477,16 @@ onUnmounted(() => {
                   @click.stop="openThread(th.thread_id)"
                 >
                   {{ getDelegateResultAction(th) }}
+                </button>
+                <button
+                  v-if="th.kind === 'BLIND' && th.status === 'ACTIVE'"
+                  class="btn primary"
+                  style="padding: 1px 6px; font-size: 11px"
+                  :disabled="revealingThreadId === th.thread_id"
+                  :data-testid="`reveal-blind-btn-${th.thread_id}`"
+                  @click.stop="confirmRevealBlind(th)"
+                >
+                  {{ revealingThreadId === th.thread_id ? "揭晓中..." : "提前揭晓" }}
                 </button>
                 <button
                   v-if="th.status === 'ACTIVE'"
@@ -1635,6 +1672,18 @@ onUnmounted(() => {
           <button class="filter-pill" :class="{ active: sendMode === 'qa' }" @click="sendMode = 'qa'">单轮问答</button>
           <button class="filter-pill" :class="{ active: sendMode === 'discuss' }" @click="sendMode = 'discuss'">讨论方案</button>
           <button class="filter-pill" :class="{ active: sendMode === 'review' }" @click="sendMode = 'review'">独立审查</button>
+          <button
+            class="filter-pill"
+            value="blind"
+            data-testid="mode-blind"
+            :class="{ active: sendMode === 'blind' }"
+            @click="sendMode = 'blind'"
+          >
+            盲交揭晓
+          </button>
+          <span v-if="sendMode === 'blind'" class="muted" data-testid="blind-mode-hint" style="font-size: 11px">
+            盲交模式：各席提交前互不可见，全员交齐自动揭晓，或可手动提前揭晓
+          </span>
 
           <label v-if="sendMode === 'discuss' || sendMode === 'review'" title="取消勾选后，独立意见收齐即由主持人总结">
             <input type="checkbox" v-model="crossReview" style="width: auto" /> 交叉讨论
@@ -1675,12 +1724,12 @@ onUnmounted(() => {
             rows="3"
             class="chat-input"
             data-testid="chat-input"
-            :placeholder="selectedThreadId ? '输入追问内容（Option/Alt+Enter 发送，Enter 换行）' : sendMode === 'chat' ? '公开聊天，@B 仅提醒 B，未点名时默认全体响应（Alt+Enter 发送）' : '输入任务内容，未指定参与者时默认全员参与（Alt+Enter 发送）'"
+            :placeholder="selectedThreadId ? '输入追问内容（Option/Alt+Enter 发送，Enter 换行）' : sendMode === 'chat' ? '公开聊天，@B 仅提醒 B，未点名时默认全体响应（Alt+Enter 发送）' : sendMode === 'blind' ? '输入盲交内容（提交前互不可见），未指定参与者时默认全员参与（Alt+Enter 发送）' : '输入任务内容，未指定参与者时默认全员参与（Alt+Enter 发送）'"
             @input="syncInputHeight"
             @keydown="onInputKeydown"
           ></textarea>
           <button class="btn primary" data-testid="chat-send-btn" :disabled="sending || followupBlocked || !inputText.trim()" @click="sendMessage" style="height: 46px; padding: 0 18px">
-            {{ sending ? "发送中..." : selectedThreadId ? "追问" : sendMode === "chat" ? "发送" : "发起任务" }}
+            {{ sending ? "发送中..." : selectedThreadId ? "追问" : sendMode === "chat" ? "发送" : sendMode === "blind" ? "发起盲交" : "发起任务" }}
           </button>
         </div>
 

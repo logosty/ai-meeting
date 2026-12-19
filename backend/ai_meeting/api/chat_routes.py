@@ -19,7 +19,7 @@ class CreateChannelBody(BaseModel):
 class ChatSendBody(BaseModel):
     text: str
     cross_review: bool = True
-    mode: str = "chat"  # chat | qa | discuss | review
+    mode: str = "chat"  # chat | qa | discuss | review | blind
     host_seat: str | None = None
     target_seats: list[str] | None = None
     target_path: str = ""
@@ -143,6 +143,16 @@ def build_chat_router() -> APIRouter:
         chat_svc = request.app.state.chat_service
         try:
             return await chat_svc.cancel_thread(thread_id=thread_id)
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.post("/threads/{thread_id}/reveal", dependencies=[Depends(_verify_admin)])
+    async def reveal_blind_thread(thread_id: str, request: Request) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.reveal_blind_thread(thread_id=thread_id)
         except MeetingError as exc:
             raise HTTPException(
                 status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
