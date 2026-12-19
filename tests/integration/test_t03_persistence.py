@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_meeting.application.chatroom import ChatRoomService
 from ai_meeting.application.service import MeetingService
 from ai_meeting.clock import FakeClock
 from ai_meeting.config import AppConfig
@@ -36,10 +37,18 @@ async def test_t03_migration_and_restart_persistence(tmp_path: Path) -> None:
     svc1 = MeetingService(config=cfg, clock=FakeClock())
     with svc1.db.read() as rconn:
         vers = [r["version"] for r in rconn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert vers == [1, 2, 3, 4]
+        assert vers == [1, 2, 3, 4, 5]
         assert run_migrations(rconn) == []
+        # 005 迁移建表校验
+        tbl = rconn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_seat_tags'"
+        ).fetchone()
+        assert tbl is not None
 
-    # 3. 创建会议并加入 B，然后模拟重启
+    # 3. 创建会议并加入 B，同时写入 005 席位标签，然后模拟重启
+    chat1 = ChatRoomService(db=svc1.db, config=cfg, clock=FakeClock())
+    await chat1.join_channel(seat="A", channel_id="lobby", display_name="Trae")
+    await chat1.set_seat_tags(channel_id="lobby", seat="A", tags=["主要负责人", "能力强"])
     c = await svc1.create_room(request_id="c1", client_join_id="ja", code="3001", topic="持久化测试")
     rid = c["data"]["room_id"]
     ba = c["data"]["binding"]
@@ -56,6 +65,13 @@ async def test_t03_migration_and_restart_persistence(tmp_path: Path) -> None:
     assert len(st["data"]["members"]) == 2
     hist = await svc2.history(room_id=rid, binding=ba)
     assert len(hist["data"]["events"]) >= 4
+    # 005 席位标签在重启后保留
+    chat2 = ChatRoomService(db=svc2.db, config=cfg, clock=FakeClock())
+    st2 = chat2.get_channel_state(channel_id="lobby")
+    member_a = next(m for m in st2["members"] if m["seat"] == "A")
+    assert member_a["tags"] == ["主要负责人", "能力强"]
+    with svc2.db.read() as rconn:
+        assert rconn.execute("SELECT COUNT(*) FROM chat_seat_tags WHERE channel_id = 'lobby' AND seat = 'A'").fetchone()[0] == 1
 
 
 @pytest.mark.asyncio

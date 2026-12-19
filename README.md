@@ -100,6 +100,13 @@ cd frontend && npm install && npm run build && cd ..
 
 这能减少空闲时返回模型的 WAIT 次数。窗口结束当前回合后不会自动唤醒。若客户端提前超时，后续省略 hold_seconds，用原 binding 继续等待，避免重复入席。
 
+### 常驻聊天室可靠性与投递语义
+
+- **ACK 与未确认重投**：`MESSAGE`（含委派回执 `RESULT`）以 `meta_json.pending` 持久化未确认集合；服务端不再在投递时推进 `last_delivered_seq`，仅在校验通过的 `ack_seq` 确认后移除本席位 `pending` 并更新游标（越权、跨频道、非 `PUBLIC` 或无效类型会被忽略）。未 ACK 消息在冷却窗口（`AI_MEETING_CHAT_MESSAGE_RETRY_SECONDS`，默认 `60s`）内跳过以防刷屏和饿死后续消息/任务，到期或重连/重启后可自动重投（带 `redelivered=true`）。
+- **任务租约与幂等**：`TASK` 使用进程内有期限租约（`AI_MEETING_CHAT_TASK_LEASE_SECONDS`，默认 `300s`），同席并发 `chat_wait` 不会双领同一任务；租约在提交、取消线程、同席重连替换旧会话、离席/移除或删频道时立即释放，过期后自动可重领（`redelivered=true`）。`chat_send` 对相同 `thread_id + task_id + content + msg_type` 保持幂等回执返回，不同内容返回冲突。
+- **单进程限制与 `skip_task_id`**：任务租约、消息重投冷却及 `pending` 扫描下界 `_pending_floor` 均为单进程内存态（服务重启后自动清空重建，避免 DB 残留死锁），仅适用于单机单进程部署；若未来改为多进程需外置共享存储。`chat_wait` 始终优先投递 `MESSAGE/RESULT` 且严格遵守 `skip_task_id`（即使父任务租约已过期也不误重投），支持父任务安全收结果后继续提交。
+- **过期派单策略**：在线派单与提醒仅选择心跳 `idle_seconds <= max(120, int(2.5 * max_wait_seconds))`（默认 `150s`）的席位；挂有未完成任务且 `150s < idle_seconds <= 300s` 的席位在面板仍可显示 `WORKING`，但不会继续接收新派单。
+
 ## 3. 实机开会话术示例
 
 1. **Antigravity（A 席 / 主持）**：

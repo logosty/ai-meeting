@@ -132,12 +132,13 @@ def doctor(
 def backup(
     output: Path | None = typer.Option(None, help="备份输出文件路径（默认写入 backups/ 目录）"),
 ) -> None:
-    """使用 SQLite 在线一致性备份导出数据库副本。"""
+    """使用 SQLite 在线一致性备份导出数据库副本（只读源库，不触发迁移）。"""
     cfg = AppConfig()
-    cfg.ensure_dirs()
-    db = Database(cfg.db_path)  # type: ignore[arg-type]
+    if not cfg.db_path.exists():  # type: ignore[union-attr]
+        typer.echo(f"错误：数据库文件不存在: {cfg.db_path}")
+        raise typer.Exit(1)
     target = output or (cfg.backups_dir / f"ai-meeting-{int(time.time())}.db")
-    saved = db.backup_to(target)
+    saved = Database.backup_file_to(cfg.db_path, target)  # type: ignore[arg-type]
     typer.echo(f"备份完成: {saved}")
 
 

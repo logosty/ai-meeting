@@ -362,7 +362,8 @@ async def test_optional_cross_review(tmp_path: Path) -> None:
 async def test_redelivered_flag_and_result_delivery_once(tmp_path: Path) -> None:
     """验证 TASK 的 redelivered 标记、同参重交幂等、委派结果只投递一次及完成后不再领取。"""
     cfg = AppConfig(data_dir=tmp_path / "data")
-    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    clk = FakeClock()
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=clk)
     a = (await svc.join_channel(seat="A"))["binding"]
     b = (await svc.join_channel(seat="B"))["binding"]
 
@@ -373,14 +374,27 @@ async def test_redelivered_flag_and_result_delivery_once(tmp_path: Path) -> None
     assert first["action"] == "TASK"
     assert first["redelivered"] is False
 
-    # 未提交再次领取：同 task_id 且 redelivered=True
+    # 租约内同一会话不重复领取
     again = await svc.wait_next(binding=b, wait_seconds=1)
-    assert again["action"] == "TASK"
-    assert again["task_id"] == first["task_id"]
-    assert again["redelivered"] is True
+    assert again["action"] == "WAIT"
+
+    # 同席重连释放旧租约，立即恢复领取且标记重投
+    b2 = (await svc.join_channel(seat="B"))["binding"]
+    recovered = await svc.wait_next(binding=b2, wait_seconds=1)
+    assert recovered["action"] == "TASK"
+    assert recovered["task_id"] == first["task_id"]
+    assert recovered["redelivered"] is True
+
+    # 重连后租约内仍不重复领取，推进时钟超过租期后可重投
+    assert (await svc.wait_next(binding=b2, wait_seconds=1))["action"] == "WAIT"
+    clk.advance(seconds=svc.task_lease_seconds + 1)
+    expired = await svc.wait_next(binding=b2, wait_seconds=1)
+    assert expired["action"] == "TASK"
+    assert expired["task_id"] == first["task_id"]
+    assert expired["redelivered"] is True
 
     # 同参重交返回原回执
-    args = dict(binding=b, thread_id=job["thread_id"], task_id=first["task_id"], content="核查完毕")
+    args = dict(binding=b2, thread_id=job["thread_id"], task_id=first["task_id"], content="核查完毕")
     receipt = await svc.submit_reply(**args)
     assert receipt["thread_done"] is True
     assert await svc.submit_reply(**args) == receipt
@@ -397,14 +411,15 @@ async def test_redelivered_flag_and_result_delivery_once(tmp_path: Path) -> None
     assert (await svc.wait_next(binding=a, wait_seconds=1))["action"] == "WAIT"
 
     # 完成后受委派人不再重复领取该任务
-    assert (await svc.wait_next(binding=b, wait_seconds=1))["action"] == "WAIT"
+    assert (await svc.wait_next(binding=b2, wait_seconds=1))["action"] == "WAIT"
 
 
 @pytest.mark.asyncio
 async def test_task_payload_dedup_and_compact_hints(tmp_path: Path) -> None:
     """验证 TASK 消除 topic/prompt/context 三重重复，保留必要上下文、重投、ACK 与回执语义。"""
     cfg = AppConfig(data_dir=tmp_path / "data")
-    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    clk = FakeClock()
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=clk)
     a = (await svc.join_channel(seat="A"))["binding"]
     b = (await svc.join_channel(seat="B"))["binding"]
 
@@ -427,7 +442,9 @@ async def test_task_payload_dedup_and_compact_hints(tmp_path: Path) -> None:
     assert task["task_id"] in task["reply_instruction"] and task["thread_id"] in task["reply_instruction"]
     assert "无默认截止" in task["prompt"] and "topic" in task["prompt"]
 
-    # 未提交重投仍返回同 task_id 且 redelivered=True
+    # 租约内不重复领取；推进 FakeClock 超过租期后重投同 task_id 且 redelivered=True
+    assert (await svc.wait_next(binding=b, wait_seconds=1))["action"] == "WAIT"
+    clk.advance(seconds=svc.task_lease_seconds + 1)
     retry_task = await svc.wait_next(binding=b, wait_seconds=1)
     assert retry_task["task_id"] == task["task_id"] and retry_task["redelivered"] is True
 

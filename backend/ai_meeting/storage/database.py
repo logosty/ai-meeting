@@ -8,6 +8,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import quote
 
 from ai_meeting.storage.migrations import run_migrations
 
@@ -70,17 +71,26 @@ class Database:
 
     def backup_to(self, target_path: Path) -> Path:
         """使用 SQLite Online Backup API 导出一致性副本。"""
+        with self._write_lock:
+            return Database.backup_file_to(self.db_path, target_path)
+
+    @staticmethod
+    def backup_file_to(source_path: Path, target_path: Path) -> Path:
+        """以只读连接备份数据库文件，不触发迁移，也不创建或修改源库。"""
+        src_path = Path(source_path)
+        if not src_path.is_file():
+            raise FileNotFoundError(f"数据库文件不存在: {src_path}")
         target = Path(target_path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with self._write_lock:
-            src = self._connect()
-            dst = sqlite3.connect(str(target))
-            try:
-                src.backup(dst)
-                dst.commit()
-            finally:
-                dst.close()
-                src.close()
+        uri = f"file:{quote(str(src_path.resolve()))}?mode=ro"
+        src = sqlite3.connect(uri, uri=True, timeout=10.0)
+        dst = sqlite3.connect(str(target))
+        try:
+            src.backup(dst)
+            dst.commit()
+        finally:
+            dst.close()
+            src.close()
         return target
 
     @staticmethod

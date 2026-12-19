@@ -30,6 +30,7 @@ interface JoinGuide {
   display_name: string;
   role_hint: string;
   prompt: string;
+  tags?: string[];
 }
 
 interface ThreadTask {
@@ -125,10 +126,106 @@ const tagDraft = ref<string[]>([]);
 const customTagInput = ref("");
 const savingTags = ref(false);
 const tagErrorMsg = ref("");
+const localSeatTags = ref<Record<string, string[]>>({});
+
+interface CopyTagCandidate {
+  seat: string;
+  displayName: string;
+  sourceTags: string[];
+  targetTags: string[];
+  selected: boolean;
+}
+
+const showCopyTagsModal = ref(false);
+const copySourceChannelId = ref("");
+const loadingCopySource = ref(false);
+const copyingTags = ref(false);
+const copyTagsError = ref("");
+const copyCandidates = ref<CopyTagCandidate[]>([]);
+
+const otherChannels = computed(() => channels.value.filter((c) => c.channel_id !== channelId.value));
+const selectedCopyCount = computed(() => copyCandidates.value.filter((c) => c.selected).length);
+
+function seatTagCacheKey(cid: string, seat: string): string {
+  return `${cid}:${seat.toUpperCase()}`;
+}
+
+function normalizeTagList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((t) => (typeof t === "string" ? t.trim() : "")).filter(Boolean);
+}
 
 function getMemberTags(m: ChatMember): string[] {
-  if (!Array.isArray(m.tags)) return [];
-  return m.tags.map((t) => (typeof t === "string" ? t.trim() : "")).filter(Boolean);
+  const fromMember = normalizeTagList(m.tags);
+  if (fromMember.length) return fromMember;
+  if (Array.isArray(m.tags)) return [];
+  return localSeatTags.value[seatTagCacheKey(channelId.value, m.seat)] || [];
+}
+
+function getGuideTags(g: JoinGuide): string[] {
+  const fromGuide = normalizeTagList(g.tags);
+  if (fromGuide.length) return fromGuide;
+  return localSeatTags.value[seatTagCacheKey(channelId.value, g.seat)] || [];
+}
+
+function getCurrentChannelSeatTags(seat: string): string[] {
+  const norm = seat.toUpperCase();
+  const mem = members.value.find((m) => m.seat.toUpperCase() === norm);
+  if (mem) return getMemberTags(mem);
+  const guide = joinGuides.value.find((g) => g.seat.toUpperCase() === norm);
+  if (guide) return getGuideTags(guide);
+  return localSeatTags.value[seatTagCacheKey(channelId.value, norm)] || [];
+}
+
+const maxWaitSeconds = ref<number | null>(null);
+const workingHeartbeatExpireSeconds = computed(() => {
+  const mw = maxWaitSeconds.value;
+  if (typeof mw === "number" && Number.isFinite(mw) && mw > 0) {
+    return Math.max(120, Math.floor(2.5 * mw));
+  }
+  return 150;
+});
+
+function isWorkingHeartbeatExpired(m: ChatMember): boolean {
+  return m.online_status === "WORKING" && m.idle_seconds > workingHeartbeatExpireSeconds.value;
+}
+
+function isSeatDispatchable(m: ChatMember): boolean {
+  return (m.online_status === "ONLINE" || m.online_status === "WORKING") && !isWorkingHeartbeatExpired(m);
+}
+
+const staleBusySeats = computed(() => {
+  const out = new Set<string>();
+  for (const th of activeThreads.value) {
+    for (const s of th.offline_pending || []) {
+      out.add(s.toUpperCase());
+    }
+  }
+  return out;
+});
+
+const selectedHostUnreachable = computed(() => {
+  if (!hostSeat.value || !["discuss", "review"].includes(sendMode.value)) return false;
+  const hit = members.value.find((m) => m.seat === hostSeat.value);
+  return !!hit && !isSeatDispatchable(hit);
+});
+
+const unreachableTargetSeats = computed(() =>
+  targetSeats.value.filter((seat) => {
+    const hit = members.value.find((m) => m.seat === seat);
+    return !!hit && !isSeatDispatchable(hit);
+  })
+);
+
+function formatHostOption(m: ChatMember): string {
+  const tags = getMemberTags(m);
+  const tagTxt = tags.length ? ` [${tags.slice(0, 3).join("/")}]` : "";
+  const st = isSeatDispatchable(m)
+    ? `${statusLabel[m.online_status] || m.online_status}·${m.idle_seconds}s前`
+    : isWorkingHeartbeatExpired(m)
+      ? `处理中·心跳超时/暂不可新派单(${m.idle_seconds}s前)`
+      : `心跳过期·不可派单(${m.idle_seconds}s前)`;
+  return `主持人: ${m.seat} 席 · ${m.display_name}${tagTxt} · ${st}`;
 }
 
 function seatTagClass(tag: string): string {
@@ -139,9 +236,10 @@ function seatTagClass(tag: string): string {
   return "custom";
 }
 
-function openTagEditor(m: ChatMember) {
-  editingTagMember.value = { seat: m.seat, displayName: m.display_name || `${m.seat}席` };
-  tagDraft.value = [...getMemberTags(m)].slice(0, MAX_SEAT_TAGS);
+function openTagEditor(target: { seat: string; display_name?: string; tags?: string[] }) {
+  editingTagMember.value = { seat: target.seat, displayName: target.display_name || `${target.seat}席` };
+  const initialTags = getCurrentChannelSeatTags(target.seat);
+  tagDraft.value = [...initialTags].slice(0, MAX_SEAT_TAGS);
   customTagInput.value = "";
   tagErrorMsg.value = "";
 }
@@ -228,13 +326,15 @@ async function saveSeatTags() {
   tagErrorMsg.value = "";
   const seat = editingTagMember.value.seat;
   try {
-    await props.api(
+    const res = await props.api<{ tags?: string[] }>(
       `/api/v1/chat/channels/${encodeURIComponent(channelId.value)}/seats/${encodeURIComponent(seat)}/tags`,
       {
         method: "PUT",
         body: JSON.stringify({ tags: tagDraft.value }),
       }
     );
+    const saved = Array.isArray(res?.tags) ? normalizeTagList(res.tags) : [...tagDraft.value];
+    localSeatTags.value[seatTagCacheKey(channelId.value, seat)] = saved;
     editingTagMember.value = null;
     await loadState(false);
   } catch (e: any) {
@@ -244,9 +344,112 @@ async function saveSeatTags() {
   }
 }
 
+async function loadCopySourceTags(srcCid: string) {
+  if (!srcCid) {
+    copyCandidates.value = [];
+    return;
+  }
+  loadingCopySource.value = true;
+  copyTagsError.value = "";
+  try {
+    const data = await props.api<{
+      members?: ChatMember[];
+      join_guides?: JoinGuide[];
+      seat_tags?: Record<string, string[]>;
+    }>(`/api/v1/chat/channels/${encodeURIComponent(srcCid)}/state?after_seq=-1&limit=1`);
+    const bySeat = new Map<string, { displayName: string; tags: string[] }>();
+    for (const m of data.members || []) {
+      const tags = normalizeTagList(m.tags);
+      if (tags.length) {
+        bySeat.set(m.seat.toUpperCase(), { displayName: m.display_name || `${m.seat}席`, tags });
+      }
+    }
+    for (const g of data.join_guides || []) {
+      const seat = g.seat.toUpperCase();
+      const tags = normalizeTagList(g.tags);
+      if (tags.length && !bySeat.has(seat)) {
+        bySeat.set(seat, { displayName: g.display_name || `${seat}席`, tags });
+      }
+    }
+    if (data.seat_tags && typeof data.seat_tags === "object") {
+      for (const [seat, raw] of Object.entries(data.seat_tags)) {
+        const norm = seat.toUpperCase();
+        const tags = normalizeTagList(raw);
+        if (tags.length && !bySeat.has(norm)) {
+          bySeat.set(norm, { displayName: `${norm}席`, tags });
+        }
+      }
+    }
+    copyCandidates.value = Array.from(bySeat.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([seat, info]) => {
+        const targetTags = getCurrentChannelSeatTags(seat);
+        return {
+          seat,
+          displayName: info.displayName,
+          sourceTags: info.tags,
+          targetTags,
+          // 目标频道已有标签时默认不勾选，避免静默覆盖
+          selected: targetTags.length === 0,
+        };
+      });
+  } catch (e: any) {
+    copyCandidates.value = [];
+    copyTagsError.value = e.message || "读取来源频道标签失败";
+  } finally {
+    loadingCopySource.value = false;
+  }
+}
+
+async function openCopyTagsModal() {
+  if (!otherChannels.value.length) return;
+  showCopyTagsModal.value = true;
+  copyTagsError.value = "";
+  const preferred = otherChannels.value.find((c) => c.channel_id === "lobby") || otherChannels.value[0];
+  copySourceChannelId.value = preferred.channel_id;
+  await loadCopySourceTags(preferred.channel_id);
+}
+
+function closeCopyTagsModal() {
+  if (copyingTags.value) return;
+  showCopyTagsModal.value = false;
+  copyTagsError.value = "";
+}
+
+async function executeCopyTags() {
+  const chosen = copyCandidates.value.filter((c) => c.selected);
+  if (!chosen.length || copyingTags.value) return;
+  copyingTags.value = true;
+  copyTagsError.value = "";
+  try {
+    for (const item of chosen) {
+      const res = await props.api<{ tags?: string[] }>(
+        `/api/v1/chat/channels/${encodeURIComponent(channelId.value)}/seats/${encodeURIComponent(item.seat)}/tags`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ tags: item.sourceTags }),
+        }
+      );
+      localSeatTags.value[seatTagCacheKey(channelId.value, item.seat)] = Array.isArray(res?.tags)
+        ? normalizeTagList(res.tags)
+        : [...item.sourceTags];
+    }
+    showCopyTagsModal.value = false;
+    await loadState(false);
+  } catch (e: any) {
+    copyTagsError.value = e.message || "复制标签失败";
+  } finally {
+    copyingTags.value = false;
+  }
+}
+
 function onWindowKeydown(e: KeyboardEvent) {
-  if (e.key === "Escape" && editingTagMember.value && !savingTags.value) {
-    closeTagEditor();
+  if (e.key === "Escape") {
+    if (editingTagMember.value && !savingTags.value) {
+      closeTagEditor();
+    } else if (showCopyTagsModal.value && !copyingTags.value) {
+      closeCopyTagsModal();
+    }
   }
 }
 const listEl = ref<HTMLElement | null>(null);
@@ -480,7 +683,9 @@ async function selectChannel(cid: string) {
   sendMode.value = "chat";
   selectedThreadId.value = null;
   targetSeats.value = [];
+  hostSeat.value = "";
   editingTagMember.value = null;
+  showCopyTagsModal.value = false;
   errorMsg.value = "";
   const url = new URL(window.location.href);
   url.searchParams.set("channel", cid);
@@ -536,8 +741,10 @@ async function loadState(autoScroll = false) {
     const data = await props.api<{
       supports_free_chat?: boolean;
       channel: { channel_id: string; name: string };
+      config?: { max_wait_seconds?: number };
       members: ChatMember[];
       join_guides: JoinGuide[];
+      seat_tags?: Record<string, string[]>;
       threads: ChatThread[];
       messages: ChatMessage[];
     }>(`/api/v1/chat/channels/${encodeURIComponent(channel)}/state?after_seq=-1&limit=250`);
@@ -545,9 +752,27 @@ async function loadState(autoScroll = false) {
     if (data.channel?.name) {
       currentChannelName.value = data.channel.name;
     }
+    const mw = data.config?.max_wait_seconds;
+    maxWaitSeconds.value = typeof mw === "number" && Number.isFinite(mw) && mw > 0 ? mw : null;
     supportsFreeChat.value = data.supports_free_chat === true;
     members.value = data.members;
     joinGuides.value = data.join_guides;
+    if (data.seat_tags && typeof data.seat_tags === "object") {
+      const prefix = `${channel}:`;
+      for (const key of Object.keys(localSeatTags.value)) {
+        if (key.startsWith(prefix)) {
+          delete localSeatTags.value[key];
+        }
+      }
+      for (const [seat, raw] of Object.entries(data.seat_tags)) {
+        localSeatTags.value[seatTagCacheKey(channel, seat)] = normalizeTagList(raw);
+      }
+    }
+    for (const m of data.members) {
+      if (Array.isArray(m.tags)) {
+        localSeatTags.value[seatTagCacheKey(channel, m.seat)] = normalizeTagList(m.tags);
+      }
+    }
     threads.value = data.threads;
     messages.value = data.messages;
     nowTs.value = Date.now();
@@ -564,6 +789,14 @@ async function loadState(autoScroll = false) {
 async function sendMessage() {
   const txt = inputText.value.trim();
   if (!txt || sending.value || followupBlocked.value) return;
+  if (selectedHostUnreachable.value) {
+    errorMsg.value = `所选主持人 ${hostSeat.value} 席心跳过期不可派单，请改选在线席位或切换为自动。`;
+    return;
+  }
+  if (unreachableTargetSeats.value.length) {
+    errorMsg.value = `所选目标席位 ${unreachableTargetSeats.value.join("、")} 心跳超时暂不可派单，请取消勾选或等待重连。`;
+    return;
+  }
   if (!selectedThreadId.value && !supportsFreeChat.value && sendMode.value !== "qa") {
     errorMsg.value = "当前后端尚未支持自由聊天和新派单规则，请重启 AI Meeting 服务后刷新。";
     return;
@@ -762,28 +995,54 @@ onUnmounted(() => {
       </div>
 
       <div class="card" style="padding: 12px; margin-bottom: 12px">
-        <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+        <div class="row" style="justify-content: space-between; margin-bottom: 8px; gap: 6px">
           <strong style="font-size: 14px">在线 AI 席位（{{ onlineCount }}/{{ members.length }}）</strong>
-          <button class="btn" style="padding: 2px 8px; font-size: 12px" @click="showGuides = !showGuides">
-            {{ showGuides ? "收起上线指令" : "上线指令" }}
-          </button>
+          <div class="row" style="gap: 4px">
+            <button
+              v-if="otherChannels.length"
+              class="btn"
+              style="padding: 2px 7px; font-size: 11px"
+              data-testid="open-copy-tags-btn"
+              @click="openCopyTagsModal"
+            >
+              复制标签
+            </button>
+            <button class="btn" style="padding: 2px 8px; font-size: 12px" @click="showGuides = !showGuides">
+              {{ showGuides ? "收起上线指令" : "上线指令" }}
+            </button>
+          </div>
         </div>
 
         <div v-if="members.length === 0" class="muted" style="font-size: 12px; margin-bottom: 8px">
           还没有 AI 上线。点击上方「上线指令」，把话术粘贴到各 IDE 聊天窗口即可长期保持心跳待命。
         </div>
 
-        <div v-for="m in members" :key="m.member_id" class="seat-card">
-          <div class="row" style="justify-content: space-between">
-            <div class="row" style="gap: 6px">
+        <div v-for="m in members" :key="m.member_id" class="seat-card" :class="{ stale: !isSeatDispatchable(m) }">
+          <div class="row" style="justify-content: space-between; gap: 4px">
+            <div class="row" style="gap: 6px; min-width: 0">
               <span class="dot" :class="m.online_status.toLowerCase()"></span>
               <strong>{{ m.seat }} · {{ m.display_name }}</strong>
             </div>
-            <span class="muted" style="font-size: 11px">{{ statusLabel[m.online_status] || m.online_status }}</span>
+            <span v-if="isWorkingHeartbeatExpired(m)" class="badge warn" style="font-size: 10px; padding: 1px 6px">
+              心跳超时·暂不可新派单
+            </span>
+            <span v-else-if="!isSeatDispatchable(m)" class="badge danger" style="font-size: 10px; padding: 1px 6px">
+              心跳过期·不可派单
+            </span>
+            <span v-else class="muted" style="font-size: 11px">{{ statusLabel[m.online_status] || m.online_status }}</span>
           </div>
           <div class="muted" style="font-size: 11px; margin-top: 3px">
             <span v-if="m.role_hint">{{ m.role_hint }} ｜ </span>
             活跃 {{ m.idle_seconds }}s 前 ｜ 空等 {{ m.empty_waits }} 次
+          </div>
+          <div v-if="!isSeatDispatchable(m)" class="seat-stale-hint">
+            {{
+              isWorkingHeartbeatExpired(m)
+                ? `长任务心跳超时（>${workingHeartbeatExpireSeconds}s），暂不可新派单，请等待回传或同席重连。`
+                : staleBusySeats.has(m.seat.toUpperCase())
+                  ? "长任务心跳过期，当前不可派单，请复制唤醒词或同席重连。"
+                  : "心跳已过期，当前不可派单，请复制唤醒词或同席重连。"
+            }}
           </div>
           <div
             v-if="getMemberTags(m).length"
@@ -803,8 +1062,14 @@ onUnmounted(() => {
             <button class="btn" style="padding: 2px 7px; font-size: 11px" @click="copyText(m.wakeup_prompt, `${m.seat} 席唤醒词`)">
               复制唤醒词
             </button>
-            <button class="btn" style="padding: 2px 7px; font-size: 11px" @click="toggleTargetSeat(m.seat)">
-              {{ targetSeats.includes(m.seat) ? "取消@" : `@${m.seat}` }}
+            <button
+              class="btn"
+              style="padding: 2px 7px; font-size: 11px"
+              :disabled="!isSeatDispatchable(m)"
+              :title="isSeatDispatchable(m) ? '' : '心跳过期，当前不可派单'"
+              @click="toggleTargetSeat(m.seat)"
+            >
+              {{ !isSeatDispatchable(m) ? "不可派单" : targetSeats.includes(m.seat) ? "取消@" : `@${m.seat}` }}
             </button>
             <button class="btn" style="padding: 2px 7px; font-size: 11px; color: var(--danger)" @click="confirmRemoveMember(m)">
               移除
@@ -814,16 +1079,37 @@ onUnmounted(() => {
 
         <div v-if="displayedGuides.length" style="margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 8px">
           <div class="muted" style="font-size: 11px; margin-bottom: 6px">
-            {{ showGuides ? "全部预设席位上线指令（只需连一次）：" : "待上线席位（点击复制直接粘贴到对应 IDE）：" }}
+            {{ showGuides ? "全部预设席位上线指令（只需连一次）：" : "待上线席位（可先预打标，上线后自动继承）：" }}
           </div>
           <div v-for="g in displayedGuides" :key="g.seat" class="guide-item">
-            <div class="row" style="justify-content: space-between">
+            <div class="row" style="justify-content: space-between; gap: 4px">
               <span style="font-size: 12px"><strong>{{ g.display_name }}</strong></span>
-              <button class="btn" style="padding: 2px 8px; font-size: 11px" @click="copyText(g.prompt, `${g.seat} 席上线指令`)">
-                复制上线指令
-              </button>
+              <div class="row" style="gap: 4px">
+                <button
+                  class="btn"
+                  style="padding: 2px 7px; font-size: 11px"
+                  data-testid="guide-tags-btn"
+                  @click="openTagEditor(g)"
+                >
+                  {{ getGuideTags(g).length ? "改标签" : "预打标" }}
+                </button>
+                <button class="btn" style="padding: 2px 8px; font-size: 11px" @click="copyText(g.prompt, `${g.seat} 席上线指令`)">
+                  复制上线指令
+                </button>
+              </div>
             </div>
             <div class="muted" style="font-size: 11px; margin-top: 2px">{{ g.role_hint }}</div>
+            <div
+              v-if="getGuideTags(g).length"
+              class="seat-tags"
+              title="点击编辑预打标签"
+              data-testid="guide-tags-list"
+              @click="openTagEditor(g)"
+            >
+              <span v-for="tag in getGuideTags(g)" :key="tag" class="seat-tag" :class="seatTagClass(tag)">
+                {{ tag }}
+              </span>
+            </div>
           </div>
         </div>
       </div>
@@ -874,8 +1160,8 @@ onUnmounted(() => {
               </div>
             </div>
             <div style="font-size: 12px; margin-top: 4px">{{ th.topic }}</div>
-            <div v-if="th.status === 'ACTIVE' && th.offline_pending?.length" style="color: var(--danger)">
-              {{ th.offline_pending.join("/") }} 席心跳中断，请同席重连或结束任务后重新派发。
+            <div v-if="th.status === 'ACTIVE' && th.offline_pending?.length" style="color: var(--danger); font-size: 11px; margin-top: 3px; font-weight: 500">
+              长任务心跳过期（不可派单）：{{ th.offline_pending.join("/") }} 席，请同席重连或结束任务后重新派发。
             </div>
             <div v-if="th.kind === 'DELEGATE'" class="muted row" style="font-size: 11px; margin-top: 2px; gap: 2px 6px">
               <span style="white-space: nowrap">{{ formatDelegateRoute(th) }}</span>
@@ -985,10 +1271,18 @@ onUnmounted(() => {
           <select
             v-if="sendMode === 'discuss' || sendMode === 'review'"
             v-model="hostSeat"
-            style="width: auto; padding: 3px 8px; font-size: 12px"
+            data-testid="host-seat-select"
+            style="width: auto; max-width: 100%; padding: 3px 8px; font-size: 12px"
           >
             <option value="">主持人: 自动</option>
-            <option v-for="m in members" :key="m.seat" :value="m.seat">主持人: {{ m.seat }} 席</option>
+            <option
+              v-for="m in members"
+              :key="m.seat"
+              :value="m.seat"
+              :disabled="!isSeatDispatchable(m)"
+            >
+              {{ formatHostOption(m) }}
+            </option>
           </select>
 
           <input
@@ -1032,9 +1326,99 @@ onUnmounted(() => {
           </button>
         </div>
 
+        <p v-if="selectedHostUnreachable" class="muted" style="color: var(--danger); margin: 6px 0 0; font-size: 12px">
+          所选主持人 {{ hostSeat }} 席心跳过期不可派单，请改选在线席位或切换为自动。
+        </p>
+        <p v-if="unreachableTargetSeats.length" class="muted" style="color: var(--danger); margin: 6px 0 0; font-size: 12px">
+          所选目标席位 {{ unreachableTargetSeats.join("、") }} 心跳超时暂不可派单，请取消勾选或等待重连。
+        </p>
         <p v-if="errorMsg" class="muted" style="color: var(--danger); margin: 6px 0 0">{{ errorMsg }}</p>
       </div>
     </section>
+
+    <!-- 从指定频道复制席位标签弹层 -->
+    <div v-if="showCopyTagsModal" class="modal-mask" data-testid="copy-tags-modal" @click.self="closeCopyTagsModal">
+      <div class="modal-box tag-modal" role="dialog" aria-modal="true">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px">
+          <strong style="font-size: 15px">从其他频道复制席位标签</strong>
+          <button class="btn" style="padding: 2px 8px; font-size: 12px" :disabled="copyingTags" @click="closeCopyTagsModal">
+            关闭
+          </button>
+        </div>
+
+        <div class="muted" style="font-size: 12px; margin-bottom: 10px">
+          目标频道：<strong>{{ currentChannelName }}（{{ channelId }}）</strong>。目标席位已有标签默认不勾选，避免静默覆盖。
+        </div>
+
+        <div class="tag-section-label">选择来源频道</div>
+        <select
+          v-model="copySourceChannelId"
+          data-testid="copy-source-channel-select"
+          :disabled="loadingCopySource || copyingTags"
+          style="margin-bottom: 12px; padding: 6px 8px; font-size: 12px"
+          @change="loadCopySourceTags(copySourceChannelId)"
+        >
+          <option v-for="ch in otherChannels" :key="ch.channel_id" :value="ch.channel_id">
+            {{ /^\d+$/.test(ch.channel_id) ? `#${ch.channel_id}` : "主" }} · {{ ch.name }}
+          </option>
+        </select>
+
+        <div v-if="loadingCopySource" class="muted" style="font-size: 12px; padding: 12px 0">正在读取来源频道标签...</div>
+        <div v-else-if="!copyCandidates.length" class="muted" style="font-size: 12px; padding: 12px 0">
+          来源频道暂无可复制的席位标签。
+        </div>
+        <div v-else class="copy-candidate-list">
+          <label
+            v-for="item in copyCandidates"
+            :key="item.seat"
+            class="copy-candidate-item"
+            :data-testid="`copy-candidate-${item.seat}`"
+          >
+            <input type="checkbox" v-model="item.selected" :disabled="copyingTags" style="width: auto; margin-top: 2px" />
+            <div style="flex: 1; min-width: 0">
+              <div class="row" style="justify-content: space-between; gap: 4px">
+                <strong style="font-size: 12px">{{ item.seat }} 席 · {{ item.displayName }}</strong>
+                <span v-if="item.targetTags.length" class="badge warn" style="font-size: 10px; padding: 1px 6px">
+                  已有标签·勾选覆盖
+                </span>
+                <span v-else class="badge ok" style="font-size: 10px; padding: 1px 6px">当前为空</span>
+              </div>
+              <div class="seat-tags" style="cursor: default; margin-top: 4px">
+                <span v-for="tag in item.sourceTags" :key="tag" class="seat-tag" :class="seatTagClass(tag)">
+                  {{ tag }}
+                </span>
+              </div>
+              <div v-if="item.targetTags.length" class="muted" style="font-size: 11px; margin-top: 3px">
+                当前已有：{{ item.targetTags.join(" / ") }}
+              </div>
+            </div>
+          </label>
+        </div>
+
+        <p v-if="copyTagsError" class="muted" style="color: var(--danger); font-size: 12px; margin: 8px 0 0">
+          {{ copyTagsError }}
+        </p>
+
+        <div class="row tag-modal-footer">
+          <span class="muted" style="font-size: 12px">已选 {{ selectedCopyCount }} 席</span>
+          <div class="row" style="gap: 8px">
+            <button type="button" class="btn" style="font-size: 12px" :disabled="copyingTags" @click="closeCopyTagsModal">
+              取消
+            </button>
+            <button
+              type="button"
+              class="btn primary"
+              style="font-size: 12px"
+              data-testid="confirm-copy-tags-btn"
+              :disabled="copyingTags || !selectedCopyCount"
+              @click="executeCopyTags"
+            >
+              {{ copyingTags ? "复制中..." : `确认复制（${selectedCopyCount} 席）` }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <!-- 席位标签编辑轻量弹层 -->
     <div v-if="editingTagMember" class="modal-mask" data-testid="seat-tags-modal" @click.self="closeTagEditor">
@@ -1171,6 +1555,37 @@ onUnmounted(() => {
   resize: none;
   overflow-y: hidden;
   box-sizing: border-box;
+}
+
+.seat-card.stale {
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+
+.seat-stale-hint {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--danger);
+  line-height: 1.4;
+}
+
+.copy-candidate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.copy-candidate-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #f8fafc;
+  cursor: pointer;
 }
 
 .seat-tags {

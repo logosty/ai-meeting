@@ -97,6 +97,16 @@ def normalize_seat_tags(raw_tags: Any) -> list[str]:
 
 
 @dataclass(slots=True)
+class _TaskLease:
+    """进程内任务投递租约（重启自动清空，避免DB残留死锁）。"""
+
+    member_id: str
+    channel_id: str
+    seat: str
+    expires_at: float
+
+
+@dataclass(slots=True)
 class ParsedIntent:
     """从人类发言和显式模式参数中解析出的任务意图。"""
 
@@ -199,7 +209,37 @@ class ChatRoomService:
         self._ws_listeners: list[Callable[[str, int], Any]] = []
         self.max_wait_seconds = int(os.environ.get("AI_MEETING_CHAT_MAX_WAIT_SECONDS", "60"))
         self.max_empty_waits = int(os.environ.get("AI_MEETING_CHAT_MAX_EMPTY_WAITS", "60"))
+        self.task_lease_seconds = max(1, int(os.environ.get("AI_MEETING_CHAT_TASK_LEASE_SECONDS", "300")))
+        self.message_retry_seconds = max(1, int(os.environ.get("AI_MEETING_CHAT_MESSAGE_RETRY_SECONDS", "60")))
+        self._task_leases: dict[str, _TaskLease] = {}
+        self._msg_deliveries: dict[tuple[str, str, int], float] = {}
+        # 记录每个 (channel_id, seat) 已确认无 pending 的最大 seq，避免扫描历史已确认消息。
+        self._pending_floor: dict[tuple[str, str], int] = {}
         self.ensure_default_channel()
+
+    def _now_ts(self) -> float:
+        return self.clock.now().timestamp()
+
+    def _release_task_leases(self, task_ids: list[str]) -> None:
+        for tid in task_ids:
+            self._task_leases.pop(tid, None)
+
+    def _release_member_state(self, member_id: str) -> None:
+        stale_tasks = [tid for tid, lease in self._task_leases.items() if lease.member_id == member_id]
+        self._release_task_leases(stale_tasks)
+        stale_msgs = [key for key in self._msg_deliveries if key[1] == member_id]
+        for key in stale_msgs:
+            self._msg_deliveries.pop(key, None)
+
+    def _release_channel_state(self, channel_id: str) -> None:
+        stale_tasks = [tid for tid, lease in self._task_leases.items() if lease.channel_id == channel_id]
+        self._release_task_leases(stale_tasks)
+        stale_msgs = [key for key in self._msg_deliveries if key[0] == channel_id]
+        for key in stale_msgs:
+            self._msg_deliveries.pop(key, None)
+        stale_floors = [key for key in self._pending_floor if key[0] == channel_id]
+        for key in stale_floors:
+            self._pending_floor.pop(key, None)
 
     def register_ws_listener(self, cb: Callable[[str, int], Any]) -> None:
         self._ws_listeners.append(cb)
@@ -425,17 +465,20 @@ class ChatRoomService:
         }
 
     def _online_members(self, conn: sqlite3.Connection, channel_id: str) -> dict[str, sqlite3.Row]:
-        """派单与管理面板使用相同的心跳判定。"""
-        busy = self._busy_seats(conn, channel_id)
+        """派单与提醒仅选心跳仍在活跃窗口内的席位（长任务超窗仍可在面板显示 WORKING）。"""
         now = self.clock.now()
+        stale_threshold = max(120, int(2.5 * self.max_wait_seconds))
         rows = conn.execute(
             "SELECT * FROM chat_members WHERE channel_id = ? AND left_at IS NULL ORDER BY seat",
             (channel_id,),
         )
-        return {
-            row["seat"]: row for row in rows
-            if self._compute_online_status(row, row["seat"] in busy, now)[0] != "STALE"
-        }
+        active: dict[str, sqlite3.Row] = {}
+        for row in rows:
+            ls = _parse_dt(row["last_seen"])
+            idle_s = max(0, int((now - ls).total_seconds())) if ls else 999999
+            if idle_s <= stale_threshold:
+                active[row["seat"]] = row
+        return active
 
     @staticmethod
     def _validate_targets(seats: list[str], online: list[str]) -> list[str]:
@@ -499,6 +542,7 @@ class ChatRoomService:
             if exists is None:
                 raise MeetingError(ErrorCode.ROOM_NOT_FOUND, f"聊天室 {channel_id} 不存在。", http_status=404)
             conn.execute("DELETE FROM chat_channels WHERE channel_id = ?", (channel_id,))
+        self._release_channel_state(channel_id)
         return {"ok": True, "deleted": True, "channel_id": channel_id}
 
     def _format_topic_prefix(self, channel_id: str, channel_name: str) -> str:
@@ -557,7 +601,14 @@ class ChatRoomService:
 
         with self.db.write() as conn:
             self._ensure_channel_in_tx(conn, channel_id)
-            # 替换同席位旧会话
+            # 替换同席位旧会话并收集旧 member_id 以立即释放其内存租约。
+            replaced_ids = [
+                r["member_id"]
+                for r in conn.execute(
+                    "SELECT member_id FROM chat_members WHERE channel_id = ? AND seat = ? AND left_at IS NULL",
+                    (channel_id, norm_seat),
+                ).fetchall()
+            ]
             conn.execute(
                 "UPDATE chat_members SET left_at = ? WHERE channel_id = ? AND seat = ? AND left_at IS NULL",
                 (now, channel_id, norm_seat),
@@ -607,6 +658,8 @@ class ChatRoomService:
                     (channel_id,),
                 ).fetchall()
             ]
+        for old_id in replaced_ids:
+            self._release_member_state(old_id)
         await self._after_commit(channel_id, seq)
         return {
             "ok": True,
@@ -682,33 +735,81 @@ class ChatRoomService:
                     if delegate else "已公开发送，仅目标收到提醒。",
         }
 
-    @staticmethod
-    def _next_message(conn: sqlite3.Connection, channel_id: str, member: sqlite3.Row, ack_seq: int | None) -> dict[str, Any] | None:
-        """确认上一条提醒，只返回当前席位最早的未读消息。"""
+    def _next_message(
+        self,
+        conn: sqlite3.Connection,
+        channel_id: str,
+        member: sqlite3.Row,
+        ack_seq: int | None,
+        now_ts: float,
+    ) -> tuple[dict[str, Any] | None, float | None]:
+        """确认本人 pending 提醒并返回最早可投递消息（未 ACK 过重投窗口可同会话重投）。"""
         seat = member["seat"]
-        if ack_seq is not None:
-            conn.execute(
-                """UPDATE chat_messages SET meta_json = json_remove(meta_json,
-                      (SELECT fullkey FROM json_each(meta_json, '$.pending') WHERE value = ?))
-                   WHERE channel_id = ? AND seq = ?
+        member_id = member["member_id"]
+        if isinstance(ack_seq, int) and not isinstance(ack_seq, bool) and ack_seq > 0:
+            # 仅允许清除本频道、PUBLIC 且当前席位在 pending 里的确认项，防止越权 ACK。
+            cur = conn.execute(
+                """UPDATE chat_messages
+                   SET meta_json = json_set(
+                       meta_json,
+                       '$.pending',
+                       json(COALESCE((
+                           SELECT json_group_array(value)
+                           FROM json_each(meta_json, '$.pending')
+                           WHERE value != ?
+                       ), '[]'))
+                   )
+                   WHERE channel_id = ? AND seq = ? AND visibility = 'PUBLIC'
                      AND EXISTS (SELECT 1 FROM json_each(meta_json, '$.pending') WHERE value = ?)""",
                 (seat, channel_id, ack_seq, seat),
             )
-        row = conn.execute(
+            if cur.rowcount > 0:
+                self._msg_deliveries.pop((channel_id, member_id, ack_seq), None)
+                if ack_seq > int(member["last_delivered_seq"] or 0):
+                    conn.execute(
+                        "UPDATE chat_members SET last_delivered_seq = ? WHERE member_id = ?",
+                        (ack_seq, member_id),
+                    )
+        floor_key = (channel_id, seat)
+        floor = self._pending_floor.get(floor_key, 0)
+        max_seq = self._next_seq(conn, channel_id) - 1
+        rows = conn.execute(
             """SELECT seq, sender_seat, sender_type, content, thread_id, msg_type
-               FROM chat_messages WHERE channel_id = ? AND seq > ? AND visibility = 'PUBLIC'
+               FROM chat_messages
+               WHERE channel_id = ? AND seq > ? AND visibility = 'PUBLIC'
                  AND EXISTS (SELECT 1 FROM json_each(meta_json, '$.pending') WHERE value = ?)
-               ORDER BY seq LIMIT 1""",
-            (channel_id, member["last_delivered_seq"], seat),
-        ).fetchone()
-        if not row:
-            return None
-        return {
-            "ok": True, "action": "MESSAGE", "channel_id": channel_id,
-            "from": row["sender_seat"] or row["sender_type"], "seq": row["seq"],
-            "content": row["content"], "thread_id": row["thread_id"], "type": row["msg_type"],
-            "hint": f"公开提醒勿交卷；可 chat_send 接话，下次 chat_wait 传 ack_seq={row['seq']}。",
-        }
+               ORDER BY seq ASC""",
+            (channel_id, floor, seat),
+        ).fetchall()
+        if not rows:
+            self._pending_floor[floor_key] = max_seq
+        else:
+            self._pending_floor[floor_key] = int(rows[0]["seq"]) - 1
+        next_retry_at: float | None = None
+        for row in rows:
+            key = (channel_id, member_id, int(row["seq"]))
+            prev_exp = self._msg_deliveries.get(key)
+            if prev_exp is None or now_ts >= prev_exp:
+                redelivered = prev_exp is not None
+                self._msg_deliveries[key] = now_ts + self.message_retry_seconds
+                return (
+                    {
+                        "ok": True,
+                        "action": "MESSAGE",
+                        "channel_id": channel_id,
+                        "from": row["sender_seat"] or row["sender_type"],
+                        "seq": row["seq"],
+                        "content": row["content"],
+                        "thread_id": row["thread_id"],
+                        "type": row["msg_type"],
+                        "redelivered": redelivered,
+                        "hint": f"公开提醒勿交卷；可 chat_send 接话，下次 chat_wait 传 ack_seq={row['seq']}。",
+                    },
+                    None,
+                )
+            if next_retry_at is None or prev_exp < next_retry_at:
+                next_retry_at = prev_exp
+        return None, next_retry_at
 
     async def wait_next(
         self,
@@ -727,6 +828,8 @@ class ChatRoomService:
         while True:
             # 查库前先记录通知版本，防止查库与等待之间的唤醒竞态
             token = self.notifier.current_token(notify_key)
+            next_retry_at: float | None = None
+            now_ts = self._now_ts()
             with self.db.write() as conn:
                 m = self._auth_member(conn, channel_id, binding)
                 now = self.clock.now().isoformat()
@@ -742,16 +845,18 @@ class ChatRoomService:
                     )
                     deadline = started_at + wait_s
 
-                message = self._next_message(conn, channel_id, m, pending_ack_seq)
+                message, msg_retry_at = self._next_message(conn, channel_id, m, pending_ack_seq, now_ts)
                 if message:
                     conn.execute(
-                        "UPDATE chat_members SET empty_waits = 0, last_delivered_seq = ? WHERE member_id = ?",
-                        (message["seq"], m["member_id"]),
+                        "UPDATE chat_members SET empty_waits = 0 WHERE member_id = ?",
+                        (m["member_id"],),
                     )
                     return message
+                if msg_retry_at is not None:
+                    next_retry_at = msg_retry_at
 
-                # 查找分配给本席位且尚未完成的任务
-                task = conn.execute(
+                # 查找分配给本席位、未被有效租约占用的待处理任务
+                candidates = conn.execute(
                     """
                     SELECT t.*, th.kind AS thread_kind, th.topic AS thread_topic,
                            th.target_path AS thread_target_path, th.host_seat AS thread_host_seat,
@@ -762,10 +867,25 @@ class ChatRoomService:
                       AND t.state IN ('PENDING', 'DELIVERED')
                       AND t.phase = th.phase AND t.round_num = th.round_num
                       AND NOT (t.state = 'DELIVERED' AND t.task_id = COALESCE(?, ''))
-                    ORDER BY t.created_at ASC LIMIT 1
+                    ORDER BY t.created_at ASC
                     """,
                     (channel_id, m["seat"], skip_task_id),
-                ).fetchone()
+                ).fetchall()
+
+                task = None
+                for cand in candidates:
+                    lease = self._task_leases.get(cand["task_id"])
+                    if lease is None or now_ts >= lease.expires_at:
+                        task = cand
+                        self._task_leases[cand["task_id"]] = _TaskLease(
+                            member_id=m["member_id"],
+                            channel_id=channel_id,
+                            seat=m["seat"],
+                            expires_at=now_ts + self.task_lease_seconds,
+                        )
+                        break
+                    if next_retry_at is None or lease.expires_at < next_retry_at:
+                        next_retry_at = lease.expires_at
 
                 if task is not None:
                     redelivered = task["state"] == "DELIVERED"
@@ -846,8 +966,15 @@ class ChatRoomService:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            changed = await self.notifier.wait_for_change(notify_key, token, timeout=remaining)
+            wait_timeout = remaining
+            if next_retry_at is not None:
+                retry_in = max(0.05, next_retry_at - self._now_ts())
+                wait_timeout = min(wait_timeout, retry_in)
+            changed = await self.notifier.wait_for_change(notify_key, token, timeout=wait_timeout)
             if not changed:
+                # 仅在确实因未确认重投/租约到期提前唤醒且仍有剩余总预算时续查。
+                if next_retry_at is not None and time.monotonic() < deadline and self._now_ts() >= next_retry_at:
+                    continue
                 break
 
         # 超时无任务：超精简心跳响应，最大限度省 Token
@@ -991,6 +1118,7 @@ class ChatRoomService:
                     "UPDATE chat_thread_tasks SET state = 'DONE', completed_at = ? WHERE task_id = ?",
                     (now, task_id),
                 )
+                self._task_leases.pop(task_id, None)
                 remaining = conn.execute(
                     """
                     SELECT COUNT(*) FROM chat_thread_tasks
@@ -1167,6 +1295,7 @@ class ChatRoomService:
         with self.db.write() as conn:
             m = self._auth_member(conn, channel_id, binding)
             conn.execute("UPDATE chat_members SET left_at = ? WHERE member_id = ?", (now, m["member_id"]))
+            self._release_member_state(m["member_id"])
             seq = self._append_msg(
                 conn,
                 channel_id=channel_id,
@@ -1424,10 +1553,18 @@ class ChatRoomService:
             channel_id = th["channel_id"]
             if th["status"] != "ACTIVE":
                 raise MeetingError(ErrorCode.REQUEST_CONFLICT, "只能结束进行中的线程。", http_status=409)
+            cancelled_ids = [
+                r["task_id"]
+                for r in conn.execute(
+                    "SELECT task_id FROM chat_thread_tasks WHERE thread_id = ? AND state IN ('PENDING', 'DELIVERED')",
+                    (thread_id,),
+                ).fetchall()
+            ]
             conn.execute(
                 "UPDATE chat_thread_tasks SET state = 'CANCELLED' WHERE thread_id = ? AND state IN ('PENDING', 'DELIVERED')",
                 (thread_id,),
             )
+            self._release_task_leases(cancelled_ids)
             conn.execute(
                 "UPDATE chat_threads SET status = 'CANCELLED', phase = 'DONE', closed_at = ? WHERE thread_id = ?",
                 (now, thread_id),
@@ -1451,6 +1588,7 @@ class ChatRoomService:
             if m is None:
                 raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "成员不存在。", http_status=404)
             conn.execute("UPDATE chat_members SET left_at = ? WHERE member_id = ?", (now, member_id))
+            self._release_member_state(member_id)
             seq = self._append_msg(
                 conn,
                 channel_id=m["channel_id"],
@@ -1594,6 +1732,7 @@ class ChatRoomService:
                 "supports_free_chat": True,
                 "channel": dict(ch),
                 "members": members,
+                "seat_tags": seat_tags,
                 "join_guides": join_guides,
                 "threads": threads,
                 "messages": messages,
