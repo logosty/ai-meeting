@@ -18,6 +18,18 @@ uv sync --python 3.12 --extra dev
 cd frontend && npm install && npm run build && cd ..
 ```
 
+### 打包原生 macOS 菜单栏 App（推荐）
+
+仓库内已持久化原生 Swift 菜单栏 App 源码（[macos/AIMeetingApp.swift](macos/AIMeetingApp.swift)）与构建脚本（[scripts/build_macos_app.sh](scripts/build_macos_app.sh)），仅需本机自带 Xcode Command Line Tools（`swiftc`）：
+
+```bash
+# 构建到 dist/AI Meeting.app
+./scripts/build_macos_app.sh
+
+# 构建并安装到 /Applications/AI Meeting.app（打开即自动启动本地服务，关闭窗口后菜单栏常驻）
+./scripts/build_macos_app.sh --install
+```
+
 ### 换设备 / 新机器快速迁移
 
 1. 在新设备上安装 Python 3.12+、[`uv`](https://docs.astral.sh/uv/) 与 Node.js 20+。

@@ -34,6 +34,12 @@ class WsHub:
         msg = {"type": "seq_update", "room_id": room_id, "latest_seq": latest_seq}
         asyncio.run_coroutine_threadsafe(self._broadcast(msg), self._loop)
 
+    def publish_chat_sync(self, channel_id: str, latest_seq: int) -> None:
+        if not self._clients or self._loop is None:
+            return
+        msg = {"type": "chat_update", "channel_id": channel_id, "latest_seq": latest_seq}
+        asyncio.run_coroutine_threadsafe(self._broadcast(msg), self._loop)
+
     async def _broadcast(self, msg: dict[str, Any]) -> None:
         dead: list[WebSocket] = []
         for ws in list(self._clients):

@@ -13,7 +13,9 @@ from fastapi.staticfiles import StaticFiles
 
 from ai_meeting import __version__
 from ai_meeting.api.admin_routes import build_admin_router
+from ai_meeting.api.chat_routes import build_chat_router
 from ai_meeting.api.ws import WsHub, build_ws_router
+from ai_meeting.application.chatroom import ChatRoomService
 from ai_meeting.application.security import load_or_create_admin_token
 from ai_meeting.application.service import MeetingService
 from ai_meeting.clock import Clock, SystemClock
@@ -43,7 +45,10 @@ def create_app(
     hub = WsHub()
     svc.register_ws_listener(hub.publish_sync)
 
-    mcp = build_mcp_server(svc)
+    chat_svc = ChatRoomService(db=svc.db, config=cfg, clock=clk, notifier=svc.notifier)
+    chat_svc.register_ws_listener(hub.publish_chat_sync)
+
+    mcp = build_mcp_server(svc, chat_service=chat_svc)
     mcp_http_app = mcp.streamable_http_app(streamable_http_path="/mcp", json_response=True)
 
     @asynccontextmanager
@@ -56,6 +61,7 @@ def create_app(
     app.state.config = cfg
     app.state.clock = clk
     app.state.service = svc
+    app.state.chat_service = chat_svc
     app.state.mcp = mcp
     app.state.admin_token = admin_token
     app.state.ws_hub = hub
@@ -86,6 +92,7 @@ def create_app(
         }
 
     app.include_router(build_admin_router())
+    app.include_router(build_chat_router())
     app.include_router(build_ws_router(hub))
 
     dist_dir = frontend_dist or _default_frontend_dist()

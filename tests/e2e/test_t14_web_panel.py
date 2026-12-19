@@ -91,6 +91,10 @@ def test_t14_web_panel_e2e_reconnect_refresh_and_confirmations(tmp_path: Path) -
             page.get_by_test_id("token-input").fill(admin_token)
             page.get_by_test_id("login-btn").click()
 
+            # 默认进入常驻聊天室视图，然后切换到会议面板执行兼容断言
+            page.get_by_test_id("chatroom-panel").wait_for(timeout=5000)
+            page.get_by_test_id("tab-meetings").click()
+
             # 检查两场并行会议与阻塞文案
             page.get_by_text("#1401 · 并行会议一：状态机").wait_for(timeout=5000)
             page.get_by_text("#1402 · 并行会议二：等待 B 加入").wait_for(timeout=5000)
@@ -120,8 +124,10 @@ def test_t14_web_panel_e2e_reconnect_refresh_and_confirmations(tmp_path: Path) -
             page.get_by_test_id("revise-btn").click()
             page.get_by_text("topic_rev=2").wait_for(timeout=5000)
 
-            # 刷新页面恢复状态
+            # 刷新页面恢复状态（默认进入聊天室，切到会议面板核对持久化状态）
             page.reload()
+            page.get_by_test_id("chatroom-panel").wait_for(timeout=5000)
+            page.get_by_test_id("tab-meetings").click()
             page.get_by_text("#1401 · 修订后的并行会议一目标").wait_for(timeout=5000)
             page.get_by_text("#1401 · 修订后的并行会议一目标").click()
             page.get_by_text("这是一条普通插话说明").wait_for(timeout=5000)

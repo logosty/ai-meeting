@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
+import ChatRoom from "./components/ChatRoom.vue";
 import { renderSafeMarkdown } from "./safeMarkdown";
 
 interface SeatSummary {
@@ -61,6 +62,9 @@ const events = ref<EventItem[]>([]);
 const lastSeq = ref(0);
 const actionError = ref("");
 const toastMsg = ref("");
+
+const activeView = ref<"chat" | "meetings">("chat");
+const chatRefreshTick = ref(0);
 
 const showWizard = ref(false);
 const showPolicyPanel = ref(false);
@@ -351,6 +355,8 @@ function connectWs() {
         if (selectedRoomId.value === msg.room_id) {
           await syncIncrementalEvents(msg.room_id);
         }
+      } else if (msg.type === "chat_update") {
+        chatRefreshTick.value += 1;
       }
     } catch {
       // ignore malformed message
@@ -478,17 +484,35 @@ onUnmounted(() => {
   <div>
     <header class="topbar">
       <div class="brand">
-        <span>AI Meeting 协作控制面板</span>
+        <span>AI Meeting</span>
         <span v-if="authed" class="badge" :class="wsStatus === 'connected' ? 'ok' : 'warn'">
-          {{ wsStatus === "connected" ? "实时连接中" : "已断开（重连中）" }}
+          {{ wsStatus === "connected" ? "已连接" : "重连中" }}
         </span>
+        <nav v-if="authed" class="nav-tabs">
+          <button
+            class="nav-tab"
+            :class="{ active: activeView === 'chat' }"
+            data-testid="tab-chat"
+            @click="activeView = 'chat'"
+          >
+            常驻聊天室
+          </button>
+          <button
+            class="nav-tab"
+            :class="{ active: activeView === 'meetings' }"
+            data-testid="tab-meetings"
+            @click="activeView = 'meetings'"
+          >
+            会议面板（{{ rooms.length }}）
+          </button>
+        </nav>
       </div>
       <div v-if="authed" class="row">
-        <button class="btn" @click="refreshRooms">刷新列表</button>
-        <button class="btn" data-testid="toggle-policy-btn" @click="showPolicyPanel = !showPolicyPanel">
+        <button class="btn" @click="refreshRooms(); chatRefreshTick += 1">刷新列表</button>
+        <button class="btn" data-testid="toggle-policy-btn" @click="activeView = 'meetings'; showPolicyPanel = !showPolicyPanel">
           代码审查策略（{{ policies.length }}）
         </button>
-        <button class="btn primary" @click="showWizard = !showWizard">新建会议向导</button>
+        <button v-if="activeView === 'meetings'" class="btn primary" @click="showWizard = !showWizard">新建会议向导</button>
         <button class="btn" @click="doLogout">退出管理</button>
       </div>
     </header>
@@ -506,6 +530,16 @@ onUnmounted(() => {
       </section>
 
       <template v-else>
+        <!-- 默认主视图：常驻多 AI 协作聊天室 -->
+        <ChatRoom
+          v-show="activeView === 'chat'"
+          :api="api"
+          :copy-text="copyText"
+          :refresh-tick="chatRefreshTick"
+        />
+
+        <!-- 兼容视图：一次性会议面板与审查策略 -->
+        <div v-show="activeView === 'meetings'">
         <!-- 代码审查策略管理 -->
         <section v-if="showPolicyPanel" class="card" data-testid="policy-panel">
           <div class="row" style="justify-content: space-between; margin-bottom: 8px">
@@ -849,6 +883,7 @@ onUnmounted(() => {
             </div>
           </div>
         </section>
+        </div>
       </template>
     </main>
 

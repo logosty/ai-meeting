@@ -1,0 +1,99 @@
+"""常驻聊天室 REST API (/api/v1/chat)。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
+
+from ai_meeting.api.admin_routes import _verify_admin
+from ai_meeting.domain.errors import MeetingError
+
+
+class ChatSendBody(BaseModel):
+    text: str
+    mode: str = "auto"  # auto | qa | discuss | review
+    host_seat: str | None = None
+    target_seats: list[str] | None = None
+    target_path: str = ""
+
+
+class ThreadFollowupBody(BaseModel):
+    text: str
+    target_seats: list[str] | None = None
+
+
+def build_chat_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1/chat")
+
+    @router.get("/channels", dependencies=[Depends(_verify_admin)])
+    async def list_channels(request: Request) -> dict[str, Any]:
+        return {"ok": True, "channels": request.app.state.chat_service.list_channels()}
+
+    @router.get("/channels/{channel_id}/state", dependencies=[Depends(_verify_admin)])
+    async def get_state(
+        channel_id: str, request: Request, after_seq: int = 0, limit: int = 200
+    ) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            data = chat_svc.get_channel_state(channel_id=channel_id, after_seq=after_seq, limit=limit)
+            return {"ok": True, **data}
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.post("/channels/{channel_id}/send", dependencies=[Depends(_verify_admin)])
+    async def send_message(channel_id: str, body: ChatSendBody, request: Request) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            res = await chat_svc.user_send(
+                channel_id=channel_id,
+                text=body.text,
+                mode=body.mode,
+                host_seat=body.host_seat,
+                target_seats=body.target_seats,
+                target_path=body.target_path,
+            )
+            return res
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.post("/threads/{thread_id}/followup", dependencies=[Depends(_verify_admin)])
+    async def followup_thread(
+        thread_id: str, body: ThreadFollowupBody, request: Request
+    ) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.thread_followup(
+                thread_id=thread_id, text=body.text, target_seats=body.target_seats
+            )
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.post("/threads/{thread_id}/cancel", dependencies=[Depends(_verify_admin)])
+    async def cancel_thread(thread_id: str, request: Request) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.cancel_thread(thread_id=thread_id)
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.delete("/members/{member_id}", dependencies=[Depends(_verify_admin)])
+    async def remove_member(member_id: str, request: Request) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.remove_member(member_id=member_id)
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    return router

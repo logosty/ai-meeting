@@ -5,6 +5,7 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+*.app/
 
 frontend/node_modules/
 frontend/dist/

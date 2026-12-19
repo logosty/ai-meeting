@@ -1,0 +1,178 @@
+"""v2.0 常驻多 AI 协作聊天室测试：意图解析、防剧透独立阶段、多任务复用待命心跳与 MCP 工具契约。"""
+
+from __future__ import annotations
+
+import json
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import uvicorn
+from mcp.client.session import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from ai_meeting.api.app import create_app
+from ai_meeting.application.chatroom import ChatRoomService, parse_user_intent
+from ai_meeting.clock import FakeClock
+from ai_meeting.config import AppConfig
+from ai_meeting.storage.database import Database
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _parse(res: Any) -> dict[str, Any]:
+    if getattr(res, "structured_content", None) is not None:
+        return dict(res.structured_content)
+    for item in getattr(res, "content", []):
+        if getattr(item, "text", None):
+            return json.loads(item.text)
+    raise AssertionError(f"无法解析 MCP 返回: {res!r}")
+
+
+def test_parse_user_intent_rules() -> None:
+    online = ["A", "B", "C"]
+
+    r1 = parse_user_intent("你们审核一下 src/auth.py 代码", online)
+    assert r1.kind == "REVIEW"
+    assert r1.target_path == "src/auth.py"
+    assert r1.participants == ["A", "B", "C"]
+
+    r2 = parse_user_intent("A 席位你作为主持人商量一个缓存方案出来", online)
+    assert r2.kind == "DISCUSS"
+    assert r2.host_seat == "A"
+    assert r2.participants == ["A", "B", "C"]
+
+    r3 = parse_user_intent("@B 这里并发翻倍怎么改？", online)
+    assert r3.kind == "QA"
+    assert r3.participants == ["B"]
+
+    r4 = parse_user_intent("随便聊聊", online, explicit_mode="discuss", explicit_host="C")
+    assert r4.kind == "DISCUSS"
+    assert r4.host_seat == "C"
+
+
+@pytest.mark.asyncio
+async def test_chatroom_full_lifecycle_privacy_and_persistent_heartbeat(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    db = Database(cfg.db_path)  # type: ignore[arg-type]
+    svc = ChatRoomService(db=db, config=cfg, clock=FakeClock())
+
+    # 3 个 AI 连入一次
+    ja = await svc.join_channel(seat="A", display_name="Antigravity", role_hint="主持")
+    jb = await svc.join_channel(seat="B", display_name="Trae CN", role_hint="架构")
+    jc = await svc.join_channel(seat="C", display_name="Kiro", role_hint="业务")
+    ba, bb, bc = ja["binding"], jb["binding"], jc["binding"]
+
+    # 1. 无任务时心跳返回超精简 WAIT
+    idle = await svc.wait_next(binding=ba, wait_seconds=1)
+    assert idle["action"] == "WAIT"
+    assert idle["n"] == 1
+    assert idle["w"] >= 1
+    assert len(json.dumps(idle, ensure_ascii=False).encode("utf-8")) < 220
+
+    # 2. 用户派活：「你们审核一下 app/login.py 代码」-> 进入 INDEPENDENT
+    s1 = await svc.user_send(text="你们审核一下 app/login.py 代码")
+    th1 = s1["thread"]["thread_id"]
+    assert s1["thread"]["kind"] == "REVIEW"
+    assert s1["thread"]["phase"] == "INDEPENDENT"
+
+    # A 先提交独立审查意见（必须先为 PRIVATE，管理端只看到占位，不剧透给 B/C）
+    ta = await svc.wait_next(binding=ba, wait_seconds=1)
+    assert ta["action"] == "TASK" and ta["phase"] == "INDEPENDENT"
+    await svc.submit_reply(binding=ba, thread_id=th1, content="A保密发现：密码未加盐", msg_type="REVIEW_FINDING")
+    st_mid = svc.get_channel_state()
+    assert all("A保密发现" not in m["content"] for m in st_mid["messages"])
+
+    # B、C 交齐后自动统一揭晓并进入 DISCUSSION
+    tb = await svc.wait_next(binding=bb, wait_seconds=1)
+    tc = await svc.wait_next(binding=bc, wait_seconds=1)
+    assert tb["phase"] == "INDEPENDENT" and tc["phase"] == "INDEPENDENT"
+    await svc.submit_reply(binding=bb, thread_id=th1, content="B发现：缺少限流", msg_type="REVIEW_FINDING")
+    r_reveal = await svc.submit_reply(binding=bc, thread_id=th1, content="C发现：提示语不友好", msg_type="REVIEW_FINDING")
+    assert r_reveal["thread_phase"] == "DISCUSSION"
+
+    st_pub = svc.get_channel_state()
+    assert any("A保密发现" in m["content"] for m in st_pub["messages"])
+
+    # 三方交叉评议
+    for b, txt in ((ba, "认同加盐和限流"), (bb, "优先修加盐"), (bc, "三项一起列清单")):
+        t = await svc.wait_next(binding=b, wait_seconds=1)
+        assert t["phase"] == "DISCUSSION"
+        await svc.submit_reply(binding=b, thread_id=th1, content=txt)
+
+    # 主持人 A 总结最终结论 -> 线程 DONE，但所有 AI 仍在线不退出
+    syn = await svc.wait_next(binding=ba, wait_seconds=1)
+    assert syn["phase"] == "SYNTHESIZING"
+    done_res = await svc.submit_reply(binding=ba, thread_id=th1, content="## 审查结论\n1. 密码加盐\n2. 增加限流", msg_type="CONCLUSION")
+    assert done_res["thread_done"] is True
+
+    # 3. 同一批在线 AI 直接承接第二件事：「B 席位你作为主持人商量一个缓存方案出来」
+    s2 = await svc.user_send(text="B 席位你作为主持人商量一个缓存方案出来")
+    assert s2["thread"]["kind"] == "DISCUSS"
+    assert s2["thread"]["host_seat"] == "B"
+    assert set(s2["thread"]["participants"]) == {"A", "B", "C"}
+    assert len(svc.get_channel_state()["members"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_chatroom_mcp_tools_end_to_end(tmp_path: Path) -> None:
+    port = _free_port()
+    cfg = AppConfig(host="127.0.0.1", port=port, data_dir=tmp_path / "data")
+    app = create_app(config=cfg)
+    admin_tok = app.state.admin_token
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        for _ in range(40):
+            try:
+                if httpx.get(f"{base_url}/health", timeout=0.3).status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.1)
+
+        async with (
+            streamable_http_client(f"{base_url}/mcp") as (r, w),
+            ClientSession(r, w) as sess,
+        ):
+            await sess.initialize()
+            joined = _parse(await sess.call_tool("chat_join", {"seat": "A", "display_name": "TestAI"}))
+            assert joined["ok"] is True
+            ba = joined["binding"]
+
+            st = _parse(await sess.call_tool("chat_status", {}))
+            assert st["online_members"][0]["seat"] == "A"
+
+            # 用户从管理 API 提问
+            resp = httpx.post(
+                f"{base_url}/api/v1/chat/channels/lobby/send",
+                headers={"Authorization": f"Bearer {admin_tok}"},
+                json={"text": "@A 简单问候一下"},
+                timeout=3.0,
+            )
+            assert resp.status_code == 200
+            tid = resp.json()["thread"]["thread_id"]
+
+            # AI 通过 chat_wait 拿到任务并用 chat_send 回复
+            tk = _parse(await sess.call_tool("chat_wait", {"binding": ba, "wait_seconds": 1}))
+            assert tk["action"] == "TASK"
+            assert tk["thread_id"] == tid
+
+            sent = _parse(await sess.call_tool("chat_send", {"binding": ba, "thread_id": tid, "content": "你好！我在线待命。"}))
+            assert sent["thread_done"] is True
+
+            left = _parse(await sess.call_tool("chat_leave", {"binding": ba}))
+            assert left["left"] is True
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)

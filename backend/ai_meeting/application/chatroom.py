@@ -1,0 +1,1216 @@
+"""常驻多 AI 协作聊天室服务：持续心跳待命、人类总控意图路由与子任务线程状态机。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from ai_meeting.adapters.seat_adapter import SeatAdapterRegistry, SeatDispatchContext
+from ai_meeting.application.notifier import RoomNotifier
+from ai_meeting.application.security import generate_binding, hash_secret
+from ai_meeting.clock import Clock, SystemClock
+from ai_meeting.config import AppConfig
+from ai_meeting.domain.enums import ErrorCode
+from ai_meeting.domain.errors import MeetingError
+from ai_meeting.storage.database import Database
+
+DEFAULT_CHANNEL_ID = "lobby"
+DEFAULT_CHANNEL_NAME = "主聊天室"
+
+_REVIEW_RE = re.compile(r"(审核|审查|review|代码评审|检视代码|检查.*代码|看下.*代码|看看.*代码|排查.*代码)", re.IGNORECASE)
+_DISCUSS_RE = re.compile(r"(主持人|当主持|来主持|牵头|商量|讨论|设计.*方案|制定.*方案|方案出来|头脑风暴|评估.*方案|出个方案|给个方案)", re.IGNORECASE)
+_HOST_RE = re.compile(r"([A-Za-z])\s*(?:席位?|号席?)?\s*(?:你)?\s*(?:作为|来当|当|担任|做)\s*(?:主持人|主持|牵头)", re.IGNORECASE)
+_MENTION_RE = re.compile(r"@([A-Za-z][A-Za-z0-9_-]{0,15})|([A-Za-z])\s*席(?:位)?")
+_PATH_RE = re.compile(r"(?:^|\s)((?:/|\./|\.\./)?[\w.\-/]+(?:\.(?:py|java|ts|tsx|js|jsx|vue|go|rs|sql|md|yml|yaml|json|xml|swift|sh)|/[\w.\-/]+))")
+
+
+def _parse_dt(iso: str | None) -> datetime | None:
+    if not iso:
+        return None
+    dt = datetime.fromisoformat(iso)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _compute_chat_backoff(empty_waits: int, max_wait_seconds: int) -> int:
+    """聊天室长轮询渐进退避梯队（偏向更长等待以大幅降低空等 Token 消耗）。"""
+    ladder = (30, 45, 60, 60)
+    idx = min(max(empty_waits, 0), len(ladder) - 1)
+    return max(1, min(ladder[idx], max_wait_seconds))
+
+
+@dataclass(slots=True)
+class ParsedIntent:
+    """从人类发言和显式模式参数中解析出的任务意图。"""
+
+    kind: str  # QA | DISCUSS | REVIEW
+    host_seat: str | None
+    participants: list[str]
+    target_path: str
+
+
+def parse_user_intent(
+    text: str,
+    online_seats: list[str],
+    *,
+    explicit_mode: str = "auto",
+    explicit_host: str | None = None,
+    explicit_targets: list[str] | None = None,
+    explicit_path: str = "",
+) -> ParsedIntent:
+    """结合自然语言规则与显式快捷参数，判断任务类型、主持人与参与席位。"""
+    normalized_online = [s.upper() for s in online_seats]
+    online_set = set(normalized_online)
+
+    # 1. 解析 @提及 与席位指向
+    mentioned: list[str] = []
+    for m in _MENTION_RE.finditer(text):
+        tok = (m.group(1) or m.group(2) or "").upper()
+        if tok in online_set and tok not in mentioned:
+            mentioned.append(tok)
+
+    # 2. 解析主持人
+    host_seat: str | None = explicit_host.strip().upper() if explicit_host and explicit_host.strip() else None
+    if not host_seat:
+        hm = _HOST_RE.search(text)
+        if hm:
+            cand = hm.group(1).upper()
+            if cand in online_set or not online_set:
+                host_seat = cand
+
+    # 3. 解析模式
+    mode = (explicit_mode or "auto").strip().lower()
+    if mode in ("qa", "discuss", "review"):
+        kind = mode.upper()
+    elif _REVIEW_RE.search(text):
+        kind = "REVIEW"
+    elif _DISCUSS_RE.search(text):
+        kind = "DISCUSS"
+    else:
+        kind = "QA"
+
+    # 4. 解析目标代码路径
+    target_path = (explicit_path or "").strip()
+    if not target_path and kind == "REVIEW":
+        pm = _PATH_RE.search(text)
+        if pm:
+            target_path = pm.group(1).strip()
+
+    # 5. 解析参与席位
+    if explicit_targets:
+        participants = [t.strip().upper() for t in explicit_targets if t and t.strip()]
+    elif kind == "QA" and mentioned:
+        participants = mentioned
+    elif kind in ("DISCUSS", "REVIEW") and len(mentioned) >= 2:
+        participants = mentioned
+    else:
+        participants = list(normalized_online)
+
+    # 讨论或审查模式下未显式指定主持人时，默认取第一个参与席位
+    if kind in ("DISCUSS", "REVIEW") and not host_seat and participants:
+        host_seat = participants[0]
+    if host_seat and participants and host_seat not in participants:
+        participants.insert(0, host_seat)
+
+    return ParsedIntent(
+        kind=kind,
+        host_seat=host_seat,
+        participants=participants,
+        target_path=target_path,
+    )
+
+
+class ChatRoomService:
+    """管理常驻聊天室、AI 在线心跳、人类派活与子任务线程的协调服务。"""
+
+    def __init__(
+        self,
+        *,
+        db: Database,
+        config: AppConfig | None = None,
+        clock: Clock | None = None,
+        notifier: RoomNotifier | None = None,
+        adapter_registry: SeatAdapterRegistry | None = None,
+    ) -> None:
+        self.db = db
+        self.config = config or AppConfig()
+        self.clock = clock or SystemClock()
+        self.notifier = notifier or RoomNotifier()
+        self.adapters = adapter_registry or SeatAdapterRegistry()
+        self._ws_listeners: list[Callable[[str, int], Any]] = []
+        self.max_wait_seconds = int(os.environ.get("AI_MEETING_CHAT_MAX_WAIT_SECONDS", "60"))
+        self.max_empty_waits = int(os.environ.get("AI_MEETING_CHAT_MAX_EMPTY_WAITS", "60"))
+        self.ensure_default_channel()
+
+    def register_ws_listener(self, cb: Callable[[str, int], Any]) -> None:
+        self._ws_listeners.append(cb)
+
+    def _notify_key(self, channel_id: str) -> str:
+        return f"chat:{channel_id}"
+
+    async def _after_commit(self, channel_id: str, latest_seq: int | None = None) -> None:
+        await self.notifier.notify(self._notify_key(channel_id))
+        if latest_seq is not None:
+            for cb in list(self._ws_listeners):
+                try:
+                    cb(channel_id, latest_seq)
+                except Exception:
+                    pass
+
+    def _next_seq(self, conn: sqlite3.Connection, channel_id: str) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS m FROM chat_messages WHERE channel_id = ?",
+            (channel_id,),
+        ).fetchone()
+        return int(row["m"]) + 1 if row else 1
+
+    def _append_msg(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        channel_id: str,
+        sender_type: str,
+        msg_type: str,
+        content: str,
+        thread_id: str | None = None,
+        sender_seat: str = "",
+        sender_name: str = "",
+        visibility: str = "PUBLIC",
+        target_seats: list[str] | None = None,
+        meta: dict[str, Any] | None = None,
+        created_at: str | None = None,
+    ) -> int:
+        seq = self._next_seq(conn, channel_id)
+        now = created_at or self.clock.now().isoformat()
+        conn.execute(
+            """
+            INSERT INTO chat_messages(
+                channel_id, seq, thread_id, sender_type, sender_seat, sender_name,
+                msg_type, visibility, target_seats_json, content, meta_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                channel_id,
+                seq,
+                thread_id,
+                sender_type,
+                sender_seat,
+                sender_name,
+                msg_type,
+                visibility,
+                json.dumps(target_seats or [], ensure_ascii=False),
+                content,
+                json.dumps(meta or {}, ensure_ascii=False),
+                now,
+            ),
+        )
+        return seq
+
+    def _ensure_channel_in_tx(
+        self, conn: sqlite3.Connection, channel_id: str, name: str = "", description: str = ""
+    ) -> None:
+        exists = conn.execute(
+            "SELECT channel_id FROM chat_channels WHERE channel_id = ?", (channel_id,)
+        ).fetchone()
+        if exists is None:
+            conn.execute(
+                "INSERT INTO chat_channels(channel_id, name, description, created_at) VALUES (?, ?, ?, ?)",
+                (
+                    channel_id,
+                    name or (DEFAULT_CHANNEL_NAME if channel_id == DEFAULT_CHANNEL_ID else channel_id),
+                    description or "常驻多 AI 协作群聊，上线一次保持心跳待命，由你随时发话派活。",
+                    self.clock.now().isoformat(),
+                ),
+            )
+
+    def ensure_default_channel(self) -> None:
+        with self.db.write() as conn:
+            self._ensure_channel_in_tx(conn, DEFAULT_CHANNEL_ID, DEFAULT_CHANNEL_NAME)
+
+    def list_channels(self) -> list[dict[str, Any]]:
+        self.ensure_default_channel()
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT channel_id, name, description, created_at FROM chat_channels ORDER BY created_at ASC"
+            ).fetchall()
+            out = []
+            for r in rows:
+                cid = r["channel_id"]
+                mcnt = conn.execute(
+                    "SELECT COUNT(*) FROM chat_members WHERE channel_id = ? AND left_at IS NULL",
+                    (cid,),
+                ).fetchone()[0]
+                tcnt = conn.execute(
+                    "SELECT COUNT(*) FROM chat_threads WHERE channel_id = ? AND status = 'ACTIVE'",
+                    (cid,),
+                ).fetchone()[0]
+                out.append(
+                    {
+                        "channel_id": cid,
+                        "name": r["name"],
+                        "description": r["description"],
+                        "created_at": r["created_at"],
+                        "active_members": int(mcnt),
+                        "active_threads": int(tcnt),
+                    }
+                )
+            return out
+
+    def _auth_member(
+        self, conn: sqlite3.Connection, channel_id: str, binding: str
+    ) -> sqlite3.Row:
+        b_hash = hash_secret(binding)
+        row = conn.execute(
+            "SELECT * FROM chat_members WHERE channel_id = ? AND binding_hash = ?",
+            (channel_id, b_hash),
+        ).fetchone()
+        if row is None or row["left_at"] is not None:
+            raise MeetingError(
+                ErrorCode.BINDING_INVALID,
+                "聊天室参会凭据无效或已被新会话替换。",
+                recovery_action="请重新调用 chat_join 连入聊天室。",
+                http_status=403,
+            )
+        return row
+
+    def _compute_online_status(
+        self, member: sqlite3.Row, has_active_task: bool, now: datetime
+    ) -> tuple[str, int]:
+        ls = _parse_dt(member["last_seen"])
+        idle_s = max(0, int((now - ls).total_seconds())) if ls else 999999
+        stale_threshold = max(120, int(2.5 * self.max_wait_seconds))
+        if has_active_task and idle_s <= max(stale_threshold, 300):
+            return "WORKING", idle_s
+        if idle_s <= stale_threshold:
+            return "ONLINE", idle_s
+        return "STALE", idle_s
+
+    def _build_wakeup_prompt(self, channel_id: str, seat: str, display_name: str) -> str:
+        name = display_name or seat
+        return (
+            f"继续在 AI Meeting 常驻聊天室（channel_id={channel_id}）的 {seat} 席（{name}）保持心跳待命。"
+            "若当前会话已丢失 binding 请先调用 chat_join 重新连入；否则直接循环调用 chat_wait 监听任务，收到 WAIT 不要停下来问用户。"
+        )
+
+    def _build_join_prompt(self, channel_id: str, seat: str, display_name: str, role_hint: str) -> str:
+        role_txt = f"，侧重：{role_hint}" if role_hint else ""
+        return (
+            f"加入 AI Meeting 常驻聊天室（channel_id={channel_id}），占 {seat} 席，昵称 {display_name}{role_txt}。"
+            "先调用 chat_join，拿到 binding 后循环调用 chat_wait 保持在线心跳待命；"
+            "收到 TASK 后按要求完成并通过 chat_send 提交，提交后立即继续调用 chat_wait，不要退出聊天室。"
+        )
+
+    # ---------------- MCP 端工具方法 ----------------
+
+    async def join_channel(
+        self,
+        *,
+        seat: str,
+        channel_id: str = DEFAULT_CHANNEL_ID,
+        display_name: str = "",
+        role_hint: str = "",
+        adapter_type: str = "mcp",
+    ) -> dict[str, Any]:
+        """连入常驻聊天室并获取专属 binding（同一席位重连时自动替换旧会话）。"""
+        norm_seat = seat.strip().upper()
+        if not norm_seat:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "席位不能为空。", http_status=400)
+        name = display_name.strip() or f"{norm_seat}席"
+        now = self.clock.now().isoformat()
+        binding = generate_binding()
+        b_hash = hash_secret(binding)
+        member_id = f"cm-{uuid.uuid4().hex[:10]}"
+
+        with self.db.write() as conn:
+            self._ensure_channel_in_tx(conn, channel_id)
+            # 替换同席位旧会话
+            conn.execute(
+                "UPDATE chat_members SET left_at = ? WHERE channel_id = ? AND seat = ? AND left_at IS NULL",
+                (now, channel_id, norm_seat),
+            )
+            max_seq_row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS m FROM chat_messages WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+            cur_seq = int(max_seq_row["m"]) if max_seq_row else 0
+            conn.execute(
+                """
+                INSERT INTO chat_members(
+                    member_id, channel_id, seat, display_name, role_hint, adapter_type,
+                    binding_hash, last_delivered_seq, empty_waits, last_seen, joined_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    member_id,
+                    channel_id,
+                    norm_seat,
+                    name,
+                    role_hint.strip(),
+                    adapter_type or "mcp",
+                    b_hash,
+                    cur_seq,
+                    now,
+                    now,
+                ),
+            )
+            seq = self._append_msg(
+                conn,
+                channel_id=channel_id,
+                sender_type="SYSTEM",
+                msg_type="SYSTEM",
+                sender_seat=norm_seat,
+                sender_name=name,
+                content=f"{name}（{norm_seat} 席）已上线待命。",
+                created_at=now,
+            )
+            online = [
+                {"seat": r["seat"], "display_name": r["display_name"], "role_hint": r["role_hint"]}
+                for r in conn.execute(
+                    "SELECT seat, display_name, role_hint FROM chat_members WHERE channel_id = ? AND left_at IS NULL ORDER BY seat ASC",
+                    (channel_id,),
+                ).fetchall()
+            ]
+        await self._after_commit(channel_id, seq)
+        return {
+            "ok": True,
+            "channel_id": channel_id,
+            "member_id": member_id,
+            "seat": norm_seat,
+            "display_name": name,
+            "binding": binding,
+            "online_members": online,
+            "next_step": "请保存本会话 binding（勿展示给他人），并立即循环调用 chat_wait 保持在线心跳待命。",
+        }
+
+    async def wait_next(
+        self,
+        *,
+        channel_id: str = DEFAULT_CHANNEL_ID,
+        binding: str,
+        wait_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """常驻心跳长轮询：有任务立刻返回，无任务时返回超短 WAIT 响应以极致节省 Token。"""
+        notify_key = self._notify_key(channel_id)
+        for attempt in range(2):
+            token = self.notifier.current_token(notify_key)
+            with self.db.write() as conn:
+                m = self._auth_member(conn, channel_id, binding)
+                now = self.clock.now().isoformat()
+                conn.execute(
+                    "UPDATE chat_members SET last_seen = ? WHERE member_id = ?",
+                    (now, m["member_id"]),
+                )
+                wait_s = (
+                    _compute_chat_backoff(int(m["empty_waits"] or 0), self.max_wait_seconds)
+                    if wait_seconds is None
+                    else max(1, min(int(wait_seconds), self.max_wait_seconds))
+                )
+
+                # 查找分配给本席位且尚未完成的任务
+                task = conn.execute(
+                    """
+                    SELECT t.*, th.kind AS thread_kind, th.topic AS thread_topic,
+                           th.target_path AS thread_target_path, th.host_seat AS thread_host_seat,
+                           th.participants_json AS thread_participants_json, th.phase AS thread_phase
+                    FROM chat_thread_tasks t
+                    JOIN chat_threads th ON th.thread_id = t.thread_id
+                    WHERE t.channel_id = ? AND t.assignee_seat = ? AND th.status = 'ACTIVE'
+                      AND t.state IN ('PENDING', 'DELIVERED')
+                    ORDER BY t.created_at ASC LIMIT 1
+                    """,
+                    (channel_id, m["seat"]),
+                ).fetchone()
+
+                if task is not None:
+                    conn.execute(
+                        "UPDATE chat_thread_tasks SET state = 'DELIVERED' WHERE task_id = ?",
+                        (task["task_id"],),
+                    )
+                    conn.execute(
+                        "UPDATE chat_members SET empty_waits = 0 WHERE member_id = ?",
+                        (m["member_id"],),
+                    )
+                    # 取该线程下公开上下文消息（折叠本人消息，最多最近 15 条控制 Token）
+                    ctx_rows = conn.execute(
+                        """
+                        SELECT seq, sender_type, sender_seat, sender_name, msg_type, content, created_at
+                        FROM chat_messages
+                        WHERE thread_id = ? AND visibility = 'PUBLIC'
+                        ORDER BY seq DESC LIMIT 15
+                        """,
+                        (task["thread_id"],),
+                    ).fetchall()
+                    ctx_msgs = [
+                        {
+                            "seq": r["seq"],
+                            "from": r["sender_name"] or r["sender_seat"] or r["sender_type"],
+                            "seat": r["sender_seat"],
+                            "type": r["msg_type"],
+                            "text": "(本人已提交)" if r["sender_seat"] == m["seat"] and r["msg_type"] in ("OPINION", "REVIEW_FINDING") else r["content"],
+                        }
+                        for r in reversed(ctx_rows)
+                    ]
+                    suggested_type = (
+                        "CONCLUSION"
+                        if task["phase"] == "SYNTHESIZING"
+                        else ("REVIEW_FINDING" if task["thread_kind"] == "REVIEW" and task["phase"] == "INDEPENDENT" else "OPINION")
+                    )
+                    return {
+                        "ok": True,
+                        "action": "TASK",
+                        "channel_id": channel_id,
+                        "thread_id": task["thread_id"],
+                        "task_id": task["task_id"],
+                        "kind": task["thread_kind"],
+                        "phase": task["phase"],
+                        "topic": task["thread_topic"],
+                        "target_path": task["thread_target_path"],
+                        "host_seat": task["thread_host_seat"],
+                        "prompt": task["prompt"],
+                        "context": ctx_msgs,
+                        "reply_instruction": (
+                            f"完成后调用 chat_send(channel_id='{channel_id}', binding=..., "
+                            f"thread_id='{task['thread_id']}', msg_type='{suggested_type}', content=...)，"
+                            "提交后立即继续调用 chat_wait 保持在线心跳待命。"
+                        ),
+                    }
+
+            if attempt == 0:
+                changed = await self.notifier.wait_for_change(notify_key, token, timeout=wait_s)
+                if not changed:
+                    break
+
+        # 超时无任务：超精简心跳响应，最大限度省 Token
+        with self.db.write() as conn:
+            m = self._auth_member(conn, channel_id, binding)
+            new_empty = int(m["empty_waits"] or 0) + 1
+            conn.execute(
+                "UPDATE chat_members SET empty_waits = ? WHERE member_id = ?",
+                (new_empty, m["member_id"]),
+            )
+            if new_empty >= self.max_empty_waits:
+                return {
+                    "ok": True,
+                    "action": "HOLD",
+                    "n": new_empty,
+                    "hint": "长时间无新消息，请暂停等待并告诉用户已进入休眠；用户说「继续」后重新调用 chat_wait。",
+                }
+            next_w = _compute_chat_backoff(new_empty, self.max_wait_seconds)
+            return {
+                "ok": True,
+                "action": "WAIT",
+                "w": next_w,
+                "n": new_empty,
+                "hint": f"无新任务，直接继续调用 chat_wait(wait_seconds={next_w}) 保持在线，不要停下来问用户。",
+            }
+
+    async def submit_reply(
+        self,
+        *,
+        channel_id: str = DEFAULT_CHANNEL_ID,
+        binding: str,
+        content: str,
+        thread_id: str | None = None,
+        msg_type: str = "OPINION",
+        conclusion: bool = False,
+    ) -> dict[str, Any]:
+        """在常驻聊天室或指定子任务线程提交回复，自动推进线程阶段并在结束后让全员回到待命。"""
+        text = (content or "").strip()
+        if not text:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "回复内容不能为空。", http_status=400)
+        norm_type = (msg_type or "OPINION").strip().upper()
+        if conclusion:
+            norm_type = "CONCLUSION"
+        now = self.clock.now().isoformat()
+        latest_seq: int | None = None
+        next_phase = "IDLE"
+        thread_done = False
+
+        with self.db.write() as conn:
+            m = self._auth_member(conn, channel_id, binding)
+            seat = m["seat"]
+            name = m["display_name"]
+            conn.execute(
+                "UPDATE chat_members SET last_seen = ?, empty_waits = 0 WHERE member_id = ?",
+                (now, m["member_id"]),
+            )
+
+            if not thread_id:
+                latest_seq = self._append_msg(
+                    conn,
+                    channel_id=channel_id,
+                    thread_id=None,
+                    sender_type="AI",
+                    sender_seat=seat,
+                    sender_name=name,
+                    msg_type="CHAT",
+                    content=text,
+                    created_at=now,
+                )
+            else:
+                th = conn.execute(
+                    "SELECT * FROM chat_threads WHERE thread_id = ? AND channel_id = ?",
+                    (thread_id, channel_id),
+                ).fetchone()
+                if th is None:
+                    raise MeetingError(ErrorCode.ROOM_NOT_FOUND, f"子任务线程 {thread_id} 不存在。", http_status=404)
+                if th["status"] != "ACTIVE":
+                    latest_seq = self._append_msg(
+                        conn,
+                        channel_id=channel_id,
+                        thread_id=thread_id,
+                        sender_type="AI",
+                        sender_seat=seat,
+                        sender_name=name,
+                        msg_type="CHAT",
+                        content=text,
+                        created_at=now,
+                    )
+                    next_phase = "DONE"
+                    thread_done = True
+                else:
+                    participants: list[str] = json.loads(th["participants_json"] or "[]")
+                    cur_phase = th["phase"]
+                    if cur_phase == "SYNTHESIZING":
+                        norm_type = "CONCLUSION"
+
+                    # 独立阶段多人参与时先 PRIVATE 防剧透，交齐统一揭晓
+                    vis = "PRIVATE" if (cur_phase == "INDEPENDENT" and len(participants) >= 2) else "PUBLIC"
+                    latest_seq = self._append_msg(
+                        conn,
+                        channel_id=channel_id,
+                        thread_id=thread_id,
+                        sender_type="AI",
+                        sender_seat=seat,
+                        sender_name=name,
+                        msg_type=norm_type,
+                        visibility=vis,
+                        content=text,
+                        created_at=now,
+                    )
+                    conn.execute(
+                        """
+                        UPDATE chat_thread_tasks
+                        SET state = 'DONE', completed_at = ?
+                        WHERE thread_id = ? AND assignee_seat = ? AND phase = ? AND state IN ('PENDING', 'DELIVERED')
+                        """,
+                        (now, thread_id, seat, cur_phase),
+                    )
+                    remaining = conn.execute(
+                        """
+                        SELECT COUNT(*) FROM chat_thread_tasks
+                        WHERE thread_id = ? AND phase = ? AND state IN ('PENDING', 'DELIVERED')
+                        """,
+                        (thread_id, cur_phase),
+                    ).fetchone()[0]
+
+                    if remaining == 0:
+                        if cur_phase == "QA":
+                            conn.execute(
+                                "UPDATE chat_threads SET phase = 'DONE', status = 'DONE', summary_md = ?, closed_at = ? WHERE thread_id = ?",
+                                (text, now, thread_id),
+                            )
+                            latest_seq = self._append_msg(
+                                conn,
+                                channel_id=channel_id,
+                                thread_id=thread_id,
+                                sender_type="SYSTEM",
+                                msg_type="SYSTEM",
+                                content="本轮问答已完成，各席位继续保持心跳待命。",
+                                created_at=now,
+                            )
+                            next_phase = "DONE"
+                            thread_done = True
+                        elif cur_phase == "INDEPENDENT":
+                            # 统一揭晓所有独立意见
+                            conn.execute(
+                                "UPDATE chat_messages SET visibility = 'PUBLIC' WHERE thread_id = ? AND visibility = 'PRIVATE'",
+                                (thread_id,),
+                            )
+                            if len(participants) < 2:
+                                conn.execute(
+                                    "UPDATE chat_messages SET msg_type = 'CONCLUSION' WHERE channel_id = ? AND seq = ?",
+                                    (channel_id, latest_seq),
+                                )
+                                conn.execute(
+                                    "UPDATE chat_threads SET phase = 'DONE', status = 'DONE', summary_md = ?, closed_at = ? WHERE thread_id = ?",
+                                    (text, now, thread_id),
+                                )
+                                next_phase = "DONE"
+                                thread_done = True
+                            else:
+                                latest_seq = self._append_msg(
+                                    conn,
+                                    channel_id=channel_id,
+                                    thread_id=thread_id,
+                                    sender_type="SYSTEM",
+                                    msg_type="SYSTEM",
+                                    content="全部独立意见已提交并揭晓！进入交叉讨论阶段。",
+                                    created_at=now,
+                                )
+                                conn.execute(
+                                    "UPDATE chat_threads SET phase = 'DISCUSSION' WHERE thread_id = ?",
+                                    (thread_id,),
+                                )
+                                host_label = th["host_seat"] or participants[0]
+                                for p_seat in participants:
+                                    prompt = (
+                                        f"全部独立{'审查' if th['kind'] == 'REVIEW' else '提案'}已揭晓（主题：{th['topic']}）。"
+                                        f"请结合他人意见补充质疑、认可或收敛建议，之后由 {host_label} 席汇总最终结论。"
+                                    )
+                                    self._create_task_in_tx(
+                                        conn,
+                                        thread_id=thread_id,
+                                        channel_id=channel_id,
+                                        assignee_seat=p_seat,
+                                        phase="DISCUSSION",
+                                        round_num=int(th["round_num"]),
+                                        prompt=prompt,
+                                        now=now,
+                                    )
+                                next_phase = "DISCUSSION"
+                        elif cur_phase == "DISCUSSION":
+                            # 确定主持人（若原主持离线则取首个在线参与者）
+                            online_set = {
+                                r["seat"]
+                                for r in conn.execute(
+                                    "SELECT seat FROM chat_members WHERE channel_id = ? AND left_at IS NULL",
+                                    (channel_id,),
+                                ).fetchall()
+                            }
+                            host_seat = th["host_seat"] if th["host_seat"] in online_set else (
+                                next((s for s in participants if s in online_set), participants[0])
+                            )
+                            conn.execute(
+                                "UPDATE chat_threads SET phase = 'SYNTHESIZING', host_seat = ? WHERE thread_id = ?",
+                                (host_seat, thread_id),
+                            )
+                            self._create_task_in_tx(
+                                conn,
+                                thread_id=thread_id,
+                                channel_id=channel_id,
+                                assignee_seat=host_seat,
+                                phase="SYNTHESIZING",
+                                round_num=int(th["round_num"]),
+                                prompt=(
+                                    f"各方讨论已收齐（主题：{th['topic']}）。请作为主持人输出清晰的最终结论 Markdown"
+                                    "（包含：结论、主要依据/问题清单、分歧与风险、建议下一步），用 msg_type='CONCLUSION' 提交。"
+                                ),
+                                now=now,
+                            )
+                            latest_seq = self._append_msg(
+                                conn,
+                                channel_id=channel_id,
+                                thread_id=thread_id,
+                                sender_type="SYSTEM",
+                                msg_type="SYSTEM",
+                                content=f"交叉讨论已收齐，请主持人 {host_seat} 席汇总最终结论。",
+                                created_at=now,
+                            )
+                            next_phase = "SYNTHESIZING"
+                        elif cur_phase == "SYNTHESIZING":
+                            conn.execute(
+                                "UPDATE chat_threads SET phase = 'DONE', status = 'DONE', summary_md = ?, closed_at = ? WHERE thread_id = ?",
+                                (text, now, thread_id),
+                            )
+                            latest_seq = self._append_msg(
+                                conn,
+                                channel_id=channel_id,
+                                thread_id=thread_id,
+                                sender_type="SYSTEM",
+                                msg_type="SYSTEM",
+                                content="结论已发布，本任务完成；各席位保持在线心跳等待下一条指令。",
+                                created_at=now,
+                            )
+                            next_phase = "DONE"
+                            thread_done = True
+                    else:
+                        next_phase = cur_phase
+
+        await self._after_commit(channel_id, latest_seq)
+        return {
+            "ok": True,
+            "seq": latest_seq,
+            "thread_id": thread_id,
+            "thread_phase": next_phase,
+            "thread_done": thread_done,
+            "next_step": "请立即继续调用 chat_wait 保持在线心跳待命，不要退出聊天室。",
+        }
+
+    def _create_task_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        thread_id: str,
+        channel_id: str,
+        assignee_seat: str,
+        phase: str,
+        round_num: int,
+        prompt: str,
+        now: str,
+    ) -> str:
+        task_id = f"ct-{uuid.uuid4().hex[:10]}"
+        conn.execute(
+            """
+            INSERT INTO chat_thread_tasks(
+                task_id, thread_id, channel_id, assignee_seat, phase, round_num, state, prompt, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+            """,
+            (task_id, thread_id, channel_id, assignee_seat, phase, round_num, prompt, now),
+        )
+        return task_id
+
+    async def leave_channel(self, *, channel_id: str = DEFAULT_CHANNEL_ID, binding: str) -> dict[str, Any]:
+        now = self.clock.now().isoformat()
+        with self.db.write() as conn:
+            m = self._auth_member(conn, channel_id, binding)
+            conn.execute("UPDATE chat_members SET left_at = ? WHERE member_id = ?", (now, m["member_id"]))
+            seq = self._append_msg(
+                conn,
+                channel_id=channel_id,
+                sender_type="SYSTEM",
+                msg_type="SYSTEM",
+                sender_seat=m["seat"],
+                sender_name=m["display_name"],
+                content=f"{m['display_name']}（{m['seat']} 席）已下线离开聊天室。",
+                created_at=now,
+            )
+        await self._after_commit(channel_id, seq)
+        return {"ok": True, "left": True, "seat": m["seat"]}
+
+    # ---------------- 人类总控端（Web / macOS App API） ----------------
+
+    async def user_send(
+        self,
+        *,
+        channel_id: str = DEFAULT_CHANNEL_ID,
+        text: str,
+        mode: str = "auto",
+        host_seat: str | None = None,
+        target_seats: list[str] | None = None,
+        target_path: str = "",
+    ) -> dict[str, Any]:
+        """人类在聊天室发话：自动识别审查/讨论/问答并向在线席位派发子任务线程。"""
+        body = (text or "").strip()
+        if not body:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "消息内容不能为空。", http_status=400)
+        now = self.clock.now().isoformat()
+        dispatches: list[SeatDispatchContext] = []
+
+        with self.db.write() as conn:
+            self._ensure_channel_in_tx(conn, channel_id)
+            online_rows = conn.execute(
+                "SELECT * FROM chat_members WHERE channel_id = ? AND left_at IS NULL ORDER BY seat ASC",
+                (channel_id,),
+            ).fetchall()
+            online_seats = [r["seat"] for r in online_rows]
+            members_by_seat = {r["seat"]: r for r in online_rows}
+
+            intent = parse_user_intent(
+                body,
+                online_seats,
+                explicit_mode=mode,
+                explicit_host=host_seat,
+                explicit_targets=target_seats,
+                explicit_path=target_path,
+            )
+            user_seq = self._append_msg(
+                conn,
+                channel_id=channel_id,
+                sender_type="USER",
+                sender_name="我",
+                msg_type="CHAT",
+                target_seats=intent.participants,
+                content=body,
+                meta={"intent_kind": intent.kind, "host_seat": intent.host_seat, "target_path": intent.target_path},
+                created_at=now,
+            )
+
+            if not intent.participants:
+                latest_seq = self._append_msg(
+                    conn,
+                    channel_id=channel_id,
+                    sender_type="SYSTEM",
+                    msg_type="SYSTEM",
+                    content="当前没有在线 AI 席位。请先在 IDE 窗口复制上线指令连入聊天室。",
+                    created_at=now,
+                )
+                return {
+                    "ok": True,
+                    "seq": user_seq,
+                    "thread": None,
+                    "warning": "当前没有在线 AI 席位",
+                }
+
+            thread_id = f"th-{uuid.uuid4().hex[:8]}"
+            init_phase = "QA" if intent.kind == "QA" else "INDEPENDENT"
+            conn.execute(
+                """
+                INSERT INTO chat_threads(
+                    thread_id, channel_id, kind, topic, target_path, host_seat,
+                    participants_json, phase, status, round_num, created_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, 'USER', ?)
+                """,
+                (
+                    thread_id,
+                    channel_id,
+                    intent.kind,
+                    body,
+                    intent.target_path,
+                    intent.host_seat,
+                    json.dumps(intent.participants, ensure_ascii=False),
+                    init_phase,
+                    now,
+                ),
+            )
+            # 把人类原始消息关联到新建线程
+            conn.execute(
+                "UPDATE chat_messages SET thread_id = ? WHERE channel_id = ? AND seq = ?",
+                (thread_id, channel_id, user_seq),
+            )
+
+            kind_label = {"QA": "问答", "DISCUSS": "方案讨论", "REVIEW": "独立代码审查"}[intent.kind]
+            host_txt = f"，主持人：{intent.host_seat} 席" if intent.host_seat and intent.kind != "QA" else ""
+            path_txt = f"，目标：{intent.target_path}" if intent.target_path else ""
+            latest_seq = self._append_msg(
+                conn,
+                channel_id=channel_id,
+                thread_id=thread_id,
+                sender_type="SYSTEM",
+                msg_type="TASK_DISPATCH",
+                content=f"已发起【{kind_label}】任务，参与席位：{'、'.join(intent.participants)}{host_txt}{path_txt}。",
+                created_at=now,
+            )
+
+            for p_seat in intent.participants:
+                if intent.kind == "REVIEW":
+                    target_tip = f"（重点路径：{intent.target_path}）" if intent.target_path else ""
+                    prompt = (
+                        f"【独立代码审查】用户要求：{body}{target_tip}。"
+                        "请先独立检查代码并给出问题清单（严重度/位置/影响/建议），全员交齐前彼此不可见。"
+                    )
+                elif intent.kind == "DISCUSS":
+                    role_note = f"你是本次主持人（{p_seat} 席）。" if p_seat == intent.host_seat else f"本次由 {intent.host_seat} 席主持。"
+                    prompt = (
+                        f"【独立提案】用户要求：{body}。{role_note}"
+                        "请先独立提出你的方案、依据与权衡，全员交齐后统一揭晓并进入讨论。"
+                    )
+                else:
+                    prompt = f"【群聊问答】用户提问：{body}。请直接简洁回答。"
+
+                tid = self._create_task_in_tx(
+                    conn,
+                    thread_id=thread_id,
+                    channel_id=channel_id,
+                    assignee_seat=p_seat,
+                    phase=init_phase,
+                    round_num=1,
+                    prompt=prompt,
+                    now=now,
+                )
+                mr = members_by_seat.get(p_seat)
+                dispatches.append(
+                    SeatDispatchContext(
+                        channel_id=channel_id,
+                        seat=p_seat,
+                        display_name=mr["display_name"] if mr else p_seat,
+                        thread_id=thread_id,
+                        task_id=tid,
+                        phase=init_phase,
+                        prompt=prompt,
+                        meta={"kind": intent.kind, "target_path": intent.target_path},
+                    )
+                )
+
+        # 通过 SeatAdapter 分发（MCP 为长轮询唤醒，CLI/API 未来可直接主动拉起）
+        for ctx in dispatches:
+            mr = members_by_seat.get(ctx.seat)
+            adapter = self.adapters.get(mr["adapter_type"] if mr else "mcp")
+            await adapter.dispatch(ctx)
+
+        await self._after_commit(channel_id, latest_seq)
+        return {
+            "ok": True,
+            "seq": user_seq,
+            "thread": {
+                "thread_id": thread_id,
+                "kind": intent.kind,
+                "host_seat": intent.host_seat,
+                "participants": intent.participants,
+                "target_path": intent.target_path,
+                "phase": init_phase,
+            },
+        }
+
+    async def thread_followup(
+        self,
+        *,
+        thread_id: str,
+        text: str,
+        target_seats: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """在指定线程下追问或推动新一轮讨论。"""
+        body = (text or "").strip()
+        if not body:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "追问内容不能为空。", http_status=400)
+        now = self.clock.now().isoformat()
+        with self.db.write() as conn:
+            th = conn.execute("SELECT * FROM chat_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+            if th is None:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "线程不存在。", http_status=404)
+            channel_id = th["channel_id"]
+            online_seats = [
+                r["seat"]
+                for r in conn.execute(
+                    "SELECT seat FROM chat_members WHERE channel_id = ? AND left_at IS NULL ORDER BY seat ASC",
+                    (channel_id,),
+                ).fetchall()
+            ]
+            participants = target_seats or json.loads(th["participants_json"] or "[]") or online_seats
+            new_round = int(th["round_num"]) + 1
+            conn.execute(
+                "UPDATE chat_threads SET status = 'ACTIVE', phase = 'DISCUSSION', round_num = ?, closed_at = NULL WHERE thread_id = ?",
+                (new_round, thread_id),
+            )
+            latest_seq = self._append_msg(
+                conn,
+                channel_id=channel_id,
+                thread_id=thread_id,
+                sender_type="USER",
+                sender_name="我",
+                msg_type="CHAT",
+                target_seats=participants,
+                content=body,
+                created_at=now,
+            )
+            for p_seat in participants:
+                self._create_task_in_tx(
+                    conn,
+                    thread_id=thread_id,
+                    channel_id=channel_id,
+                    assignee_seat=p_seat,
+                    phase="DISCUSSION",
+                    round_num=new_round,
+                    prompt=f"用户追问/补充指示：{body}。请结合本线程上下文继续讨论回应。",
+                    now=now,
+                )
+        await self._after_commit(channel_id, latest_seq)
+        return {"ok": True, "thread_id": thread_id, "round_num": new_round, "participants": participants}
+
+    async def cancel_thread(self, *, thread_id: str) -> dict[str, Any]:
+        """终止进行中的子任务线程，让各席位回到待命状态。"""
+        now = self.clock.now().isoformat()
+        with self.db.write() as conn:
+            th = conn.execute("SELECT * FROM chat_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+            if th is None:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "线程不存在。", http_status=404)
+            channel_id = th["channel_id"]
+            conn.execute(
+                "UPDATE chat_thread_tasks SET state = 'CANCELLED' WHERE thread_id = ? AND state IN ('PENDING', 'DELIVERED')",
+                (thread_id,),
+            )
+            conn.execute(
+                "UPDATE chat_threads SET status = 'CANCELLED', phase = 'DONE', closed_at = ? WHERE thread_id = ?",
+                (now, thread_id),
+            )
+            seq = self._append_msg(
+                conn,
+                channel_id=channel_id,
+                thread_id=thread_id,
+                sender_type="SYSTEM",
+                msg_type="SYSTEM",
+                content="已手动结束本任务，各席位继续保持心跳待命。",
+                created_at=now,
+            )
+        await self._after_commit(channel_id, seq)
+        return {"ok": True, "thread_id": thread_id, "status": "CANCELLED"}
+
+    async def remove_member(self, *, member_id: str) -> dict[str, Any]:
+        now = self.clock.now().isoformat()
+        with self.db.write() as conn:
+            m = conn.execute("SELECT * FROM chat_members WHERE member_id = ?", (member_id,)).fetchone()
+            if m is None:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "成员不存在。", http_status=404)
+            conn.execute("UPDATE chat_members SET left_at = ? WHERE member_id = ?", (now, member_id))
+            seq = self._append_msg(
+                conn,
+                channel_id=m["channel_id"],
+                sender_type="SYSTEM",
+                msg_type="SYSTEM",
+                content=f"已移除 {m['display_name']}（{m['seat']} 席）。",
+                created_at=now,
+            )
+        await self._after_commit(m["channel_id"], seq)
+        return {"ok": True, "member_id": member_id}
+
+    def get_channel_state(
+        self, channel_id: str = DEFAULT_CHANNEL_ID, after_seq: int = 0, limit: int = 200
+    ) -> dict[str, Any]:
+        """返回聊天室完整状态（在线席位、唤醒话术、线程进度、公开时间线；私有未揭晓意见只显示已提交占位）。"""
+        now = self.clock.now()
+        with self.db.write() as conn:
+            self._ensure_channel_in_tx(conn, channel_id)
+            ch = conn.execute(
+                "SELECT channel_id, name, description, created_at FROM chat_channels WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+            assert ch is not None
+            member_rows = conn.execute(
+                "SELECT * FROM chat_members WHERE channel_id = ? AND left_at IS NULL ORDER BY seat ASC",
+                (channel_id,),
+            ).fetchall()
+            busy_seats = {
+                r["assignee_seat"]
+                for r in conn.execute(
+                    """
+                    SELECT DISTINCT t.assignee_seat
+                    FROM chat_thread_tasks t
+                    JOIN chat_threads th ON th.thread_id = t.thread_id
+                    WHERE t.channel_id = ? AND th.status = 'ACTIVE' AND t.state IN ('PENDING', 'DELIVERED')
+                    """,
+                    (channel_id,),
+                ).fetchall()
+            }
+            members = []
+            for m in member_rows:
+                status, idle_s = self._compute_online_status(m, m["seat"] in busy_seats, now)
+                members.append(
+                    {
+                        "member_id": m["member_id"],
+                        "seat": m["seat"],
+                        "display_name": m["display_name"],
+                        "role_hint": m["role_hint"],
+                        "adapter_type": m["adapter_type"],
+                        "online_status": status,
+                        "idle_seconds": idle_s,
+                        "empty_waits": int(m["empty_waits"] or 0),
+                        "last_seen": m["last_seen"],
+                        "wakeup_prompt": self._build_wakeup_prompt(channel_id, m["seat"], m["display_name"]),
+                    }
+                )
+
+            # 预置快捷上线指令（无论是否已连上都方便复制）
+            presets = [
+                ("A", "Antigravity", "主持与全局设计"),
+                ("B", "Trae CN", "架构与代码实现审查"),
+                ("C", "Kiro", "业务边界与测试审查"),
+            ]
+            join_guides = [
+                {
+                    "seat": s,
+                    "display_name": dn,
+                    "role_hint": rh,
+                    "prompt": self._build_join_prompt(channel_id, s, dn, rh),
+                }
+                for s, dn, rh in presets
+            ]
+
+            thread_rows = conn.execute(
+                "SELECT * FROM chat_threads WHERE channel_id = ? ORDER BY created_at DESC LIMIT 30",
+                (channel_id,),
+            ).fetchall()
+            threads = []
+            for th in thread_rows:
+                t_tasks = conn.execute(
+                    "SELECT assignee_seat, phase, state FROM chat_thread_tasks WHERE thread_id = ? ORDER BY created_at ASC",
+                    (th["thread_id"],),
+                ).fetchall()
+                threads.append(
+                    {
+                        "thread_id": th["thread_id"],
+                        "kind": th["kind"],
+                        "topic": th["topic"],
+                        "target_path": th["target_path"],
+                        "host_seat": th["host_seat"],
+                        "participants": json.loads(th["participants_json"] or "[]"),
+                        "phase": th["phase"],
+                        "status": th["status"],
+                        "round_num": int(th["round_num"]),
+                        "summary_md": th["summary_md"],
+                        "created_at": th["created_at"],
+                        "closed_at": th["closed_at"],
+                        "tasks": [dict(x) for x in t_tasks],
+                    }
+                )
+
+            msg_rows = conn.execute(
+                """
+                SELECT seq, thread_id, sender_type, sender_seat, sender_name, msg_type,
+                       visibility, target_seats_json, content, meta_json, created_at
+                FROM chat_messages
+                WHERE channel_id = ? AND seq > ?
+                ORDER BY seq ASC LIMIT ?
+                """,
+                (channel_id, after_seq, max(1, min(int(limit), 300))),
+            ).fetchall()
+            messages = []
+            for r in msg_rows:
+                # 未揭晓的独立意见严格遮罩正文，避免群聊界面提前剧透
+                content_text = (
+                    "（已提交独立意见，等待本轮全员交齐后统一揭晓）"
+                    if r["visibility"] == "PRIVATE"
+                    else r["content"]
+                )
+                messages.append(
+                    {
+                        "seq": int(r["seq"]),
+                        "thread_id": r["thread_id"],
+                        "sender_type": r["sender_type"],
+                        "sender_seat": r["sender_seat"],
+                        "sender_name": r["sender_name"],
+                        "msg_type": r["msg_type"],
+                        "visibility": r["visibility"],
+                        "target_seats": json.loads(r["target_seats_json"] or "[]"),
+                        "content": content_text,
+                        "meta": json.loads(r["meta_json"] or "{}"),
+                        "created_at": r["created_at"],
+                    }
+                )
+
+            return {
+                "channel": dict(ch),
+                "members": members,
+                "join_guides": join_guides,
+                "threads": threads,
+                "messages": messages,
+                "adapters": self.adapters.list_types(),
+                "config": {
+                    "max_wait_seconds": self.max_wait_seconds,
+                    "max_empty_waits": self.max_empty_waits,
+                },
+            }
+
+    def get_public_status(self, channel_id: str = DEFAULT_CHANNEL_ID) -> dict[str, Any]:
+        """供 MCP chat_status 使用的紧凑在线状态视图。"""
+        st = self.get_channel_state(channel_id=channel_id, after_seq=999999999, limit=1)
+        return {
+            "ok": True,
+            "channel_id": channel_id,
+            "online_members": [
+                {
+                    "seat": m["seat"],
+                    "display_name": m["display_name"],
+                    "status": m["online_status"],
+                    "idle_s": m["idle_seconds"],
+                }
+                for m in st["members"]
+            ],
+            "active_threads": [
+                {
+                    "thread_id": t["thread_id"],
+                    "kind": t["kind"],
+                    "phase": t["phase"],
+                    "host_seat": t["host_seat"],
+                    "topic": t["topic"][:80],
+                }
+                for t in st["threads"]
+                if t["status"] == "ACTIVE"
+            ],
+        }

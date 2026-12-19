@@ -30,15 +30,15 @@ def _error_envelope(err: MeetingError, server_time: str) -> dict[str, Any]:
     }
 
 
-def build_mcp_server(service: Any) -> MCPServer:
-    """构建绑定到指定 MeetingService 的 MCPServer 实例。"""
+def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer:
+    """构建绑定到指定 MeetingService（及可选常驻 ChatRoomService）的 MCPServer 实例。"""
     mcp = MCPServer(
         name="ai-meeting",
         instructions=(
-            "只有用户要求创建、加入或继续会议时才参会。先核对会议号、议题和席位。"
-            "创建或加入后调用 meeting_ready 就绪，保存本会话的 binding，不向其他成员展示。"
-            "循环调用 meeting_next。只完成分配给你的任务，按要求调用 meeting_submit。"
-            "遇到 HOLD 解释恢复方式并停止；遇到 END 领取报告并调用 meeting_ack_end 后退出。"
+            "本服务支持两种协作模式："
+            "1) 常驻聊天室（推荐）：用户要求连入/加入聊天室时调用 chat_join，保存 binding 并循环调用 chat_wait 保持心跳待命；"
+            "收到 WAIT 直接继续调用 chat_wait 不要停下问用户；收到 TASK 按要求完成并调用 chat_send 提交，随后立即回到 chat_wait，不要退出。"
+            "2) 一次性会议（兼容）：用户明确要求创建或加入某短号会议时调用 meeting_create/meeting_join -> meeting_ready -> meeting_next -> meeting_submit -> meeting_ack_end。"
         ),
     )
 
@@ -305,5 +305,88 @@ def build_mcp_server(service: Any) -> MCPServer:
                 display_status=display_status,
             )
         )
+
+    # ---------------- 常驻多 AI 协作聊天室工具 ----------------
+
+    if chat_service is not None:
+
+        @mcp.tool(
+            description=(
+                "连入常驻多 AI 协作聊天室（默认 channel_id='lobby'），占领指定席位并获取本会话 binding。"
+                "同一席位重连会自动替换旧会话。拿到 binding 后请立即循环调用 chat_wait 保持心跳待命。"
+            )
+        )
+        async def chat_join(
+            seat: str,
+            channel_id: str = "lobby",
+            display_name: str = "",
+            role_hint: str = "",
+        ) -> dict[str, Any]:
+            return await _guard(
+                chat_service.join_channel(
+                    seat=seat,
+                    channel_id=channel_id,
+                    display_name=display_name,
+                    role_hint=role_hint,
+                )
+            )
+
+        @mcp.tool(
+            description=(
+                "常驻聊天室心跳长轮询。无任务时返回超精简 WAIT（包含建议等待秒数 w）；"
+                "收到 WAIT 时请直接继续调用 chat_wait(wait_seconds=w) 不要停下来询问用户，直到收到 TASK 或 HOLD。"
+            )
+        )
+        async def chat_wait(
+            binding: str,
+            channel_id: str = "lobby",
+            wait_seconds: int | None = None,
+        ) -> dict[str, Any]:
+            return await _guard(
+                chat_service.wait_next(
+                    channel_id=channel_id,
+                    binding=binding,
+                    wait_seconds=wait_seconds,
+                )
+            )
+
+        @mcp.tool(
+            description=(
+                "在常驻聊天室或指定子任务 thread_id 中发送回复、独立审查意见、交叉评议或主持人最终结论（msg_type='CONCLUSION'）。"
+                "提交完成后请立即继续调用 chat_wait 保持在线待命，不要退出聊天室。"
+            )
+        )
+        async def chat_send(
+            binding: str,
+            content: str,
+            channel_id: str = "lobby",
+            thread_id: str | None = None,
+            msg_type: str = "OPINION",
+            conclusion: bool = False,
+        ) -> dict[str, Any]:
+            return await _guard(
+                chat_service.submit_reply(
+                    channel_id=channel_id,
+                    binding=binding,
+                    content=content,
+                    thread_id=thread_id,
+                    msg_type=msg_type,
+                    conclusion=conclusion,
+                )
+            )
+
+        @mcp.tool(description="查看常驻聊天室当前在线席位与进行中的子任务线程。")
+        async def chat_status(channel_id: str = "lobby") -> dict[str, Any]:
+            try:
+                return chat_service.get_public_status(channel_id=channel_id)
+            except MeetingError as exc:
+                return _error_envelope(exc, service.clock.now().isoformat())
+
+        @mcp.tool(description="主动退出常驻聊天室并下线（平时子任务完成后不要调用此工具，保持待命）。")
+        async def chat_leave(
+            binding: str,
+            channel_id: str = "lobby",
+        ) -> dict[str, Any]:
+            return await _guard(chat_service.leave_channel(channel_id=channel_id, binding=binding))
 
     return mcp
