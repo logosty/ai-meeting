@@ -37,7 +37,7 @@ async def test_t03_migration_and_restart_persistence(tmp_path: Path) -> None:
     svc1 = MeetingService(config=cfg, clock=FakeClock())
     with svc1.db.read() as rconn:
         vers = [r["version"] for r in rconn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert vers == [1, 2, 3, 4, 5]
+        assert vers == [1, 2, 3, 4, 5, 6, 7]
         assert run_migrations(rconn) == []
         # 005 迁移建表校验
         tbl = rconn.execute(

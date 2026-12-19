@@ -297,12 +297,13 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
 
     if chat_service is not None:
 
-        @mcp.tool(description="常驻入席，未传 seat 时按 A→Z 顺延分配空席；指定 seat 同席重连替换旧会话。保存 binding，立即循环 chat_wait。")
+        @mcp.tool(description="常驻入席，未传 seat 时按 A→Z 顺延分配空席；指定 seat 同席重连替换旧会话；被移除席位须凭管理员重新邀请的 invite_code 才可再入。保存 binding，立即循环 chat_wait。")
         async def chat_join(
             seat: str = "",
             channel_id: str = "lobby",
             display_name: str = "",
             role_hint: str = "",
+            invite_code: str = "",
         ) -> dict[str, Any]:
             return await _guard(
                 chat_service.join_channel(
@@ -310,14 +311,15 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
                     channel_id=channel_id,
                     display_name=display_name,
                     role_hint=role_hint,
+                    invite_code=invite_code,
                 )
             )
 
         @mcp.tool(
             description=(
                 "心跳长轮询。可选 hold_seconds(1..600) 控制单次调用总等待（未传/0 兼容原样，"
-                "期间仅吞正常 WAIT 并按 w 续等，遇事件/HOLD/异常即返）。"
-                "WAIT 直接按 w 续等，MESSAGE 下次传 ack_seq=seq，RESULT 无需交卷，TASK 用 chat_send，HOLD 暂停。"
+                "期间仅吞正常 WAIT 并按 w 续等，遇事件/HOLD/REMOVED/异常即返）。"
+                "WAIT 直接按 w 续等，MESSAGE 下次传 ack_seq=seq，RESULT 无需交卷，TASK 用 chat_send，HOLD 暂停，REMOVED 立即停止轮询且禁自动 chat_join。"
             )
         )
         async def chat_wait(

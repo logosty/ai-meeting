@@ -117,7 +117,7 @@ function showToast(msg: string) {
   }, 2200);
 }
 
-async function copyText(text: string, label = "内容") {
+async function copyText(text: string, label = "内容", requireCopy = false) {
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
@@ -134,7 +134,11 @@ async function copyText(text: string, label = "内容") {
   document.body.appendChild(ta);
   ta.select();
   try {
-    document.execCommand("copy");
+    if (!document.execCommand("copy")) {
+      showToast("复制失败，请手动复制");
+      if (requireCopy) throw new Error("浏览器未允许复制");
+      return;
+    }
     showToast(`已复制${label}`);
   } finally {
     document.body.removeChild(ta);

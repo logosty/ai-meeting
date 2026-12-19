@@ -33,6 +33,10 @@ class SeatTagsBody(BaseModel):
     tags: list[str]
 
 
+class FreeDiscussionBody(BaseModel):
+    enabled: bool
+
+
 def build_chat_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1/chat")
 
@@ -104,6 +108,18 @@ def build_chat_router() -> APIRouter:
                 status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
             ) from exc
 
+    @router.put("/channels/{channel_id}/free-discussion", dependencies=[Depends(_verify_admin)])
+    async def update_free_discussion(
+        channel_id: str, body: FreeDiscussionBody, request: Request
+    ) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.set_free_discussion(channel_id=channel_id, enabled=body.enabled)
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
     @router.post("/threads/{thread_id}/followup", dependencies=[Depends(_verify_admin)])
     async def followup_thread(
         thread_id: str, body: ThreadFollowupBody, request: Request
@@ -133,6 +149,16 @@ def build_chat_router() -> APIRouter:
         chat_svc = request.app.state.chat_service
         try:
             return await chat_svc.remove_member(member_id=member_id)
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.post("/channels/{channel_id}/seats/{seat}/reinvite", dependencies=[Depends(_verify_admin)])
+    async def reinvite_seat(channel_id: str, seat: str, request: Request) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.reinvite_seat(channel_id=channel_id, seat=seat)
         except MeetingError as exc:
             raise HTTPException(
                 status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}

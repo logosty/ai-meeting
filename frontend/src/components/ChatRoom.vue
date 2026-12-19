@@ -22,6 +22,8 @@ interface ChatMember {
   empty_waits: number;
   last_seen: string;
   wakeup_prompt: string;
+  protected?: boolean;
+  invite_pending?: boolean;
   tags?: string[];
 }
 
@@ -31,6 +33,19 @@ interface JoinGuide {
   role_hint: string;
   prompt: string;
   tags?: string[];
+  removed?: boolean;
+  protected?: boolean;
+  invite_pending?: boolean;
+}
+
+interface RemovedSeat {
+  seat: string;
+  display_name: string;
+  role_hint: string;
+  removed_member_id: string;
+  invite_pending: boolean;
+  removed_at: string;
+  invited_at: string;
 }
 
 interface ThreadTask {
@@ -72,7 +87,7 @@ interface ChatMessage {
 
 const props = defineProps<{
   api: <T = any>(path: string, init?: RequestInit) => Promise<T>;
-  copyText: (text: string, label?: string) => Promise<void>;
+  copyText: (text: string, label?: string, requireCopy?: boolean) => Promise<void>;
   askConfirm: (title: string, impact: string, fn: () => Promise<void>) => void;
   refreshTick: number;
 }>();
@@ -86,6 +101,11 @@ const newChannelTopic = ref("");
 const creatingChannel = ref(false);
 
 const members = ref<ChatMember[]>([]);
+const removedSeats = ref<RemovedSeat[]>([]);
+const freeDiscussion = ref(false);
+const togglingFreeDiscussion = ref(false);
+const reinvitingSeat = ref("");
+const inviteFallback = ref<{ seat: string; prompt: string } | null>(null);
 const defaultJoinPrompt = ref("");
 const joinGuides = ref<JoinGuide[]>([]);
 const threads = ref<ChatThread[]>([]);
@@ -470,7 +490,7 @@ const onlineCount = computed(
 
 const missingGuides = computed(() => {
   const joinedSeats = new Set(members.value.map((m) => m.seat.toUpperCase()));
-  return joinGuides.value.filter((g) => !joinedSeats.has(g.seat.toUpperCase()));
+  return joinGuides.value.filter((g) => !joinedSeats.has(g.seat.toUpperCase()) && !g.removed);
 });
 
 const displayedGuides = computed(() => {
@@ -685,6 +705,11 @@ async function selectChannel(cid: string) {
   selectedThreadId.value = null;
   targetSeats.value = [];
   hostSeat.value = "";
+  removedSeats.value = [];
+  freeDiscussion.value = false;
+  togglingFreeDiscussion.value = false;
+  reinvitingSeat.value = "";
+  inviteFallback.value = null;
   editingTagMember.value = null;
   showCopyTagsModal.value = false;
   errorMsg.value = "";
@@ -741,9 +766,11 @@ async function loadState(autoScroll = false) {
     const prevSeq = messages.value[messages.value.length - 1]?.seq ?? 0;
     const data = await props.api<{
       supports_free_chat?: boolean;
+      free_discussion?: boolean;
       channel: { channel_id: string; name: string };
       config?: { max_wait_seconds?: number };
       members: ChatMember[];
+      removed_seats?: RemovedSeat[];
       default_join_prompt?: string;
       join_guides: JoinGuide[];
       seat_tags?: Record<string, string[]>;
@@ -757,7 +784,9 @@ async function loadState(autoScroll = false) {
     const mw = data.config?.max_wait_seconds;
     maxWaitSeconds.value = typeof mw === "number" && Number.isFinite(mw) && mw > 0 ? mw : null;
     supportsFreeChat.value = data.supports_free_chat === true;
+    freeDiscussion.value = data.free_discussion === true;
     members.value = data.members;
+    removedSeats.value = Array.isArray(data.removed_seats) ? data.removed_seats : [];
     defaultJoinPrompt.value = data.default_join_prompt || "";
     joinGuides.value = data.join_guides;
     if (data.seat_tags && typeof data.seat_tags === "object") {
@@ -853,7 +882,7 @@ async function cancelThread(tid: string) {
 function confirmRemoveMember(m: ChatMember) {
   props.askConfirm(
     `确认移除 ${m.seat} 席（${m.display_name}）？`,
-    `移除后 ${m.display_name} 当前会话的 binding 将立即失效，需要重新发送上线指令（chat_join）才能回到聊天室。`,
+    `移除后，${m.display_name} 的当前会话将失效，${m.seat} 席将锁定。可在左侧「已移除席位」点击「重新邀请」，复制一次性上线指令。`,
     () => removeMember(m.member_id)
   );
 }
@@ -864,6 +893,73 @@ async function removeMember(mid: string) {
     await loadState(false);
   } catch (e: any) {
     errorMsg.value = e.message || "移除席位失败";
+  }
+}
+
+async function toggleFreeDiscussion() {
+  if (togglingFreeDiscussion.value) return;
+  const channel = channelId.value;
+  const next = !freeDiscussion.value;
+  // 先乐观切换以同步复选框状态，失败时回滚
+  freeDiscussion.value = next;
+  togglingFreeDiscussion.value = true;
+  errorMsg.value = "";
+  try {
+    const res = await props.api<{ free_discussion?: boolean }>(
+      `/api/v1/chat/channels/${encodeURIComponent(channel)}/free-discussion`,
+      { method: "PUT", body: JSON.stringify({ enabled: next }) }
+    );
+    if (channel !== channelId.value) return;
+    freeDiscussion.value = typeof res?.free_discussion === "boolean" ? res.free_discussion : next;
+    await loadState(false);
+  } catch (e: any) {
+    if (channel !== channelId.value) return;
+    freeDiscussion.value = !next;
+    errorMsg.value = e.message || "切换自由讨论失败";
+  } finally {
+    if (channel === channelId.value) togglingFreeDiscussion.value = false;
+  }
+}
+
+async function reinviteSeat(seat: string) {
+  if (reinvitingSeat.value) return;
+  const channel = channelId.value;
+  reinvitingSeat.value = seat;
+  errorMsg.value = "";
+  try {
+    const res = await props.api<{ join_prompt?: string; status?: "REMOVED" | "PROTECTED" }>(
+      `/api/v1/chat/channels/${encodeURIComponent(channel)}/seats/${encodeURIComponent(seat)}/reinvite`,
+      { method: "POST" }
+    );
+    if (channel !== channelId.value) return;
+    await loadState(false);
+    if (channel !== channelId.value) return;
+    if (!res?.join_prompt) {
+      errorMsg.value = "重新邀请成功但未返回上线指令，请刷新后再试。";
+      return;
+    }
+    const label = res.status === "PROTECTED" ? `${seat} 席换席邀请指令` : `${seat} 席重新邀请指令`;
+    try {
+      await props.copyText(res.join_prompt, label, true);
+    } catch {
+      // 剪贴板复制失败时保留弹层供手动复制，避免丢失一次性邀请码
+      if (channel === channelId.value) inviteFallback.value = { seat, prompt: res.join_prompt };
+    }
+  } catch (e: any) {
+    if (channel === channelId.value) errorMsg.value = e.message || "重新邀请失败";
+  } finally {
+    if (channel === channelId.value) reinvitingSeat.value = "";
+  }
+}
+
+async function retryCopyInvitePrompt() {
+  const fb = inviteFallback.value;
+  if (!fb) return;
+  try {
+    await props.copyText(fb.prompt, `${fb.seat} 席重新邀请指令`, true);
+    inviteFallback.value = null;
+  } catch {
+    // 仍失败则保留弹层，用户可手动选中复制
   }
 }
 
@@ -1040,6 +1136,14 @@ onUnmounted(() => {
             <div class="row" style="gap: 6px; min-width: 0">
               <span class="dot" :class="m.online_status.toLowerCase()"></span>
               <strong>{{ m.seat }} · {{ m.display_name }}</strong>
+              <span
+                v-if="m.protected"
+                class="badge ok"
+                style="font-size: 10px; padding: 1px 6px"
+                title="该席位经手动重新邀请恢复，旧上线指令无法挤占；主动换席需再次点击「重新邀请（换席）」"
+              >
+                {{ m.invite_pending ? "受保护·已邀换席" : "受保护席位" }}
+              </span>
             </div>
             <span v-if="isWorkingHeartbeatExpired(m)" class="badge warn" style="font-size: 10px; padding: 1px 6px">
               心跳超时·暂不可新派单
@@ -1081,6 +1185,17 @@ onUnmounted(() => {
               复制唤醒词
             </button>
             <button
+              v-if="m.protected"
+              class="btn"
+              style="padding: 2px 7px; font-size: 11px"
+              :disabled="reinvitingSeat === m.seat"
+              :data-testid="`member-reinvite-btn-${m.seat}`"
+              :title="m.invite_pending ? '重新生成并复制换席指令，旧邀请码会被轮换' : '生成并复制带一次性授权的换席指令，用于主动替换当前受保护会话'"
+              @click="reinviteSeat(m.seat)"
+            >
+              {{ reinvitingSeat === m.seat ? "生成中..." : "重新邀请（换席）" }}
+            </button>
+            <button
               class="btn"
               style="padding: 2px 7px; font-size: 11px"
               :disabled="!isSeatDispatchable(m)"
@@ -1095,13 +1210,68 @@ onUnmounted(() => {
           </div>
         </div>
 
+        <div v-if="removedSeats.length" style="margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 8px">
+          <div class="muted" style="font-size: 11px; margin-bottom: 6px">
+            已移除席位（禁自动重连，需手动重新邀请）：
+          </div>
+          <div v-for="r in removedSeats" :key="r.seat" class="guide-item">
+            <div class="row" style="justify-content: space-between; gap: 4px">
+              <span style="font-size: 12px">
+                <strong>{{ r.seat }} 席 · {{ r.display_name || `${r.seat} 席` }}</strong>
+              </span>
+              <span v-if="r.invite_pending" class="badge warn" style="font-size: 10px; padding: 1px 6px">已邀请·待上线</span>
+              <span v-else class="badge danger" style="font-size: 10px; padding: 1px 6px">已移除·禁重连</span>
+            </div>
+            <div class="muted" style="font-size: 11px; margin-top: 2px">
+              <span v-if="r.role_hint">{{ r.role_hint }} ｜ </span>
+              <span v-if="r.removed_at">移除于 {{ formatTime(r.removed_at) }}</span>
+              <span v-if="r.invite_pending && r.invited_at"> ｜ 已邀请于 {{ formatTime(r.invited_at) }}</span>
+            </div>
+            <div class="row" style="margin-top: 4px">
+              <button
+                class="btn primary"
+                style="padding: 2px 8px; font-size: 11px"
+                :disabled="reinvitingSeat === r.seat"
+                :data-testid="`reinvite-seat-${r.seat}`"
+                :title="r.invite_pending ? '重新生成并复制新的上线指令，旧邀请码会被轮换' : '生成并复制带一次性授权的上线指令'"
+                @click="reinviteSeat(r.seat)"
+              >
+                {{ reinvitingSeat === r.seat ? "生成中..." : "重新邀请" }}
+              </button>
+            </div>
+          </div>
+        </div>
+
         <div v-if="displayedGuides.length" style="margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 8px">
           <div class="muted" style="font-size: 11px; margin-bottom: 6px">
             {{ showGuides ? "全部预设席位上线指令（只需连一次）：" : "待上线席位（可先预打标，上线后自动继承）：" }}
           </div>
           <div v-for="g in displayedGuides" :key="g.seat" class="guide-item">
             <div class="row" style="justify-content: space-between; gap: 4px">
-              <span style="font-size: 12px"><strong>{{ g.display_name }}</strong></span>
+              <span style="font-size: 12px">
+                <strong>{{ g.display_name }}</strong>
+                <span
+                  v-if="(g.removed || g.protected) && g.invite_pending"
+                  class="badge warn"
+                  style="font-size: 10px; padding: 1px 6px; margin-left: 4px"
+                >
+                  {{ g.removed ? "已邀请·待上线" : "已邀请·待换席" }}
+                </span>
+                <span
+                  v-else-if="g.removed"
+                  class="badge danger"
+                  style="font-size: 10px; padding: 1px 6px; margin-left: 4px"
+                >
+                  已移除·需重新邀请
+                </span>
+                <span
+                  v-else-if="g.protected"
+                  class="badge ok"
+                  style="font-size: 10px; padding: 1px 6px; margin-left: 4px"
+                >
+                  受保护·需重新邀请
+                </span>
+              </span>
               <div class="row" style="gap: 4px">
                 <button
                   class="btn"
@@ -1111,12 +1281,28 @@ onUnmounted(() => {
                 >
                   {{ getGuideTags(g).length ? "改标签" : "预打标" }}
                 </button>
-                <button class="btn" style="padding: 2px 8px; font-size: 11px" @click="copyText(g.prompt, `${g.seat} 席上线指令`)">
+                <button
+                  v-if="g.removed || g.protected"
+                  class="btn primary"
+                  style="padding: 2px 8px; font-size: 11px"
+                  :disabled="reinvitingSeat === g.seat"
+                  :data-testid="`guide-reinvite-btn-${g.seat}`"
+                  @click="reinviteSeat(g.seat)"
+                >
+                  {{ reinvitingSeat === g.seat ? "生成中..." : "重新邀请" }}
+                </button>
+                <button v-else class="btn" style="padding: 2px 8px; font-size: 11px" @click="copyText(g.prompt, `${g.seat} 席上线指令`)">
                   复制上线指令
                 </button>
               </div>
             </div>
             <div class="muted" style="font-size: 11px; margin-top: 2px">{{ g.role_hint }}</div>
+            <div v-if="g.removed" class="muted" style="font-size: 11px; margin-top: 2px; color: var(--danger)">
+              该席位已被移除并禁止自动重连：原上线指令会被服务端 403 拦截，请点击「重新邀请」生成并复制带一次性授权的新指令。
+            </div>
+            <div v-else-if="g.protected" class="muted" style="font-size: 11px; margin-top: 2px; color: var(--danger)">
+              该席位当前受保护：无授权的旧上线指令会被服务端 403 拦截，主动换席请点击「重新邀请」生成并复制带一次性授权的新指令。
+            </div>
             <div
               v-if="getGuideTags(g).length"
               class="seat-tags"
@@ -1198,7 +1384,7 @@ onUnmounted(() => {
     <!-- 右栏：群聊主时间线 + 底部总控输入框 -->
     <section class="card chat-main">
       <div class="chat-header row" style="justify-content: space-between">
-        <div>
+        <div style="min-width: 0; flex: 1">
           <strong style="font-size: 15px">
             {{ headerTitle }}
           </strong>
@@ -1209,8 +1395,32 @@ onUnmounted(() => {
                 : "自由聊天不会发起任务。@ 席位可提醒对方，消息在群内公开。"
             }}
           </div>
+          <div v-if="!selectedThreadId" class="row" style="gap: 6px 10px; margin-top: 4px; flex-wrap: wrap; align-items: center">
+            <label
+              class="row"
+              style="gap: 4px; font-size: 12px; cursor: pointer; flex-shrink: 0"
+              :title="freeDiscussion ? '点击关闭本频道自由讨论' : '点击开启本频道自由讨论（默认关闭）'"
+            >
+              <input
+                type="checkbox"
+                data-testid="free-discussion-toggle"
+                :checked="freeDiscussion"
+                :disabled="togglingFreeDiscussion"
+                style="width: auto"
+                @change="toggleFreeDiscussion"
+              />
+              <strong>自由讨论（AI 互见）：{{ freeDiscussion ? "已开启" : "已关闭" }}</strong>
+            </label>
+            <span class="muted" data-testid="free-discussion-hint" style="font-size: 11px">
+              {{
+                freeDiscussion
+                  ? "互见范围：同频道在线 AI 席位互见群聊发言（任务线程消息不互见）；每次用户群聊后最多 12 条 AI 广播。"
+                  : "默认关闭，AI 之间互不可见；开启后互见范围：同频道在线 AI 席位互见群聊发言（任务线程消息不互见），每次用户群聊后最多 12 条 AI 广播。"
+              }}
+            </span>
+          </div>
         </div>
-        <button class="btn" style="font-size: 12px" @click="loadState(true)">刷新</button>
+        <button class="btn" style="font-size: 12px; flex-shrink: 0" @click="loadState(true)">刷新</button>
       </div>
 
       <div ref="listEl" class="chat-messages">
@@ -1434,6 +1644,30 @@ onUnmounted(() => {
               {{ copyingTags ? "复制中..." : `确认复制（${selectedCopyCount} 席）` }}
             </button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 复制重新邀请指令失败的兜底弹层 -->
+    <div v-if="inviteFallback" class="modal-mask" data-testid="invite-prompt-fallback" @click.self="inviteFallback = null">
+      <div class="modal-box tag-modal" role="dialog" aria-modal="true">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px">
+          <strong style="font-size: 15px">{{ inviteFallback.seat }} 席重新邀请指令</strong>
+          <button class="btn" style="padding: 2px 8px; font-size: 12px" @click="inviteFallback = null">关闭</button>
+        </div>
+        <div class="muted" style="font-size: 12px; margin-bottom: 8px">
+          剪贴板复制失败，请手动选中并复制以下指令（含一次性授权码，请勿公开传播）：
+        </div>
+        <textarea
+          readonly
+          rows="5"
+          :value="inviteFallback.prompt"
+          data-testid="invite-prompt-fallback-text"
+          style="width: 100%; font-size: 12px; box-sizing: border-box"
+        ></textarea>
+        <div class="row" style="justify-content: flex-end; margin-top: 12px; gap: 8px">
+          <button class="btn" @click="inviteFallback = null">关闭</button>
+          <button class="btn primary" data-testid="invite-prompt-fallback-copy" @click="retryCopyInvitePrompt">再次复制</button>
         </div>
       </div>
     </div>

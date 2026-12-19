@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -34,6 +35,7 @@ PRESET_SEAT_TAGS: tuple[str, ...] = tuple(
 )
 MAX_SEAT_TAGS = 6
 MAX_SEAT_TAG_LENGTH = 12
+FREE_DISCUSSION_MAX_BROADCASTS = 12
 
 _REVIEW_RE = re.compile(r"(审核|审查|review|代码评审|检视代码|检查.*代码|看下.*代码|看看.*代码|排查.*代码)", re.IGNORECASE)
 _DISCUSS_RE = re.compile(r"(主持人|当主持|来主持|牵头|商量|讨论|设计.*方案|制定.*方案|方案出来|头脑风暴|评估.*方案|出个方案|给个方案)", re.IGNORECASE)
@@ -212,6 +214,7 @@ class ChatRoomService:
         self.max_empty_waits = int(os.environ.get("AI_MEETING_CHAT_MAX_EMPTY_WAITS", "60"))
         self.task_lease_seconds = max(1, int(os.environ.get("AI_MEETING_CHAT_TASK_LEASE_SECONDS", "300")))
         self.message_retry_seconds = max(1, int(os.environ.get("AI_MEETING_CHAT_MESSAGE_RETRY_SECONDS", "60")))
+        self.free_discussion_max_broadcasts = FREE_DISCUSSION_MAX_BROADCASTS
         self._task_leases: dict[str, _TaskLease] = {}
         self._msg_deliveries: dict[tuple[str, str, int], float] = {}
         # 记录每个 (channel_id, seat) 已确认无 pending 的最大 seq，避免扫描历史已确认消息。
@@ -322,6 +325,61 @@ class ChatRoomService:
             "tags": norm_tags,
         }
 
+    def _is_free_discussion_enabled(self, conn: sqlite3.Connection, channel_id: str) -> bool:
+        row = conn.execute(
+            "SELECT free_discussion FROM chat_channels WHERE channel_id = ?",
+            (channel_id,),
+        ).fetchone()
+        return bool(row["free_discussion"]) if row is not None else False
+
+    def _free_discussion_broadcast_count(self, conn: sqlite3.Connection, channel_id: str) -> int:
+        """统计自最近一次用户群聊以来本频道已触发的自由讨论 AI 广播条数。"""
+        last_user_row = conn.execute(
+            """SELECT COALESCE(MAX(seq), 0) AS last_seq
+               FROM chat_messages
+               WHERE channel_id = ? AND sender_type = 'USER'
+                 AND msg_type = 'CHAT' AND thread_id IS NULL""",
+            (channel_id,),
+        ).fetchone()
+        last_user_seq = int(last_user_row["last_seq"]) if last_user_row else 0
+        cnt_row = conn.execute(
+            """SELECT COUNT(*) AS cnt
+               FROM chat_messages
+               WHERE channel_id = ? AND seq > ?
+                 AND sender_type = 'AI' AND msg_type = 'CHAT' AND thread_id IS NULL
+                 AND json_extract(meta_json, '$.free_discussion_broadcast') = 1""",
+            (channel_id, last_user_seq),
+        ).fetchone()
+        return int(cnt_row["cnt"]) if cnt_row else 0
+
+    async def set_free_discussion(
+        self,
+        *,
+        channel_id: str,
+        enabled: bool,
+    ) -> dict[str, Any]:
+        """开关指定频道的自由讨论模式，仅广播面板刷新不惊醒心跳等待。"""
+        flag = bool(enabled)
+        with self.db.write() as conn:
+            ch = conn.execute(
+                "SELECT channel_id FROM chat_channels WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+            if ch is None:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "聊天室不存在。", http_status=404)
+            conn.execute(
+                "UPDATE chat_channels SET free_discussion = ? WHERE channel_id = ?",
+                (1 if flag else 0, channel_id),
+            )
+            latest_seq = self._next_seq(conn, channel_id) - 1
+
+        self._broadcast_ws_update(channel_id, latest_seq)
+        return {
+            "ok": True,
+            "channel_id": channel_id,
+            "free_discussion": flag,
+        }
+
     def _next_seq(self, conn: sqlite3.Connection, channel_id: str) -> int:
         row = conn.execute(
             "SELECT COALESCE(MAX(seq), 0) AS m FROM chat_messages WHERE channel_id = ?",
@@ -396,7 +454,7 @@ class ChatRoomService:
         self.ensure_default_channel()
         with self.db.read() as conn:
             rows = conn.execute(
-                "SELECT channel_id, name, description, created_at FROM chat_channels ORDER BY created_at ASC"
+                "SELECT channel_id, name, description, created_at, free_discussion FROM chat_channels ORDER BY created_at ASC"
             ).fetchall()
             out = []
             for r in rows:
@@ -415,11 +473,75 @@ class ChatRoomService:
                         "name": r["name"],
                         "description": r["description"],
                         "created_at": r["created_at"],
+                        "free_discussion": bool(r["free_discussion"]),
                         "active_members": int(mcnt),
                         "active_threads": int(tcnt),
                     }
                 )
             return out
+
+    @staticmethod
+    def _removed_response(channel_id: str, seat: str) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "action": "REMOVED",
+            "channel_id": channel_id,
+            "seat": seat,
+            "reason": "REMOVED_BY_USER",
+            "retryable": False,
+            "do_not_reconnect": True,
+            "hint": "你已被管理员移出聊天室。请立即停止循环调用 chat_wait，不要自动调用 chat_join 重连；等待用户重新邀请后再使用新指令加入。",
+        }
+
+    @staticmethod
+    def _auth_member_row(row: sqlite3.Row | None) -> sqlite3.Row:
+        if row is None:
+            raise MeetingError(
+                ErrorCode.BINDING_INVALID,
+                "聊天室参会凭据无效。",
+                retryable=False,
+                recovery_action="请核对 channel_id 与 binding；不要盲目重试，如需入席请使用最新指令。",
+                http_status=403,
+            )
+        if row["left_at"] is not None:
+            reason = (row["leave_reason"] or "").upper()
+            if reason == "REMOVED":
+                raise MeetingError(
+                    ErrorCode.FORBIDDEN,
+                    "你已被管理员移出该聊天室，当前凭据已失效。",
+                    retryable=False,
+                    recovery_action="请立即停止调用 chat_wait，不要自动调用 chat_join 重连；需等待管理员手动重新邀请。",
+                    http_status=403,
+                )
+            if reason == "REPLACED":
+                raise MeetingError(
+                    ErrorCode.BINDING_INVALID,
+                    "当前会话已被同席新会话替换。",
+                    retryable=False,
+                    recovery_action="请停止旧会话的 chat_wait，不要重复调用 chat_join。",
+                    http_status=403,
+                )
+            raise MeetingError(
+                ErrorCode.BINDING_INVALID,
+                "当前会话已退出聊天室。",
+                retryable=False,
+                recovery_action="如需重新加入，请先确认用户意图后再调用 chat_join。",
+                http_status=403,
+            )
+        return row
+
+    def _auth_member_or_removed(
+        self, conn: sqlite3.Connection, channel_id: str, binding: str
+    ) -> tuple[sqlite3.Row | None, dict[str, Any] | None]:
+        """校验成员凭据；若会话已被管理员移除，返回 REMOVED 终止响应而非抛错。"""
+        b_hash = hash_secret(binding)
+        row = conn.execute(
+            "SELECT * FROM chat_members WHERE channel_id = ? AND binding_hash = ?",
+            (channel_id, b_hash),
+        ).fetchone()
+        if row is not None and row["left_at"] is not None and (row["leave_reason"] or "").upper() == "REMOVED":
+            return None, self._removed_response(channel_id, row["seat"])
+        return self._auth_member_row(row), None
 
     def _auth_member(
         self, conn: sqlite3.Connection, channel_id: str, binding: str
@@ -429,14 +551,7 @@ class ChatRoomService:
             "SELECT * FROM chat_members WHERE channel_id = ? AND binding_hash = ?",
             (channel_id, b_hash),
         ).fetchone()
-        if row is None or row["left_at"] is not None:
-            raise MeetingError(
-                ErrorCode.BINDING_INVALID,
-                "聊天室参会凭据无效或已被新会话替换。",
-                recovery_action="请重新调用 chat_join 连入聊天室。",
-                http_status=403,
-            )
-        return row
+        return self._auth_member_row(row)
 
     def _compute_online_status(
         self, member: sqlite3.Row, has_active_task: bool, now: datetime
@@ -527,6 +642,7 @@ class ChatRoomService:
                 "channel_id": channel_id,
                 "name": name,
                 "created_at": now,
+                "free_discussion": False,
                 "active_members": 0,
                 "active_threads": 0,
             },
@@ -561,6 +677,7 @@ class ChatRoomService:
             f"{prefix}"
             f"继续在 AI Meeting 常驻聊天室 {seat} 席（{name}，channel_id={channel_id}）保持心跳待命。"
             "直接调用原生 MCP 工具 chat_wait（若丢失 binding 再调 chat_join）；"
+            "收到 REMOVED 时立即停止轮询，勿自动 chat_join 重连；"
             "上线阶段勿搜/读 ai-meeting 协调服务本身源码或探测其端口，若无 chat_wait 工具立刻停下提醒我刷新 MCP，收到 WAIT 不要停下来问我。"
             "接到聊天室派发的业务/审查任务后可正常读取目标业务代码。"
         )
@@ -572,13 +689,20 @@ class ChatRoomService:
         seat: str = "",
         display_name: str = "",
         role_hint: str = "",
+        invite_code: str = "",
     ) -> str:
         prefix = self._format_topic_prefix(channel_id, channel_name)
         norm_seat = (seat or "").strip().upper()
         role_txt = f"，侧重：{role_hint}" if role_hint else ""
         if norm_seat:
             target_txt = f"上线 AI Meeting 常驻聊天室 {norm_seat} 席（channel_id={channel_id}{role_txt}）。"
-            seat_arg_txt = "display_name 填你的软件/客户端名称，若我附带了别名或备注请拼成「<软件名>-<别名>」"
+            if invite_code:
+                seat_arg_txt = (
+                    f"必传 seat={norm_seat}、invite_code={invite_code}，"
+                    "display_name 填你的软件/客户端名称，若我附带了别名或备注请拼成「<软件名>-<别名>」"
+                )
+            else:
+                seat_arg_txt = "display_name 填你的软件/客户端名称，若我附带了别名或备注请拼成「<软件名>-<别名>」"
         else:
             target_txt = f"上线 AI Meeting 常驻聊天室（channel_id={channel_id}{role_txt}）。"
             seat_arg_txt = "不传 seat，由服务端按 A→Z 顺延分配空席；display_name 填你的软件/客户端名称，若我附带了别名或备注请拼成「<软件名>-<别名>」"
@@ -586,7 +710,7 @@ class ChatRoomService:
             f"{prefix}"
             f"{target_txt}"
             f"直接调用原生 MCP 工具 chat_join（{seat_arg_txt}）"
-            "并循环调用 chat_wait 保持心跳（提交后立即回 chat_wait，勿退出）；"
+            "并循环调用 chat_wait 保持心跳（提交后立即回 chat_wait，勿退出；收到 REMOVED 时立即停止轮询，勿自动 chat_join 重连）；"
             "上线阶段勿搜/读 ai-meeting 协调服务本身源码或探测其端口，若当前没有 chat_join 工具请立刻停下提醒我刷新 MCP。"
             "接到聊天室派发的业务/审查任务后可正常读取目标业务代码。"
         )
@@ -595,12 +719,16 @@ class ChatRoomService:
 
     @staticmethod
     def _allocate_seat_in_tx(conn: sqlite3.Connection, channel_id: str) -> str:
-        """在写事务内按 A-Z 顺序分配首个未占用席位，避免并发撞席。"""
+        """在写事务内按 A-Z 顺序分配首个未占用且未被移除的席位，避免并发撞席。"""
         occupied = {
             r["seat"].strip().upper()
             for r in conn.execute(
-                "SELECT seat FROM chat_members WHERE channel_id = ? AND left_at IS NULL",
-                (channel_id,),
+                """
+                SELECT seat FROM chat_members WHERE channel_id = ? AND left_at IS NULL
+                UNION
+                SELECT seat FROM chat_removed_seats WHERE channel_id = ?
+                """,
+                (channel_id, channel_id),
             ).fetchall()
         }
         for seat in string.ascii_uppercase:
@@ -608,7 +736,7 @@ class ChatRoomService:
                 return seat
         raise MeetingError(
             ErrorCode.REQUEST_CONFLICT,
-            "当前聊天室 A-Z 席位已全部占满，请指定席位名或移除离线成员。",
+            "当前聊天室 A-Z 席位已全部占满或已移除，请重新邀请已移除席位或移除离线成员。",
             http_status=409,
         )
 
@@ -620,9 +748,11 @@ class ChatRoomService:
         display_name: str = "",
         role_hint: str = "",
         adapter_type: str = "mcp",
+        invite_code: str = "",
     ) -> dict[str, Any]:
-        """连入常驻聊天室并获取专属 binding（未传 seat 时按 A-Z 自动分配空席；指定 seat 同席重连时替换旧会话）。"""
+        """连入常驻聊天室并获取专属 binding（未传 seat 时按 A-Z 自动分配空席；被移除席位须凭一次性 invite_code 才可再入）。"""
         requested_seat = (seat or "").strip().upper()
+        cleaned_invite = (invite_code or "").strip()
         now = self.clock.now().isoformat()
         binding = generate_binding()
         b_hash = hash_secret(binding)
@@ -630,6 +760,54 @@ class ChatRoomService:
 
         with self.db.write() as conn:
             self._ensure_channel_in_tx(conn, channel_id)
+            if cleaned_invite and not requested_seat:
+                raise MeetingError(
+                    ErrorCode.INVALID_PAYLOAD,
+                    "使用 invite_code 重新入席时必须指定对应 seat。",
+                    retryable=False,
+                    http_status=400,
+                )
+            if requested_seat:
+                removed = conn.execute(
+                    "SELECT status, invite_token_hash FROM chat_removed_seats WHERE channel_id = ? AND seat = ?",
+                    (channel_id, requested_seat),
+                ).fetchone()
+                if removed is not None:
+                    expected_hash = removed["invite_token_hash"]
+                    seat_status = (removed["status"] or "REMOVED").upper()
+                    if (
+                        not expected_hash
+                        or not cleaned_invite
+                        or not hmac.compare_digest(hash_secret(cleaned_invite), expected_hash)
+                    ):
+                        msg = (
+                            f"{requested_seat} 席受防挤占保护，替换当前会话需管理员重新生成邀请码。"
+                            if seat_status == "PROTECTED"
+                            else f"{requested_seat} 席已被管理员移出聊天室，禁止自动重连。"
+                        )
+                        raise MeetingError(
+                            ErrorCode.FORBIDDEN,
+                            msg,
+                            retryable=False,
+                            recovery_action="请立即停止重试 chat_join 与 chat_wait；等待管理员在左侧手动重新邀请并使用新指令加入。",
+                            http_status=403,
+                        )
+                    # 消费一次性邀请码后保留 PROTECTED 保护，防止旧指令无令牌挤掉新会话。
+                    conn.execute(
+                        """
+                        UPDATE chat_removed_seats
+                        SET status = 'PROTECTED', invite_token_hash = NULL, invited_at = NULL
+                        WHERE channel_id = ? AND seat = ?
+                        """,
+                        (channel_id, requested_seat),
+                    )
+                elif cleaned_invite:
+                    raise MeetingError(
+                        ErrorCode.INVALID_PAYLOAD,
+                        f"{requested_seat} 席当前未被移除或受保护，无需使用邀请码。",
+                        retryable=False,
+                        http_status=400,
+                    )
             norm_seat = requested_seat or self._allocate_seat_in_tx(conn, channel_id)
             name = display_name.strip() or f"{norm_seat}席"
             # 替换同席位旧会话并收集旧 member_id 以立即释放其内存租约。
@@ -641,7 +819,7 @@ class ChatRoomService:
                 ).fetchall()
             ]
             conn.execute(
-                "UPDATE chat_members SET left_at = ? WHERE channel_id = ? AND seat = ? AND left_at IS NULL",
+                "UPDATE chat_members SET left_at = ?, leave_reason = 'REPLACED' WHERE channel_id = ? AND seat = ? AND left_at IS NULL",
                 (now, channel_id, norm_seat),
             )
             # 新会话从未确认的提醒开始重放。
@@ -862,7 +1040,10 @@ class ChatRoomService:
             next_retry_at: float | None = None
             now_ts = self._now_ts()
             with self.db.write() as conn:
-                m = self._auth_member(conn, channel_id, binding)
+                m, removed_resp = self._auth_member_or_removed(conn, channel_id, binding)
+                if removed_resp is not None:
+                    return removed_resp
+                assert m is not None
                 now = self.clock.now().isoformat()
                 conn.execute(
                     "UPDATE chat_members SET last_seen = ? WHERE member_id = ?",
@@ -1010,7 +1191,10 @@ class ChatRoomService:
 
         # 超时无任务：超精简心跳响应，最大限度省 Token
         with self.db.write() as conn:
-            m = self._auth_member(conn, channel_id, binding)
+            m, removed_resp = self._auth_member_or_removed(conn, channel_id, binding)
+            if removed_resp is not None:
+                return removed_resp
+            assert m is not None
             new_empty = int(m["empty_waits"] or 0) + 1
             conn.execute(
                 "UPDATE chat_members SET empty_waits = ? WHERE member_id = ?",
@@ -1067,6 +1251,17 @@ class ChatRoomService:
             )
 
             if not thread_id:
+                chat_meta: dict[str, Any] = {}
+                if self._is_free_discussion_enabled(conn, channel_id):
+                    other_seats = [s for s in self._online_members(conn, channel_id) if s != seat]
+                    if other_seats:
+                        if self._free_discussion_broadcast_count(conn, channel_id) < self.free_discussion_max_broadcasts:
+                            chat_meta = {
+                                "pending": other_seats,
+                                "free_discussion_broadcast": True,
+                            }
+                        else:
+                            chat_meta = {"free_discussion_limit_reached": True}
                 latest_seq = self._append_msg(
                     conn,
                     channel_id=channel_id,
@@ -1076,6 +1271,7 @@ class ChatRoomService:
                     sender_name=name,
                     msg_type="CHAT",
                     content=text,
+                    meta=chat_meta,
                     created_at=now,
                 )
             else:
@@ -1325,7 +1521,18 @@ class ChatRoomService:
         now = self.clock.now().isoformat()
         with self.db.write() as conn:
             m = self._auth_member(conn, channel_id, binding)
-            conn.execute("UPDATE chat_members SET left_at = ? WHERE member_id = ?", (now, m["member_id"]))
+            conn.execute(
+                "UPDATE chat_members SET left_at = ?, leave_reason = 'LEFT' WHERE member_id = ?",
+                (now, m["member_id"]),
+            )
+            # 受保护席位主动离开后仍需保留邀请入口，包括没有预设指令的 E 到 Z 席。
+            conn.execute(
+                """UPDATE chat_removed_seats
+                   SET status = 'REMOVED', removed_member_id = ?, display_name = ?,
+                       role_hint = ?, removed_at = ?, invite_token_hash = NULL, invited_at = NULL
+                   WHERE channel_id = ? AND seat = ? AND status = 'PROTECTED'""",
+                (m["member_id"], m["display_name"], m["role_hint"], now, channel_id, m["seat"]),
+            )
             self._release_member_state(m["member_id"])
             seq = self._append_msg(
                 conn,
@@ -1613,23 +1820,128 @@ class ChatRoomService:
         return {"ok": True, "thread_id": thread_id, "status": "CANCELLED"}
 
     async def remove_member(self, *, member_id: str) -> dict[str, Any]:
+        """移出指定成员并封锁该席位自动重连，直至管理员手动重新邀请。"""
         now = self.clock.now().isoformat()
         with self.db.write() as conn:
             m = conn.execute("SELECT * FROM chat_members WHERE member_id = ?", (member_id,)).fetchone()
             if m is None:
                 raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "成员不存在。", http_status=404)
-            conn.execute("UPDATE chat_members SET left_at = ? WHERE member_id = ?", (now, member_id))
+            if m["left_at"] is not None:
+                if (m["leave_reason"] or "").upper() == "REMOVED":
+                    return {
+                        "ok": True,
+                        "member_id": member_id,
+                        "channel_id": m["channel_id"],
+                        "seat": m["seat"],
+                        "already_removed": True,
+                    }
+                raise MeetingError(
+                    ErrorCode.REQUEST_CONFLICT,
+                    "该成员会话已结束或已被替换，请刷新席位列表。",
+                    http_status=409,
+                )
+            conn.execute(
+                "UPDATE chat_members SET left_at = ?, leave_reason = 'REMOVED' WHERE member_id = ?",
+                (now, member_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO chat_removed_seats(
+                    channel_id, seat, display_name, role_hint, removed_member_id,
+                    status, invite_token_hash, removed_at, invited_at
+                ) VALUES (?, ?, ?, ?, ?, 'REMOVED', NULL, ?, NULL)
+                ON CONFLICT(channel_id, seat) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    role_hint = excluded.role_hint,
+                    removed_member_id = excluded.removed_member_id,
+                    status = 'REMOVED',
+                    invite_token_hash = NULL,
+                    removed_at = excluded.removed_at,
+                    invited_at = NULL
+                """,
+                (m["channel_id"], m["seat"], m["display_name"], m["role_hint"], member_id, now),
+            )
             self._release_member_state(member_id)
             seq = self._append_msg(
                 conn,
                 channel_id=m["channel_id"],
                 sender_type="SYSTEM",
                 msg_type="SYSTEM",
-                content=f"已移除 {m['display_name']}（{m['seat']} 席）。",
+                content=f"已移除 {m['display_name']}（{m['seat']} 席），已禁止自动重连；如需恢复请在左侧手动重新邀请。",
                 created_at=now,
             )
         await self._after_commit(m["channel_id"], seq)
-        return {"ok": True, "member_id": member_id}
+        return {
+            "ok": True,
+            "member_id": member_id,
+            "channel_id": m["channel_id"],
+            "seat": m["seat"],
+            "removed": True,
+        }
+
+    async def reinvite_seat(self, *, channel_id: str, seat: str) -> dict[str, Any]:
+        """为已移除或受保护席位生成一次性重新邀请凭证（重复调用会轮换旧凭证）。"""
+        norm_seat = (seat or "").strip().upper()
+        if not norm_seat:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "席位不能为空。", http_status=400)
+        now = self.clock.now().isoformat()
+        invite_code = generate_binding()
+        invite_hash = hash_secret(invite_code)
+        with self.db.write() as conn:
+            ch = conn.execute(
+                "SELECT channel_id, name FROM chat_channels WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+            if ch is None:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "聊天室不存在。", http_status=404)
+            removed = conn.execute(
+                "SELECT * FROM chat_removed_seats WHERE channel_id = ? AND seat = ?",
+                (channel_id, norm_seat),
+            ).fetchone()
+            if removed is None:
+                raise MeetingError(
+                    ErrorCode.REQUEST_CONFLICT,
+                    f"{norm_seat} 席当前未被移除或受保护，无需重新邀请。",
+                    http_status=409,
+                )
+            seat_status = (removed["status"] or "REMOVED").upper()
+            conn.execute(
+                "UPDATE chat_removed_seats SET invite_token_hash = ?, invited_at = ? WHERE channel_id = ? AND seat = ?",
+                (invite_hash, now, channel_id, norm_seat),
+            )
+            notice = (
+                f"已为受保护的 {norm_seat} 席生成一次性换席邀请凭证，等待手动接入。"
+                if seat_status == "PROTECTED"
+                else f"已为 {norm_seat} 席生成一次性重新邀请凭证，等待手动重新加入。"
+            )
+            seq = self._append_msg(
+                conn,
+                channel_id=channel_id,
+                sender_type="SYSTEM",
+                msg_type="SYSTEM",
+                content=notice,
+                created_at=now,
+            )
+            join_prompt = self._build_join_prompt(
+                channel_id,
+                ch["name"],
+                norm_seat,
+                removed["display_name"],
+                removed["role_hint"],
+                invite_code=invite_code,
+            )
+        await self._after_commit(channel_id, seq)
+        return {
+            "ok": True,
+            "channel_id": channel_id,
+            "seat": norm_seat,
+            "status": seat_status,
+            "display_name": removed["display_name"],
+            "role_hint": removed["role_hint"],
+            "invite_code": invite_code,
+            "invited_at": now,
+            "join_prompt": join_prompt,
+        }
 
     def get_channel_state(
         self, channel_id: str = DEFAULT_CHANNEL_ID, after_seq: int = 0, limit: int = 200
@@ -1638,7 +1950,7 @@ class ChatRoomService:
         now = self.clock.now()
         with self.db.read() as conn:
             ch = conn.execute(
-                "SELECT channel_id, name, description, created_at FROM chat_channels WHERE channel_id = ?",
+                "SELECT channel_id, name, description, created_at, free_discussion FROM chat_channels WHERE channel_id = ?",
                 (channel_id,),
             ).fetchone()
             if ch is None:
@@ -1670,6 +1982,43 @@ class ChatRoomService:
                     }
                 )
 
+            removed_rows = conn.execute(
+                """
+                SELECT seat, display_name, role_hint, removed_member_id, status,
+                       invite_token_hash IS NOT NULL AS invite_pending,
+                       removed_at, invited_at
+                FROM chat_removed_seats
+                WHERE channel_id = ?
+                ORDER BY seat ASC
+                """,
+                (channel_id,),
+            ).fetchall()
+            guard_by_seat = {
+                r["seat"]: {
+                    "status": (r["status"] or "REMOVED").upper(),
+                    "invite_pending": bool(r["invite_pending"]),
+                    "invited_at": r["invited_at"],
+                }
+                for r in removed_rows
+            }
+            removed_seats = [
+                {
+                    "seat": r["seat"],
+                    "display_name": r["display_name"],
+                    "role_hint": r["role_hint"],
+                    "removed_member_id": r["removed_member_id"],
+                    "invite_pending": bool(r["invite_pending"]),
+                    "removed_at": r["removed_at"],
+                    "invited_at": r["invited_at"],
+                }
+                for r in removed_rows
+                if (r["status"] or "REMOVED").upper() == "REMOVED"
+            ]
+            for item in members:
+                guard = guard_by_seat.get(item["seat"])
+                item["protected"] = guard is not None
+                item["invite_pending"] = bool(guard["invite_pending"]) if guard else False
+
             # 预置中性席位上线指令（不绑定具体 IDE 工具名，支持同工具多窗口参会）
             presets = [
                 ("A", "A 席", "主持与全局设计"),
@@ -1682,6 +2031,9 @@ class ChatRoomService:
                     "seat": s,
                     "display_name": dn,
                     "role_hint": rh,
+                    "removed": s in guard_by_seat and guard_by_seat[s]["status"] == "REMOVED",
+                    "protected": s in guard_by_seat,
+                    "invite_pending": bool(guard_by_seat[s]["invite_pending"]) if s in guard_by_seat else False,
                     "prompt": self._build_join_prompt(channel_id, ch["name"], s, dn, rh),
                 }
                 for s, dn, rh in presets
@@ -1759,10 +2111,15 @@ class ChatRoomService:
                     }
                 )
 
+            free_discussion = bool(ch["free_discussion"])
+            channel_info = dict(ch)
+            channel_info["free_discussion"] = free_discussion
             return {
                 "supports_free_chat": True,
-                "channel": dict(ch),
+                "free_discussion": free_discussion,
+                "channel": channel_info,
                 "members": members,
+                "removed_seats": removed_seats,
                 "seat_tags": seat_tags,
                 "default_join_prompt": self._build_join_prompt(channel_id, ch["name"]),
                 "join_guides": join_guides,
@@ -1781,6 +2138,7 @@ class ChatRoomService:
         return {
             "ok": True,
             "channel_id": channel_id,
+            "free_discussion": bool(st["free_discussion"]),
             "online_members": [
                 {
                     "seat": m["seat"],
