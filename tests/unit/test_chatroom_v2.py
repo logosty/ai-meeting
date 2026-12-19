@@ -334,3 +334,45 @@ async def test_optional_cross_review(tmp_path: Path) -> None:
             binding=binding, thread_id=task["thread_id"], task_id=task["task_id"], content="建议",
         )
     assert (await svc.wait_next(binding=a))["phase"] == "SYNTHESIZING"
+
+
+@pytest.mark.asyncio
+async def test_redelivered_flag_and_result_delivery_once(tmp_path: Path) -> None:
+    """验证 TASK 的 redelivered 标记、同参重交幂等、委派结果只投递一次及完成后不再领取。"""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    a = (await svc.join_channel(seat="A"))["binding"]
+    b = (await svc.join_channel(seat="B"))["binding"]
+
+    job = await svc.contact_seat(binding=a, to_seat="B", content="核查", delegate=True)
+
+    # 首次领取：redelivered=False
+    first = await svc.wait_next(binding=b, wait_seconds=1)
+    assert first["action"] == "TASK"
+    assert first["redelivered"] is False
+
+    # 未提交再次领取：同 task_id 且 redelivered=True
+    again = await svc.wait_next(binding=b, wait_seconds=1)
+    assert again["action"] == "TASK"
+    assert again["task_id"] == first["task_id"]
+    assert again["redelivered"] is True
+
+    # 同参重交返回原回执
+    args = dict(binding=b, thread_id=job["thread_id"], task_id=first["task_id"], content="核查完毕")
+    receipt = await svc.submit_reply(**args)
+    assert receipt["thread_done"] is True
+    assert await svc.submit_reply(**args) == receipt
+
+    # 委派人只收到一次 RESULT，确认后不再投递
+    result = await svc.wait_next(binding=a, wait_seconds=1)
+    assert result["action"] == "MESSAGE" and result["type"] == "RESULT"
+    assert result["content"] == "核查完毕"
+    assert (await svc.wait_next(binding=a, ack_seq=result["seq"], wait_seconds=1))["action"] == "WAIT"
+    assert (await svc.wait_next(binding=a, wait_seconds=1))["action"] == "WAIT"
+
+    # 幂等重交不会产生第二条 RESULT
+    assert await svc.submit_reply(**args) == receipt
+    assert (await svc.wait_next(binding=a, wait_seconds=1))["action"] == "WAIT"
+
+    # 完成后受委派人不再重复领取该任务
+    assert (await svc.wait_next(binding=b, wait_seconds=1))["action"] == "WAIT"

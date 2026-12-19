@@ -542,7 +542,10 @@ class ChatRoomService:
                 self._create_task_in_tx(
                     conn, channel_id=channel_id, thread_id=thread_id, assignee_seat=target,
                     phase="QA", round_num=1, now=now,
-                    prompt=f"{seat} 席委派（仅限用户授权范围）请处理以下内容。{body}。提交后系统将自动通知委派人。",
+                    prompt=(
+                        f"{seat} 席委派（仅限用户授权范围）请处理以下内容：{body}。"
+                        "提交后系统将自动通知委派人；本委派无默认截止时间且不会自动取消，若无法完成请直接回交阻碍说明。"
+                    ),
                 )
             seq = self._append_msg(
                 conn, channel_id=channel_id, thread_id=thread_id, sender_type="AI",
@@ -638,6 +641,7 @@ class ChatRoomService:
                 ).fetchone()
 
                 if task is not None:
+                    redelivered = task["state"] == "DELIVERED"
                     conn.execute(
                         "UPDATE chat_thread_tasks SET state = 'DELIVERED' WHERE task_id = ?",
                         (task["task_id"],),
@@ -677,6 +681,7 @@ class ChatRoomService:
                         "channel_id": channel_id,
                         "thread_id": task["thread_id"],
                         "task_id": task["task_id"],
+                        "redelivered": redelivered,
                         "kind": task["thread_kind"],
                         "phase": task["phase"],
                         "topic": task["thread_topic"],

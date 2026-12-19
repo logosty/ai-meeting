@@ -100,6 +100,7 @@ const sending = ref(false);
 const errorMsg = ref("");
 const showGuides = ref(false);
 const listEl = ref<HTMLElement | null>(null);
+const nowTs = ref(Date.now());
 let pollTimer: number | null = null;
 
 const activeThreads = computed(() => threads.value.filter((t) => t.status === "ACTIVE"));
@@ -152,6 +153,127 @@ const phaseLabel: Record<string, string> = {
   SYNTHESIZING: "主持人总结中",
   DONE: "已完成",
 };
+
+const selectedThread = computed(() =>
+  selectedThreadId.value ? threads.value.find((t) => t.thread_id === selectedThreadId.value) ?? null : null
+);
+
+const delegateSummaryFallback = computed(() => {
+  const th = selectedThread.value;
+  if (!th || th.kind !== "DELEGATE" || th.status !== "DONE") return "";
+  const summary = typeof th.summary_md === "string" ? th.summary_md.trim() : "";
+  if (!summary) return "";
+  // 仅当可见消息里没有与当前摘要匹配的 RESULT/CONCLUSION 时，补展当前轮摘要。
+  const hasMatchingCurrent = visibleMessages.value.some(
+    (m) => (m.msg_type === "RESULT" || m.msg_type === "CONCLUSION") && (m.content || "").trim() === summary
+  );
+  return hasMatchingCurrent ? "" : summary;
+});
+
+const delegateStateLabel: Record<string, string> = {
+  PENDING: "待领",
+  DELIVERED: "处理中",
+  WORKING: "处理中",
+  SUBMITTED: "已完成",
+  DONE: "已完成",
+  CANCELLED: "已取消",
+};
+
+function getDelegateStatus(th: ChatThread): { label: string; cls: string } {
+  if (th.status === "CANCELLED") return { label: "已取消", cls: "" };
+  if (th.status === "DONE") return { label: "已完成", cls: "ok" };
+  const tasks = Array.isArray(th.tasks) ? th.tasks : [];
+  const states = tasks.map((t) => (t?.state || "").toUpperCase()).filter(Boolean);
+  if (states.some((s) => s === "DELIVERED" || s === "WORKING")) {
+    return { label: "处理中", cls: "warn" };
+  }
+  if (states.some((s) => s === "PENDING")) {
+    return { label: "待领", cls: "warn" };
+  }
+  if (states.length && states.every((s) => s === "SUBMITTED" || s === "DONE")) {
+    return { label: "已完成", cls: "ok" };
+  }
+  if (states.length && states.every((s) => s === "CANCELLED")) {
+    return { label: "已取消", cls: "" };
+  }
+  return { label: "待领", cls: "warn" };
+}
+
+function getDelegateTaskSummary(th: ChatThread): string {
+  const tasks = Array.isArray(th.tasks) ? th.tasks : [];
+  if (!tasks.length) return "";
+  return tasks
+    .filter((t) => t?.assignee_seat)
+    .map((t) => {
+      const label = delegateStateLabel[(t.state || "").toUpperCase()];
+      return label ? `${t.assignee_seat}:${label}` : t.assignee_seat;
+    })
+    .join(" / ");
+}
+
+function getThreadBadge(th: ChatThread): { text: string; cls: string } {
+  if (th.kind === "DELEGATE") {
+    const st = getDelegateStatus(th);
+    return { text: `${kindLabel.DELEGATE} · ${st.label}`, cls: st.cls };
+  }
+  const stText =
+    th.status === "ACTIVE"
+      ? phaseLabel[th.phase] || th.phase
+      : th.status === "DONE"
+        ? "已完成"
+        : "已结束";
+  return {
+    text: `${kindLabel[th.kind] || th.kind} · ${stText}`,
+    cls: th.status === "ACTIVE" ? "warn" : th.status === "DONE" ? "ok" : "",
+  };
+}
+
+function formatDelegateRoute(th: ChatThread): string {
+  const from = th.host_seat || "未指定";
+  const participants = Array.isArray(th.participants) ? th.participants.filter(Boolean) : [];
+  const to = participants.length ? participants.join("/") : "未指定";
+  return `${from} → ${to}`;
+}
+
+function formatDelegateElapsed(th: ChatThread): string {
+  if (!th.created_at) return "";
+  const start = new Date(th.created_at).getTime();
+  if (Number.isNaN(start)) return "";
+  const end = th.closed_at
+    ? new Date(th.closed_at).getTime()
+    : th.status === "ACTIVE"
+      ? nowTs.value
+      : NaN;
+  if (Number.isNaN(end)) return "";
+  const totalSec = Math.max(0, Math.floor((end - start) / 1000));
+  const duration =
+    totalSec < 60
+      ? `${totalSec}s`
+      : totalSec < 3600
+        ? `${Math.floor(totalSec / 60)}m${totalSec % 60}s`
+        : `${Math.floor(totalSec / 3600)}h${Math.floor((totalSec % 3600) / 60)}m`;
+  const isMultiRound = typeof th.round_num === "number" && th.round_num > 1;
+  if (isMultiRound) return `第 ${th.round_num} 轮 · 线程总耗时 ${duration}`;
+  return th.status === "ACTIVE" ? `已耗时 ${duration}` : `耗时 ${duration}`;
+}
+
+function getDelegateResultAction(th: ChatThread): string {
+  if (th.kind !== "DELEGATE") return "";
+  const hasMsgResult = messages.value.some(
+    (m) => m.thread_id === th.thread_id && (m.msg_type === "RESULT" || m.msg_type === "CONCLUSION")
+  );
+  if (th.status === "DONE") {
+    const hasSummary = typeof th.summary_md === "string" && !!th.summary_md.trim();
+    return hasSummary || hasMsgResult ? "查看结果" : "";
+  }
+  // 进行中或已取消时不把历史轮次结果标为本轮结果，仅在确有旧 RESULT 时提供历史入口。
+  return hasMsgResult ? "历史结果" : "";
+}
+
+function openThread(tid: string) {
+  selectedThreadId.value = tid;
+  scrollToBottom();
+}
 
 function formatTime(iso: string): string {
   if (!iso) return "";
@@ -276,6 +398,7 @@ async function loadState(autoScroll = false) {
     joinGuides.value = data.join_guides;
     threads.value = data.threads;
     messages.value = data.messages;
+    nowTs.value = Date.now();
     if (autoScroll || (data.messages[data.messages.length - 1]?.seq ?? 0) > prevSeq) {
       await scrollToBottom();
     }
@@ -383,8 +506,9 @@ watch(
 onMounted(async () => {
   await loadChannels();
   await loadState(true);
-  // 定时刷新成员心跳秒数（即使没有新消息也能及时变黄提示超时）
+  // 定时刷新成员心跳秒数与进行中委派耗时（即使没有新消息也能及时更新）
   pollTimer = window.setInterval(() => {
+    nowTs.value = Date.now();
     loadChannels();
     loadState(false);
   }, 15000);
@@ -537,25 +661,40 @@ onUnmounted(() => {
             @click="selectedThreadId = selectedThreadId === th.thread_id ? null : th.thread_id"
           >
             <div class="row" style="justify-content: space-between; gap: 4px">
-              <span class="badge" :class="th.status === 'ACTIVE' ? 'warn' : th.status === 'DONE' ? 'ok' : ''">
-                {{ kindLabel[th.kind] || th.kind }} · {{ th.status === "ACTIVE" ? (phaseLabel[th.phase] || th.phase) : (th.status === "DONE" ? "已完成" : "已结束") }}
+              <span class="badge" :class="getThreadBadge(th).cls">
+                {{ getThreadBadge(th).text }}
               </span>
-              <button
-                v-if="th.status === 'ACTIVE'"
-                class="btn"
-                style="padding: 1px 6px; font-size: 11px; color: var(--danger)"
-                @click.stop="cancelThread(th.thread_id)"
-              >
-                结束
-              </button>
+              <div class="row" style="gap: 4px">
+                <button
+                  v-if="getDelegateResultAction(th)"
+                  class="btn"
+                  style="padding: 1px 6px; font-size: 11px"
+                  @click.stop="openThread(th.thread_id)"
+                >
+                  {{ getDelegateResultAction(th) }}
+                </button>
+                <button
+                  v-if="th.status === 'ACTIVE'"
+                  class="btn"
+                  style="padding: 1px 6px; font-size: 11px; color: var(--danger)"
+                  @click.stop="cancelThread(th.thread_id)"
+                >
+                  结束
+                </button>
+              </div>
             </div>
             <div style="font-size: 12px; margin-top: 4px">{{ th.topic }}</div>
             <div v-if="th.status === 'ACTIVE' && th.offline_pending?.length" style="color: var(--danger)">
               {{ th.offline_pending.join("/") }} 席心跳中断，请同席重连或结束任务后重新派发。
             </div>
-            <div class="muted" style="font-size: 11px; margin-top: 2px">
+            <div v-if="th.kind === 'DELEGATE'" class="muted row" style="font-size: 11px; margin-top: 2px; gap: 2px 6px">
+              <span style="white-space: nowrap">{{ formatDelegateRoute(th) }}</span>
+              <span v-if="getDelegateTaskSummary(th)" style="white-space: nowrap">｜ {{ getDelegateTaskSummary(th) }}</span>
+              <span v-if="formatDelegateElapsed(th)" style="white-space: nowrap">｜ {{ formatDelegateElapsed(th) }}</span>
+            </div>
+            <div v-else class="muted" style="font-size: 11px; margin-top: 2px">
               参与: {{ th.participants.join("/") }}
-              <span v-if="th.host_seat && th.kind !== 'QA'"> ｜ {{ th.kind === "DELEGATE" ? "委派人" : "主持" }} {{ th.host_seat }}</span>
+              <span v-if="th.host_seat && th.kind !== 'QA'"> ｜ 主持 {{ th.host_seat }}</span>
             </div>
           </div>
         </div>
@@ -581,7 +720,16 @@ onUnmounted(() => {
       </div>
 
       <div ref="listEl" class="chat-messages">
-        <div v-if="!visibleMessages.length" class="muted" style="text-align: center; padding: 48px 16px">
+        <div v-if="delegateSummaryFallback" class="msg-bubble ai conclusion" style="margin-bottom: 10px">
+          <div class="row" style="justify-content: space-between; margin-bottom: 4px">
+            <span class="badge ok">委派结果摘要</span>
+            <button class="btn" style="padding: 1px 6px; font-size: 11px" @click="copyText(delegateSummaryFallback, '委派结果')">
+              复制结果
+            </button>
+          </div>
+          <div class="md-body msg-md" v-html="renderMd(delegateSummaryFallback)"></div>
+        </div>
+        <div v-if="!visibleMessages.length && !delegateSummaryFallback" class="muted" style="text-align: center; padding: 48px 16px">
           还没有消息。让 IDE 窗口连上线后，你可以在下方直接说：<br />
           「你们审核一下 src/auth.py 代码」或「A 你作为主持人商量一个缓存方案出来」
         </div>
