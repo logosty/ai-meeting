@@ -1237,7 +1237,11 @@ class ChatRoomService:
                 redelivered = prev_exp is not None
                 self._msg_deliveries[key] = now_ts + self.message_retry_seconds
                 fd_enabled, fd_limit = self._get_free_discussion_config(conn, channel_id)
-                hint = f"公开提醒勿交卷；可 chat_send 接话，下次 chat_wait 传 ack_seq={row['seq']}。"
+                hint = (
+                    f"公开提醒勿交卷；若为任务/新要求请先 chat_send 简短确认再执行，下次 chat_wait 传 ack_seq={row['seq']}。"
+                    if row["sender_type"] == "USER" and row["msg_type"] == "CHAT"
+                    else f"公开提醒勿交卷；可 chat_send 接话，下次 chat_wait 传 ack_seq={row['seq']}。"
+                )
                 payload: dict[str, Any] = {
                     "ok": True,
                     "action": "MESSAGE",
