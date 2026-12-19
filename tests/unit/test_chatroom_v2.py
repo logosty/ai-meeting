@@ -514,6 +514,11 @@ async def test_join_channel_auto_assigns_seats_atomically(tmp_path: Path) -> Non
     assert first["seat"] == "A"
     assert second["seat"] == "B"
 
+    st = svc.get_channel_state(channel_id="103")
+    assert "不传 seat" in st["default_join_prompt"]
+    assert "侧重" not in st["default_join_prompt"]
+    assert "A 席" not in st["default_join_prompt"]
+
     # A 席离开后，下次自动分配应补回 A 席；再下次顺延到 C 席
     await svc.leave_channel(channel_id="103", binding=first["binding"])
     refill = await svc.join_channel(channel_id="103")

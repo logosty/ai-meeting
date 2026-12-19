@@ -566,14 +566,26 @@ class ChatRoomService:
         )
 
     def _build_join_prompt(
-        self, channel_id: str, channel_name: str, seat: str, display_name: str, role_hint: str
+        self,
+        channel_id: str,
+        channel_name: str,
+        seat: str = "",
+        display_name: str = "",
+        role_hint: str = "",
     ) -> str:
         prefix = self._format_topic_prefix(channel_id, channel_name)
+        norm_seat = (seat or "").strip().upper()
         role_txt = f"，侧重：{role_hint}" if role_hint else ""
+        if norm_seat:
+            target_txt = f"上线 AI Meeting 常驻聊天室 {norm_seat} 席（channel_id={channel_id}{role_txt}）。"
+            seat_arg_txt = "display_name 填你的软件/客户端名称，若我附带了别名或备注请拼成「<软件名>-<别名>」"
+        else:
+            target_txt = f"上线 AI Meeting 常驻聊天室（channel_id={channel_id}{role_txt}）。"
+            seat_arg_txt = "不传 seat，由服务端按 A→Z 顺延分配空席；display_name 填你的软件/客户端名称，若我附带了别名或备注请拼成「<软件名>-<别名>」"
         return (
             f"{prefix}"
-            f"上线 AI Meeting 常驻聊天室 {seat} 席（channel_id={channel_id}{role_txt}）。"
-            "直接调用原生 MCP 工具 chat_join（display_name 填你的软件/客户端名称，若我附带了别名或备注请拼成「<软件名>-<别名>」）"
+            f"{target_txt}"
+            f"直接调用原生 MCP 工具 chat_join（{seat_arg_txt}）"
             "并循环调用 chat_wait 保持心跳（提交后立即回 chat_wait，勿退出）；"
             "上线阶段勿搜/读 ai-meeting 协调服务本身源码或探测其端口，若当前没有 chat_join 工具请立刻停下提醒我刷新 MCP。"
             "接到聊天室派发的业务/审查任务后可正常读取目标业务代码。"
@@ -1752,6 +1764,7 @@ class ChatRoomService:
                 "channel": dict(ch),
                 "members": members,
                 "seat_tags": seat_tags,
+                "default_join_prompt": self._build_join_prompt(channel_id, ch["name"]),
                 "join_guides": join_guides,
                 "threads": threads,
                 "messages": messages,

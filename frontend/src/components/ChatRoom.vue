@@ -86,6 +86,7 @@ const newChannelTopic = ref("");
 const creatingChannel = ref(false);
 
 const members = ref<ChatMember[]>([]);
+const defaultJoinPrompt = ref("");
 const joinGuides = ref<JoinGuide[]>([]);
 const threads = ref<ChatThread[]>([]);
 const messages = ref<ChatMessage[]>([]);
@@ -743,6 +744,7 @@ async function loadState(autoScroll = false) {
       channel: { channel_id: string; name: string };
       config?: { max_wait_seconds?: number };
       members: ChatMember[];
+      default_join_prompt?: string;
       join_guides: JoinGuide[];
       seat_tags?: Record<string, string[]>;
       threads: ChatThread[];
@@ -756,6 +758,7 @@ async function loadState(autoScroll = false) {
     maxWaitSeconds.value = typeof mw === "number" && Number.isFinite(mw) && mw > 0 ? mw : null;
     supportsFreeChat.value = data.supports_free_chat === true;
     members.value = data.members;
+    defaultJoinPrompt.value = data.default_join_prompt || "";
     joinGuides.value = data.join_guides;
     if (data.seat_tags && typeof data.seat_tags === "object") {
       const prefix = `${channel}:`;
@@ -1013,8 +1016,23 @@ onUnmounted(() => {
           </div>
         </div>
 
+        <div v-if="defaultJoinPrompt" class="guide-item" style="margin-bottom: 8px; border: 1px solid var(--border)">
+          <div class="row" style="justify-content: space-between; gap: 4px">
+            <span style="font-size: 12px"><strong>通用上线指令</strong></span>
+            <button
+              class="btn primary"
+              style="padding: 2px 8px; font-size: 11px"
+              data-testid="copy-default-join-btn"
+              @click="copyText(defaultJoinPrompt, '通用上线指令')"
+            >
+              复制默认指令
+            </button>
+          </div>
+          <div class="muted" style="font-size: 11px; margin-top: 2px">不指定席位与侧重，服务端按 A→Z 顺延分配空席</div>
+        </div>
+
         <div v-if="members.length === 0" class="muted" style="font-size: 12px; margin-bottom: 8px">
-          还没有 AI 上线。点击上方「上线指令」，把话术粘贴到各 IDE 聊天窗口即可长期保持心跳待命。
+          还没有 AI 上线。复制上方「默认指令」（或展开指定席位「上线指令」），粘贴到各 IDE 聊天窗口即可长期保持心跳待命。
         </div>
 
         <div v-for="m in members" :key="m.member_id" class="seat-card" :class="{ stale: !isSeatDispatchable(m) }">
