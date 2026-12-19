@@ -51,6 +51,7 @@ interface ChatThread {
   created_at: string;
   closed_at: string | null;
   tasks: ThreadTask[];
+  offline_pending?: string[];
 }
 
 interface ChatMessage {
@@ -245,16 +246,23 @@ function confirmDeleteChannel(ch: ChatChannel) {
   );
 }
 
+const followupBlocked = computed(() => !!selectedThreadId.value &&
+  threads.value.find((th) => th.thread_id === selectedThreadId.value)?.status !== "DONE");
+
+let stateRequest = 0;
 async function loadState(autoScroll = false) {
+  const request = ++stateRequest;
+  const channel = channelId.value;
   try {
-    const prevLen = messages.value.length;
+    const prevSeq = messages.value[messages.value.length - 1]?.seq ?? 0;
     const data = await props.api<{
       channel: { channel_id: string; name: string };
       members: ChatMember[];
       join_guides: JoinGuide[];
       threads: ChatThread[];
       messages: ChatMessage[];
-    }>(`/api/v1/chat/channels/${encodeURIComponent(channelId.value)}/state?after_seq=0&limit=250`);
+    }>(`/api/v1/chat/channels/${encodeURIComponent(channel)}/state?after_seq=-1&limit=250`);
+    if (request !== stateRequest || channel !== channelId.value) return;
     if (data.channel?.name) {
       currentChannelName.value = data.channel.name;
     }
@@ -262,17 +270,19 @@ async function loadState(autoScroll = false) {
     joinGuides.value = data.join_guides;
     threads.value = data.threads;
     messages.value = data.messages;
-    if (autoScroll || data.messages.length > prevLen) {
+    if (autoScroll || (data.messages[data.messages.length - 1]?.seq ?? 0) > prevSeq) {
       await scrollToBottom();
     }
   } catch (e: any) {
-    errorMsg.value = e.message || "加载聊天室状态失败";
+    if (request === stateRequest && channel === channelId.value) {
+      errorMsg.value = e.message || "加载聊天室状态失败";
+    }
   }
 }
 
 async function sendMessage() {
   const txt = inputText.value.trim();
-  if (!txt || sending.value) return;
+  if (!txt || sending.value || followupBlocked.value) return;
   errorMsg.value = "";
   sending.value = true;
   try {
@@ -332,6 +342,14 @@ async function removeMember(mid: string) {
   }
 }
 
+function onNewChannelKeydown(e: KeyboardEvent) {
+  if (e.isComposing) return;
+  if (e.key === "Enter" && e.altKey) {
+    e.preventDefault();
+    createChannel();
+  }
+}
+
 function onInputKeydown(e: KeyboardEvent) {
   if (e.isComposing) return;
   if (e.key === "Enter" && e.altKey) {
@@ -384,9 +402,9 @@ onUnmounted(() => {
           <input
             v-model="newChannelTopic"
             data-testid="new-channel-topic-input"
-            placeholder="可选主题（留空则自动命名为聊天室 编号）"
+            placeholder="主题（可选，Alt+Enter 创建）"
             style="flex: 1; padding: 5px 8px; font-size: 12px"
-            @keyup.enter="createChannel"
+            @keydown="onNewChannelKeydown"
           />
           <button
             class="btn primary"
@@ -477,7 +495,7 @@ onUnmounted(() => {
                 复制上线指令
               </button>
             </div>
-            <div class="muted" style="font-size: 11px">{{ g.role_hint }}</div>
+            <div class="muted" style="font-size: 11px; margin-top: 2px">{{ g.role_hint }}</div>
           </div>
         </div>
       </div>
@@ -518,6 +536,9 @@ onUnmounted(() => {
               </button>
             </div>
             <div style="font-size: 12px; margin-top: 4px">{{ th.topic }}</div>
+            <div v-if="th.status === 'ACTIVE' && th.offline_pending?.length" style="color: var(--danger)">
+              {{ th.offline_pending.join("/") }} 席心跳中断，请同席重连或结束任务后重新派发。
+            </div>
             <div class="muted" style="font-size: 11px; margin-top: 2px">
               参与: {{ th.participants.join("/") }}
               <span v-if="th.host_seat && th.kind !== 'QA'"> ｜ 主持: {{ th.host_seat }}</span>
@@ -537,7 +558,7 @@ onUnmounted(() => {
           <div class="muted" style="font-size: 12px">
             {{
               selectedThreadId
-                ? "当前发送消息会作为该任务的追问继续推动讨论，点左侧「回主群聊」可发起新任务。"
+                ? "仅已完成的任务可追问。点左侧「回主群聊」可发起新任务。"
                 : "你发话派活 → AI 各自独立完成并讨论收敛 → 结论发回群聊 → 自动回到待命状态。"
             }}
           </div>
@@ -633,7 +654,7 @@ onUnmounted(() => {
             style="flex: 1; resize: vertical; min-height: 46px"
             @keydown="onInputKeydown"
           ></textarea>
-          <button class="btn primary" data-testid="chat-send-btn" :disabled="sending || !inputText.trim()" @click="sendMessage" style="height: 46px; padding: 0 18px">
+          <button class="btn primary" data-testid="chat-send-btn" :disabled="sending || followupBlocked || !inputText.trim()" @click="sendMessage" style="height: 46px; padding: 0 18px">
             {{ sending ? "发送中..." : "发送" }}
           </button>
         </div>

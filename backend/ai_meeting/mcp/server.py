@@ -352,7 +352,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
 
         @mcp.tool(
             description=(
-                "在常驻聊天室或指定子任务 thread_id 中发送回复、独立审查意见、交叉评议或主持人最终结论（msg_type='CONCLUSION'）。"
+                "回复任务时请原样传回 chat_wait 的 thread_id 与 task_id，重试沿用相同参数。支持群聊回复、独立审查意见、交叉评议或主持人最终结论（msg_type='CONCLUSION'）。"
                 "提交完成后请立即继续调用 chat_wait 保持在线待命，不要退出聊天室。"
             )
         )
@@ -361,6 +361,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
             content: str,
             channel_id: str = "lobby",
             thread_id: str | None = None,
+            task_id: str | None = None,
             msg_type: str = "OPINION",
             conclusion: bool = False,
         ) -> dict[str, Any]:
@@ -370,6 +371,7 @@ def build_mcp_server(service: Any, chat_service: Any | None = None) -> MCPServer
                     binding=binding,
                     content=content,
                     thread_id=thread_id,
+                    task_id=task_id,
                     msg_type=msg_type,
                     conclusion=conclusion,
                 )

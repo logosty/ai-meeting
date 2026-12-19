@@ -19,6 +19,7 @@ from ai_meeting.api.app import create_app
 from ai_meeting.application.chatroom import ChatRoomService, parse_user_intent
 from ai_meeting.clock import FakeClock
 from ai_meeting.config import AppConfig
+from ai_meeting.domain.errors import MeetingError
 from ai_meeting.storage.database import Database
 
 
@@ -98,15 +99,28 @@ async def test_chatroom_full_lifecycle_privacy_and_persistent_heartbeat(tmp_path
     await svc.submit_reply(binding=bb, thread_id=th1, content="B发现：缺少限流", msg_type="REVIEW_FINDING")
     r_reveal = await svc.submit_reply(binding=bc, thread_id=th1, content="C发现：提示语不友好", msg_type="REVIEW_FINDING")
     assert r_reveal["thread_phase"] == "DISCUSSION"
+    retry = await svc.submit_reply(
+        binding=bc, thread_id=th1, task_id=tc["task_id"], content="C发现：提示语不友好", msg_type="REVIEW_FINDING"
+    )
+    assert retry == r_reveal
+    with pytest.raises(MeetingError):
+        await svc.submit_reply(binding=bc, thread_id=th1, task_id=tc["task_id"], content="修改后重试")
+    with pytest.raises(MeetingError):
+        await svc.thread_followup(thread_id=th1, text="不能抢占当前讨论")
 
     st_pub = svc.get_channel_state()
     assert any("A保密发现" in m["content"] for m in st_pub["messages"])
 
     # 三方交叉评议
-    for b, txt in ((ba, "认同加盐和限流"), (bb, "优先修加盐"), (bc, "三项一起列清单")):
+    for b, txt in ((bb, "优先修加盐"), (bc, "三项一起列清单"), (ba, "认同加盐和限流")):
         t = await svc.wait_next(binding=b, wait_seconds=1)
         assert t["phase"] == "DISCUSSION"
-        await svc.submit_reply(binding=b, thread_id=th1, content=txt)
+        discussion = await svc.submit_reply(binding=b, thread_id=th1, task_id=t["task_id"], content=txt)
+
+    assert discussion["thread_phase"] == "SYNTHESIZING"
+    assert await svc.submit_reply(binding=ba, thread_id=th1, task_id=t["task_id"], content=txt) == discussion
+    with pytest.raises(MeetingError):
+        await svc.submit_reply(binding=bb, thread_id=th1, msg_type="CONCLUSION", content="越权总结")
 
     # 主持人 A 总结最终结论 -> 线程 DONE，但所有 AI 仍在线不退出
     syn = await svc.wait_next(binding=ba, wait_seconds=1)
@@ -168,7 +182,7 @@ async def test_chatroom_mcp_tools_end_to_end(tmp_path: Path) -> None:
             assert tk["action"] == "TASK"
             assert tk["thread_id"] == tid
 
-            sent = _parse(await sess.call_tool("chat_send", {"binding": ba, "thread_id": tid, "content": "你好！我在线待命。"}))
+            sent = _parse(await sess.call_tool("chat_send", {"binding": ba, "thread_id": tid, "task_id": tk["task_id"], "content": "你好！我在线待命。"}))
             assert sent["thread_done"] is True
 
             left = _parse(await sess.call_tool("chat_leave", {"binding": ba}))
@@ -181,7 +195,6 @@ async def test_chatroom_mcp_tools_end_to_end(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_chatroom_multi_channel_numbering_neutral_seats_and_topic_prompt(tmp_path: Path) -> None:
     """支持多开聊天室自动编号 +1、主题默认「聊天室 {编号}」、上线提示词开头体现主题且席位不绑定工具名。"""
-    from ai_meeting.domain.errors import MeetingError
 
     cfg = AppConfig(data_dir=tmp_path / "data")
     db = Database(cfg.db_path)  # type: ignore[arg-type]
@@ -219,3 +232,47 @@ async def test_chatroom_multi_channel_numbering_neutral_seats_and_topic_prompt(t
         await svc.delete_channel(channel_id="lobby")
     assert (await svc.delete_channel(channel_id="101"))["deleted"] is True
     assert all(c["channel_id"] != "101" for c in svc.list_channels())
+
+@pytest.mark.asyncio
+async def test_followup_targets_replay_and_offline_seats(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    clock = FakeClock()
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=clock)
+    a = await svc.join_channel(seat="A", display_name="Alice")
+    b = await svc.join_channel(seat="B", display_name="Bob")
+    with pytest.raises(MeetingError):
+        await svc.user_send(text="审查", mode="review", host_seat="C")
+    initial = await svc.user_send(text="审查", mode="review", target_seats=["a", " A "])
+    tid = initial["thread"]["thread_id"]
+    task = await svc.wait_next(binding=a["binding"], wait_seconds=1)
+    args = dict(binding=a["binding"], thread_id=tid, task_id=task["task_id"], msg_type="REVIEW_FINDING", content="结果")
+    with pytest.raises(MeetingError):
+        await svc.thread_followup(thread_id=tid, text="提前追问")
+    receipt = await svc.submit_reply(**args)
+    assert receipt["thread_done"]
+    await svc.thread_followup(thread_id=tid, text="补充", target_seats=[" b ", "B"])
+    assert await svc.submit_reply(**args) == receipt
+    thread = svc.get_channel_state()["threads"][0]
+    assert thread["participants"] == ["B"] and thread["host_seat"] == "B"
+    assert len(thread["tasks"]) == 1 and not thread["summary_md"]
+    await svc.remove_member(member_id=b["member_id"])
+    assert svc.get_channel_state()["threads"][0]["offline_pending"] == ["B"]
+    clock.advance(hours=1)
+    with pytest.raises(MeetingError):
+        await svc.user_send(text="不应派给过期席位", target_seats=["A"])
+
+
+@pytest.mark.asyncio
+async def test_latest_chat_page_and_read_only_status(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    before = svc.list_channels()
+    with pytest.raises(MeetingError):
+        svc.get_public_status("missing")
+    assert svc.list_channels() == before
+    member = await svc.join_channel(seat="A", display_name="Alice")
+    for i in range(251):
+        await svc.submit_reply(binding=member["binding"], content=str(i))
+    page = svc.get_channel_state(after_seq=-1, limit=250)["messages"]
+    assert [m["content"] for m in page] == [str(i) for i in range(1, 251)]
+    assert svc.get_channel_state(after_seq=page[-2]["seq"])["messages"] == page[-1:]

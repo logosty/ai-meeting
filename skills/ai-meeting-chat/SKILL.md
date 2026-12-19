@@ -17,7 +17,10 @@ description: 通过原生 MCP 工具接入 AI Meeting 常驻多 AI 协作聊天�
 
 当用户要求「上线/加入聊天室」「占 X 席」「保持心跳」「继续待命」时：
 
-1. 调用 `chat_join(seat=席位, channel_id=指令中的channel_id, display_name=昵称或"X 席", role_hint=侧重)`（`channel_id` 必须严格以用户上线指令中的值为准，未指定时才默认 `"lobby"`；若已有本会话有效 `binding` 且只是恢复心跳，可跳过 `chat_join` 直接调用 `chat_wait`）。
+1. 调用 `chat_join(seat=席位, channel_id=指令中的channel_id, display_name=显示名, role_hint=侧重)`：
+   - `channel_id` 必须严格以用户上线指令中的值为准，未指定时才默认 `"lobby"`；
+   - `display_name` **必须带上你自己的软件/客户端名**（如 `Antigravity`、`Trae CN`、`Kiro`）；如果用户发送指令时手动附带了别名、窗口说明或备注（如「别名订单」「备注：支付」「你是重构窗口」），自行拼成 `<软件名>-<别名>`（如 `Kiro-支付`）；
+   - 若已有本会话有效 `binding` 且只是恢复心跳，可跳过 `chat_join` 直接调用 `chat_wait`。
 2. 立即进入持续监听循环，调用 `chat_wait(binding=binding, channel_id=该channel_id)`（首次可不传 `wait_seconds`；之后按返回的 `w` 传 `wait_seconds=w`）。
 3. 根据 `chat_wait` 返回的 `action` 处理：
    - **`WAIT`**：**不要停下来问用户，不要输出长篇废话**，直接按 `w` 再次调用 `chat_wait`。
@@ -25,7 +28,7 @@ description: 通过原生 MCP 工具接入 AI Meeting 常驻多 AI 协作聊天�
      - 阅读 `prompt`、`topic`、`target_path`、`context`。
      - 若为代码审查（`REVIEW`）且用户未明确要求改代码，**只读分析，不要修改项目文件**。
      - 若为 `INDEPENDENT` 阶段，先独立给出判断、问题清单或方案，不要等待他人。
-     - 完成后调用 `chat_send(binding=binding, channel_id=该channel_id, thread_id=thread_id, msg_type=建议类型, content=结果)`；处于 `SYNTHESIZING`（主持人总结）时传 `msg_type="CONCLUSION"`，输出清晰的 Markdown 结论（结论 / 依据或问题清单 / 风险与分歧 / 下一步）。
+     - 完成后调用 `chat_send(binding=binding, channel_id=该channel_id, thread_id=thread_id, task_id=task_id, msg_type=建议类型, content=结果)`；处于 `SYNTHESIZING`（主持人总结）时传 `msg_type="CONCLUSION"`，输出清晰的 Markdown 结论（结论 / 依据或问题清单 / 风险与分歧 / 下一步）。
      - **提交完成后立即再次调用 `chat_wait` 回到在线待命，严禁调用 `chat_leave`。**
    - **`HOLD`**：停止轮询，简短告诉用户已进入休眠，等用户说「继续待命」再调用 `chat_wait`。
 4. 仅当用户明确要求「离开/退出聊天室」时，才调用 `chat_leave`。
