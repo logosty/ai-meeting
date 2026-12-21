@@ -13,17 +13,17 @@ def dispatch(root, op, args):
         channel = args["channel_id"]
         if not args.get("start") and not (root / "am.sock").exists():
             raise ValueError("服务已停止，请点击重新连接")
-        rooms = request(root, "channels", {})
+        rooms = request(root, "channels", {"desktop": True})
         if not any(r["channel_id"] == channel for r in rooms):
             channel = "lobby"
         target = {"channel_id": channel}
-        state = request(root, "status", target)
+        state = request(root, "status", dict(target, desktop=True))
         history = request(root, "history", dict(target, limit=100))
         # 界面仅使用席位状态，避免心跳秒数使未变化的消息列表持续重绘。
         for member in state["online_members"]:
             member.pop("idle_s", None)
         return dict(rooms=rooms, state=state, history=history)
-    if op not in {"create", "host", "tags", "discussion", "end", "post", "cancel"}:
+    if op not in {"create", "clear", "seats", "delete", "ide-tags", "host", "tags", "discussion", "end", "post", "cancel"}:
         raise ValueError("不支持的操作")
     return request(root, op, args)
 

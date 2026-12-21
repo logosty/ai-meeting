@@ -205,6 +205,9 @@ async def test_join_channel_auto_assigns_seats_atomically(tmp_path: Path) -> Non
     assert refill["seat"] == "A" and refill["display_name"] == "A席"
     assert third["seat"] == "C" and third["display_name"] == "C席"
 
+    assert svc.get_public_status("103")["seat_limit"] == 5
+    svc.set_seat_limit(channel_id="103", limit=26)
+
     # 并发无 seat 加入应分配互不冲突的连续席位
     concurrent = await asyncio.gather(
         *(svc.join_channel(channel_id="103", display_name=f"P{i}") for i in range(4))

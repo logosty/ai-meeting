@@ -343,6 +343,37 @@ class ChatRoomService:
                 result[row["seat"]] = [t for t in parsed if isinstance(t, str)]
         return result
 
+    @staticmethod
+    def _seats(conn: sqlite3.Connection, channel_id: str) -> str:
+        row = conn.execute("SELECT seat_limit FROM chat_channels WHERE channel_id = ?", (channel_id,)).fetchone()
+        if row is None:
+            raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "聊天室不存在。", http_status=404)
+        return string.ascii_uppercase[:row["seat_limit"]]
+
+    @classmethod
+    def _check_seat(cls, conn: sqlite3.Connection, channel_id: str, seat: str) -> None:
+        seats = cls._seats(conn, channel_id)
+        if len(seat) != 1 or seat not in seats:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, f"当前频道仅开放 A 至 {seats[-1]} 席。")
+
+    def set_seat_limit(self, *, channel_id: str, limit: int) -> dict[str, Any]:
+        """调整频道席位数量，不挤掉现有席位或未完成任务。"""
+        if type(limit) is not int or not 1 <= limit <= 26:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "每个频道可设置 1 至 26 席。")
+        with self.db.write() as conn:
+            if limit < len(self._seats(conn, channel_id)):
+                occupied = {row["seat"] for row in conn.execute(
+                    "SELECT seat FROM chat_members WHERE channel_id = ? AND left_at IS NULL", (channel_id,)
+                )}
+                occupied.update(self._busy_seats(conn, channel_id))
+                occupied.add(self._channel_host_seat(conn, channel_id))
+                blocked = sorted(occupied.intersection(string.ascii_uppercase[limit:]))
+                if blocked:
+                    raise MeetingError(ErrorCode.REQUEST_CONFLICT,
+                        f"{'、'.join(blocked)} 席仍有成员、任务或主持人，请先释放这些席位。")
+            conn.execute("UPDATE chat_channels SET seat_limit = ? WHERE channel_id = ?", (limit, channel_id))
+        return {"ok": True, "seat_limit": limit}
+
     async def set_seat_tags(
         self,
         *,
@@ -364,6 +395,7 @@ class ChatRoomService:
             ).fetchone()
             if ch is None:
                 raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "聊天室不存在。", http_status=404)
+            self._check_seat(conn, channel_id, norm_seat)
             if not norm_tags:
                 conn.execute(
                     "DELETE FROM chat_seat_tags WHERE channel_id = ? AND seat = ?",
@@ -406,6 +438,8 @@ class ChatRoomService:
             ).fetchone()
             if ch is None:
                 raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "聊天室不存在。", http_status=404)
+            if norm_seat:
+                self._check_seat(conn, channel_id, norm_seat)
             conn.execute(
                 "UPDATE chat_channels SET host_seat = ? WHERE channel_id = ?",
                 (norm_seat, channel_id),
@@ -416,8 +450,30 @@ class ChatRoomService:
             "host_seat": norm_seat,
         }
 
-    def _load_ide_default_tags_map(self, conn: sqlite3.Connection) -> dict[str, list[str]]:
-        rows = conn.execute("SELECT ide_key, tags_json FROM chat_ide_default_tags").fetchall()
+    async def set_ide_default_tags(self, *, ide_name: str, tags: list[str]) -> dict[str, Any]:
+        """设置或清空指定 IDE 的全局默认标签。"""
+        ide_key, clean_name = normalize_ide_name(ide_name)
+        norm_tags = normalize_seat_tags(tags)
+        now = self.clock.now().isoformat()
+        with self.db.write() as conn:
+            if not norm_tags:
+                conn.execute("DELETE FROM chat_ide_default_tags WHERE ide_key = ?", (ide_key,))
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO chat_ide_default_tags(ide_key, ide_name, tags_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(ide_key) DO UPDATE SET
+                        ide_name = excluded.ide_name,
+                        tags_json = excluded.tags_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (ide_key, clean_name, json.dumps(norm_tags, ensure_ascii=False), now),
+                )
+        return {"ok": True, "ide_name": clean_name, "tags": norm_tags}
+
+    def _load_ide_defaults(self, conn: sqlite3.Connection) -> dict[str, list[str]]:
+        rows = conn.execute("SELECT ide_name, tags_json FROM chat_ide_default_tags ORDER BY ide_key").fetchall()
         result: dict[str, list[str]] = {}
         for row in rows:
             try:
@@ -425,7 +481,7 @@ class ChatRoomService:
             except json.JSONDecodeError:
                 parsed = []
             if isinstance(parsed, list):
-                result[row["ide_key"]] = [t for t in parsed if isinstance(t, str)]
+                result[row["ide_name"]] = [t for t in parsed if isinstance(t, str)]
         return result
 
     def _get_free_discussion_config(self, conn: sqlite3.Connection, channel_id: str) -> tuple[bool, int]:
@@ -575,6 +631,8 @@ class ChatRoomService:
             "SELECT channel_id FROM chat_channels WHERE channel_id = ?", (channel_id,)
         ).fetchone()
         if exists is None:
+            if conn.execute("SELECT 1 FROM chat_retired_channels WHERE channel_id = ?", (channel_id,)).fetchone():
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "频道已删除，请使用新的邀请。", http_status=404)
             conn.execute(
                 """INSERT INTO chat_channels(
                        channel_id, name, description, created_at, free_discussion_limit
@@ -592,7 +650,7 @@ class ChatRoomService:
         with self.db.write() as conn:
             self._ensure_channel_in_tx(conn, DEFAULT_CHANNEL_ID, DEFAULT_CHANNEL_NAME)
 
-    def list_channels(self) -> list[dict[str, Any]]:
+    def list_channels(self, *, desktop: bool = False) -> list[dict[str, Any]]:
         self.ensure_default_channel()
         with self.db.read() as conn:
             rows = conn.execute(
@@ -623,7 +681,8 @@ class ChatRoomService:
                         "created_at": r["created_at"],
                         "free_discussion": bool(r["free_discussion"]),
                         "free_discussion_limit": fd_limit,
-                        "active_members": int(mcnt),
+                        "active_members": len(self._online_members(conn, cid)) if desktop else int(mcnt),
+                        **({"latest_seq": self._next_seq(conn, cid) - 1} if desktop else {}),
                         "active_threads": int(tcnt),
                     }
                 )
@@ -754,9 +813,48 @@ class ChatRoomService:
             raise MeetingError(ErrorCode.INVALID_PAYLOAD, reason, http_status=400)
         return targets
 
+    def clear_channel(self, *, channel_id: str, through: int) -> dict[str, Any]:
+        """仅更新公开消息的显示起点，传零恢复历史，不修改投递确认和任务。"""
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT cleared_before_seq FROM chat_channels WHERE channel_id = ?", (channel_id,)
+            ).fetchone()
+            if row is None:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "频道不存在。", http_status=404)
+            if type(through) is not int or through < 0 or through >= self._next_seq(conn, channel_id):
+                raise MeetingError(ErrorCode.INVALID_PAYLOAD, "清屏位置无效，请刷新频道。")
+            cursor = max(row["cleared_before_seq"], through) if through else 0
+            conn.execute("UPDATE chat_channels SET cleared_before_seq = ? WHERE channel_id = ?", (cursor, channel_id))
+        return {"ok": True, "cleared_before_seq": cursor}
+
+    async def delete_channel(self, *, channel_id: str, created_at: str, latest_seq: int) -> dict[str, Any]:
+        """删除指定的空闲频道及其关联记录。"""
+        if channel_id == DEFAULT_CHANNEL_ID:
+            raise MeetingError(ErrorCode.FORBIDDEN, "主聊天室不能删除。", http_status=409)
+        with self.db.write() as conn:
+            # 撤销期内若换了同号频道、出现新消息或有人入席，不能沿用旧的删除意图。
+            channel = conn.execute(
+                "SELECT created_at FROM chat_channels WHERE channel_id = ?", (channel_id,)
+            ).fetchone()
+            if channel is None or channel["created_at"] != created_at or self._next_seq(conn, channel_id) - 1 != latest_seq:
+                raise MeetingError(ErrorCode.REQUEST_CONFLICT, "频道已变化，已取消删除。", http_status=409)
+            if self._online_members(conn, channel_id) or conn.execute(
+                "SELECT 1 FROM chat_threads WHERE channel_id = ? AND status = 'ACTIVE' LIMIT 1", (channel_id,)
+            ).fetchone():
+                raise MeetingError(ErrorCode.REQUEST_CONFLICT, "频道仍有在线成员或任务，暂时不能删除。", http_status=409)
+            conn.execute("INSERT INTO chat_retired_channels(channel_id) VALUES (?)", (channel_id,))
+            conn.execute("DELETE FROM chat_channels WHERE channel_id = ?", (channel_id,))
+
+        self._release_task_leases([key for key, lease in self._task_leases.items() if lease.channel_id == channel_id])
+        for cache in (self._msg_deliveries, self._pending_floor):
+            for key in [k for k in cache if k[0] == channel_id]:
+                del cache[key]
+        await self._after_commit(channel_id)
+        return {"ok": True, "channel_id": channel_id}
+
     def _next_channel_number(self, conn: sqlite3.Connection) -> str:
         """分配递增数字聊天室编号（从 101 开始递增）。"""
-        rows = conn.execute("SELECT channel_id FROM chat_channels").fetchall()
+        rows = conn.execute("SELECT channel_id FROM chat_channels UNION ALL SELECT channel_id FROM chat_retired_channels").fetchall()
         nums = [int(r["channel_id"]) for r in rows if str(r["channel_id"]).isdigit()]
         return str((max(nums) + 1) if nums else 101)
 
@@ -815,12 +913,13 @@ class ChatRoomService:
                 (channel_id, channel_id),
             ).fetchall()
         }
-        for seat in string.ascii_uppercase:
+        seats = ChatRoomService._seats(conn, channel_id)
+        for seat in seats:
             if seat not in occupied:
                 return seat
         raise MeetingError(
             ErrorCode.REQUEST_CONFLICT,
-            "当前聊天室 A-Z 席位已全部占满或已移除，请重新邀请已移除席位或移除离线成员。",
+            f"当前频道的 {len(seats)} 个席位已满，请增加席位或等待成员离席。",
             http_status=409,
         )
 
@@ -852,6 +951,7 @@ class ChatRoomService:
                     http_status=400,
                 )
             if requested_seat:
+                self._check_seat(conn, channel_id, requested_seat)
                 removed = conn.execute(
                     "SELECT status, invite_token_hash FROM chat_removed_seats WHERE channel_id = ? AND seat = ?",
                     (channel_id, requested_seat),
@@ -939,7 +1039,8 @@ class ChatRoomService:
                 created_at=now,
             )
             seat_tags = self._load_seat_tags(conn, channel_id)
-            ide_tags_map = self._load_ide_default_tags_map(conn)
+            ide_defaults = self._load_ide_defaults(conn)
+            ide_tags_map = {name.lower(): tags for name, tags in ide_defaults.items()}
             host_seat = self._channel_host_seat(conn, channel_id)
             online = [
                 {
@@ -2348,7 +2449,7 @@ class ChatRoomService:
         now = self.clock.now()
         with self.db.read() as conn:
             ch = conn.execute(
-                "SELECT channel_id, name, description, created_at, free_discussion, free_discussion_limit, host_seat, cleared_before_seq FROM chat_channels WHERE channel_id = ?",
+                "SELECT channel_id, name, description, created_at, free_discussion, free_discussion_limit, host_seat, seat_limit, cleared_before_seq FROM chat_channels WHERE channel_id = ?",
                 (channel_id,),
             ).fetchone()
             if ch is None:
@@ -2360,20 +2461,20 @@ class ChatRoomService:
             ).fetchall()
             busy_seats = self._busy_seats(conn, channel_id)
             seat_tags = self._load_seat_tags(conn, channel_id)
-            ide_tags_map = self._load_ide_default_tags_map(conn)
+            ide_defaults = self._load_ide_defaults(conn)
+            ide_tags_map = {name.lower(): tags for name, tags in ide_defaults.items()}
             members = []
             for m in member_rows:
                 status, idle_s = self._compute_online_status(m, m["seat"] in busy_seats, now)
-                effective_tags, _ = merge_effective_tags(
-                    seat_tags.get(m["seat"], []),
-                    match_ide_default_tags(m["display_name"], ide_tags_map),
-                )
+                defaults = match_ide_default_tags(m["display_name"], ide_tags_map)
+                effective_tags, _ = merge_effective_tags(seat_tags.get(m["seat"], []), defaults)
                 members.append(
                     {
                         "seat": m["seat"],
                         "display_name": m["display_name"],
                         "is_host": m["seat"].strip().upper() == host_seat,
                         "tags": effective_tags,
+                        "defaults": defaults,
                         "online_status": status,
                         "idle_seconds": idle_s,
                     }
@@ -2384,14 +2485,15 @@ class ChatRoomService:
                 (channel_id,),
             ).fetchall()
             return {
-                "channel": {"host_seat": host_seat},
+                "channel": {"host_seat": host_seat, "seat_limit": ch["seat_limit"]},
                 "free_discussion": bool(ch["free_discussion"]),
                 "seat_tags": seat_tags,
+                "ide_defaults": ide_defaults,
                 "members": members,
                 "threads": threads,
             }
 
-    def get_public_status(self, channel_id: str = DEFAULT_CHANNEL_ID) -> dict[str, Any]:
+    def get_public_status(self, channel_id: str = DEFAULT_CHANNEL_ID, *, desktop: bool = False) -> dict[str, Any]:
         """供 am status 使用的紧凑在线状态视图。"""
         st = self.get_channel_state(channel_id=channel_id)
         host_seat = st["channel"].get("host_seat", "")
@@ -2403,6 +2505,9 @@ class ChatRoomService:
             "channel_id": channel_id,
             "host_seat": host_seat,
             "host_online": host_online,
+            "seat_limit": st["channel"]["seat_limit"],
+            # 仅管理窗口需要配置来源，避免增加 AI 的状态查询开销。
+            **({"seat_tags": st["seat_tags"], "ide_defaults": st["ide_defaults"]} if desktop else {}),
             "free_discussion": bool(st["free_discussion"]),
             "online_members": [
                 {
@@ -2412,6 +2517,7 @@ class ChatRoomService:
                     "idle_s": m["idle_seconds"],
                     "is_host": m["is_host"],
                     "tags": m["tags"],
+                    **({"defaults": m["defaults"]} if desktop else {}),
                 }
                 for m in st["members"]
             ],

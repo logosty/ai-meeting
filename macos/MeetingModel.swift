@@ -3,14 +3,16 @@ import SwiftUI
 
 struct Room: Decodable, Equatable, Identifiable {
     let channel_id, name: String
-    let active_threads: Int
+    let active_threads, active_members: Int
+    let created_at: String
+    let latest_seq: Int?
     var id: String { channel_id }
 }
 
 struct Member: Decodable, Equatable, Identifiable {
     let seat, display_name, status: String
     let is_host: Bool
-    let tags: [String]
+    let tags, defaults: [String]
     var id: String { seat }
     var active: Bool { status != "STALE" }
 }
@@ -40,14 +42,16 @@ struct Message: Decodable, Equatable, Identifiable {
 
 struct Snapshot: Decodable, Equatable {
     struct Status: Decodable, Equatable {
-        let channel_id: String
+        let channel_id, host_seat: String
+        let seat_limit: Int
+        let seat_tags, ide_defaults: [String:[String]]
         let online_members: [Member]
         let active_threads: [Job]
         let free_discussion: Bool
     }
     struct History: Decodable, Equatable {
         let messages: [Message]
-        let free_discussion_limit, free_discussion_used: Int
+        let free_discussion_limit, free_discussion_used, cleared_before_seq: Int
     }
     let rooms: [Room]
     let state: Status
@@ -125,7 +129,7 @@ actor Client {
 }
 
 enum Panel: Identifiable {
-    case create, preferences, invite, tags(Member)
+    case create, preferences, defaults, tags(String)
     var id: String { String(describing: self) }
 }
 
@@ -172,14 +176,38 @@ struct Draft {
     @Published var notice: String?
     @Published var search = ""
     @Published var rooms: [Room] = []
+    @Published private(set) var countdown: [String:Int] = [:]
+    private var deletions: [String:Task<Void,Never>] = [:]
     var title: String { rooms.first { $0.id == room }?.name ?? "主聊天室" }
     var members: [Member] { snapshot?.state.online_members ?? [] }
     var online: [Member] { members.filter(\.active) }
     var jobs: [Job] { snapshot?.state.active_threads ?? [] }
     var messages: [Message] { snapshot?.history.messages ?? [] }
     var connected: Bool { snapshot != nil && connectionError == nil }
-    var invitation: String {
-        "请使用 ai-meeting-chat 技能加入 AI Meeting 频道 \(room)，以你的 IDE 名称入席，随后在同一频道持续待命。"
+    var host: String { snapshot?.state.host_seat ?? "" }
+    var hostName: String {
+        guard !host.isEmpty else { return "未指定" }
+        guard let member = members.first(where: { $0.seat == host }) else { return "\(host) 席 · 待入席" }
+        return "\(host) · \(member.display_name)" + (member.active ? "" : "（离线）")
+    }
+    var seatTags: [String:[String]] { snapshot?.state.seat_tags ?? [:] }
+    var defaults: [String:[String]] { snapshot?.state.ide_defaults ?? [:] }
+    var capacity: Int { snapshot?.state.seat_limit ?? 5 }
+    var cleared: Bool { (snapshot?.history.cleared_before_seq ?? 0) > 0 }
+    var vacant: [String] { seats.prefix(capacity).filter { seat in !members.contains { $0.seat == seat } } }
+
+    func clearScreen(restore: Bool = false) {
+        guard let seq = restore ? 0 : messages.last?.seq else { return }
+        perform("clear", ["through":seq]) { _ in
+            self.search = ""
+            self.toast(restore ? "已恢复频道历史" : "已清屏，历史消息仍保留")
+        }
+    }
+
+    func invite(_ seat: String = "") {
+        let target = seat.isEmpty ? "自动分配席位" : "指定 \(seat) 席"
+        copy("请使用 ai-meeting-chat 技能加入 AI Meeting 频道 \(room)，\(target)，以你的 IDE 名称入席，随后在同一频道持续待命。",
+             (seat.isEmpty ? "" : "\(seat) 席") + "邀请指令已复制，粘贴到 IDE 对话中即可")
     }
 
     func copy(_ text: String, _ note: String = "已复制") {
@@ -196,8 +224,49 @@ struct Draft {
         }
     }
 
+    func undoDelete(_ id: String) {
+        deletions.removeValue(forKey:id)?.cancel()
+        countdown[id] = nil
+    }
+
+    func delete(_ target: Room) {
+        guard connected, !busy, target.id != "lobby", countdown[target.id] == nil,
+              let seq = target.latest_seq else { return }
+        guard target.active_members == 0 && target.active_threads == 0 else {
+            toast("请先让成员离席并结束任务，再删除频道")
+            return
+        }
+        if room == target.id { select("lobby") }
+        let id = target.id
+        countdown[id] = 10
+        deletions[id] = Task {
+            for seconds in (0..<10).reversed() {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                countdown[id] = seconds
+            }
+            defer {
+                countdown[id] = nil
+                deletions[id] = nil
+            }
+            do {
+                // 始终使用点击时的频道和消息版本，切换频道不改变删除目标。
+                let args: [String:Any] = ["channel_id":id, "created_at":target.created_at, "latest_seq":seq]
+                let request = try JSONSerialization.data(withJSONObject:["delete",args])
+                _ = try await client.call(request, as:Receipt.self)
+                drafts[id] = nil
+                rooms.removeAll { $0.id == id && $0.created_at == target.created_at }
+                toast("已删除频道 #\(id)")
+            } catch {
+                self.error = "频道 #\(id) · \(error.localizedDescription)"
+            }
+            await refresh(start:true)
+        }
+    }
+
     func select(_ value: String) {
-        guard room != value, !busy else { return }
+        guard room != value, !busy, countdown[value] == nil else { return }
         drafts[room] = draft
         room = value
         draft = drafts[value] ?? Draft()
@@ -232,7 +301,7 @@ struct Draft {
         guard !busy else { return }
         busy = true
         var args = params
-        if op != "create" && op != "cancel" { args["channel_id"] = room }
+        if !["create", "cancel", "ide-tags"].contains(op) { args["channel_id"] = room }
         Task {
             do {
                 let data = try JSONSerialization.data(withJSONObject: [op, args])

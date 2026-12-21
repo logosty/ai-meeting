@@ -187,10 +187,10 @@ async def test_seat_tags_include_unjoined_seat_and_pending_floor(tmp_path: Path)
     jb = await svc.join_channel(seat="B", channel_id="c1")
     ba, bb = ja["binding"], jb["binding"]
 
-    # 未上线席位 Z 预打标，应在 get_channel_state()["seat_tags"] 完整返回
-    await svc.set_seat_tags(channel_id="c1", seat="Z", tags=["辅助执行", "额度近乎无限"])
+    # 未上线席位 E 预打标，应在 get_channel_state()["seat_tags"] 完整返回
+    await svc.set_seat_tags(channel_id="c1", seat="E", tags=["辅助执行", "额度近乎无限"])
     st = svc.get_channel_state(channel_id="c1")
-    assert st["seat_tags"]["Z"] == ["辅助执行", "额度近乎无限"]
+    assert st["seat_tags"]["E"] == ["辅助执行", "额度近乎无限"]
 
     # 已确认消息后 _pending_floor 推进至频道 max_seq，避免后续每次扫描历史消息
     m1 = await svc.contact_seat(binding=ba, to_seat="B", content="已确认1", channel_id="c1")

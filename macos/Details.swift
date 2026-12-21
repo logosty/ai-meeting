@@ -5,14 +5,12 @@ struct Details: View {
     @State private var cancelling: Job?
     var body: some View {
         ScrollView {
-            VStack(alignment:.leading, spacing:18) {
+            VStack(alignment:.leading, spacing:13) {
                 HStack {
                     Text("频道详情").font(.system(size:16,weight:.semibold))
                     Spacer()
-                    Button { Task { await m.refresh(start:true) } } label: {
-                        Image(systemName:"arrow.clockwise").foregroundColor(.secondary)
-                    }.buttonStyle(.plain).help("刷新")
                 }.frame(height:30)
+                HostSelector()
                 Divider()
                 HStack {
                     Label("自由讨论",systemImage:"bubble.left.and.bubble.right").font(.system(size:13,weight:.medium))
@@ -22,55 +20,20 @@ struct Details: View {
                         .controlSize(.small).disabled(m.busy || !m.connected)
                 }.help("开启后 AI 可以互相接话，每轮有消息上限")
                 if let data = m.snapshot, data.state.free_discussion {
-                    HStack {
-                        Text("本轮广播 \(data.history.free_discussion_used) / \(data.history.free_discussion_limit)").font(.caption).foregroundColor(.secondary)
-                        Spacer()
-                        Menu("上限") {
-                            ForEach([10,30,60,100,200],id:\.self) { n in
-                                Button("\(n) 条") { m.perform("discussion",["limit":n]) }
-                            }
-                        }.fixedSize()
-                    }
-                }
-                Divider()
-                HStack {
-                    Text("成员").font(.system(size:14,weight:.semibold))
-                    Text("\(m.members.count)").foregroundColor(.secondary)
-                    Spacer()
-                    Button { m.panel = .invite } label: { Image(systemName:"person.badge.plus") }.buttonStyle(.plain).foregroundColor(ink).help("邀请成员")
-                }
-                if m.members.isEmpty {
-                    Text("暂无成员入席").font(.system(size:13)).foregroundColor(.secondary)
-                }
-                ForEach(m.members) { person in
-                    HStack(spacing:10) {
-                        Avatar(seat:person.seat)
-                        VStack(alignment:.leading,spacing:4) {
-                            HStack(spacing:4) {
-                                Text(person.display_name).fontWeight(.medium).lineLimit(1)
-                                if person.is_host { Image(systemName:"crown.fill").foregroundColor(.orange).help("主持人") }
-                            }
-                            HStack(spacing:5) {
-                                Circle().fill(person.active ? (person.status == "WORKING" ? ink : mint) : Color.gray).frame(width:6,height:6)
-                                Text(person.active ? (person.status == "WORKING" ? "执行中" : "在线") : "心跳超时").font(.caption).foregroundColor(.secondary)
-                            }
+                    HStack(spacing:6) {
+                        Text("上限").foregroundColor(.secondary)
+                        ForEach([10,30,60,100,200],id:\.self) { n in
+                            Button("\(n)") { m.perform("discussion",["limit":n]) }
+                                .buttonStyle(.plain).foregroundColor(data.history.free_discussion_limit == n ? ink : .secondary)
+                                .padding(4).background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:5))
                         }
-                        Spacer(minLength:0)
-                        Menu {
-                            Button("指定为接收人") { m.draft.target = person.seat }.disabled(!person.active)
-                            Button(person.is_host ? "取消主持" : "设为主持人") { m.perform("host",["seat":person.is_host ? "" : person.seat]) }
-                            Button("编辑席位标签…") { m.panel = .tags(person) }
-                        } label: { Image(systemName:"ellipsis").frame(width:22,height:24) }
-                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(m.busy)
-                    }.help(person.tags.joined(separator:" · "))
+                    }.font(.caption)
+                    Text("本轮广播 \(data.history.free_discussion_used) / \(data.history.free_discussion_limit)").font(.caption).foregroundColor(.secondary)
                 }
                 Divider()
                 HStack {
                     Text("进行中的任务").font(.system(size:14,weight:.semibold))
                     Text("\(m.jobs.count)").foregroundColor(.secondary)
-                }
-                if m.jobs.isEmpty {
-                    Label("暂无进行中的任务",systemImage:"checkmark.circle").font(.system(size:12)).foregroundColor(.secondary)
                 }
                 ForEach(m.jobs) { job in
                     VStack(alignment:.leading,spacing:9) {
@@ -78,14 +41,16 @@ struct Details: View {
                             Text(Mode(rawValue:job.kind.lowercased())?.title ?? "委派").font(.caption).foregroundColor(ink)
                             Text(job.stage).font(.caption).foregroundColor(.secondary)
                             Spacer()
-                            Menu {
-                                Button("复制任务内容") { m.copy(job.topic) }
-                                Button("取消任务…", role:.destructive) { cancelling = job }
-                            } label: { Image(systemName:"ellipsis") }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                            Button { m.copy(job.topic) } label: { Image(systemName:"doc.on.doc") }
+                                .buttonStyle(.plain).help("复制任务内容")
+                            Button { cancelling = job } label: { Image(systemName:"xmark.circle") }
+                                .buttonStyle(.plain).help("取消任务")
                         }
                         Text(job.topic).lineLimit(5).textSelection(.enabled)
                     }.padding(11).background(ink.opacity(0.055), in: RoundedRectangle(cornerRadius:10))
                 }
+                Divider()
+                MembersSection()
             }.padding(.horizontal,18).padding(.top,28).padding(.bottom,20)
         }.background(Color.primary.opacity(0.017))
         .alert("确定取消这项任务？",isPresented:Binding(get:{cancelling != nil},set:{if !$0 { cancelling = nil }}),presenting:cancelling) { job in
@@ -102,11 +67,11 @@ struct PanelView: View {
     @State private var text = ""
     @State private var link = LocalPaths.current
     @State private var confirm = false
-    @State private var seat = ""
-    @State private var copied = false
-    private var invite: String {
-        if seat.isEmpty { return m.invitation }
-        return "请使用 ai-meeting-chat 技能加入 AI Meeting 频道 \(m.room)，指定 \(seat) 席，以 IDE 名称入席，随后在同一频道持续待命。"
+    private var width: CGFloat {
+        switch panel {
+        case .tags, .defaults: return 560
+        default: return 440
+        }
     }
     var body: some View {
         VStack(alignment:.leading,spacing:18) {
@@ -116,28 +81,10 @@ struct PanelView: View {
                 TextField("频道名称，例如「客户端评审」",text:$text).textFieldStyle(.roundedBorder)
                     .controlSize(.large).onSubmit { create() }
                 actions("创建频道",disabled:text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty) { create() }
-            case .tags(let person):
-                heading("编辑 \(person.seat) 席标签")
-                Text("用空格分隔，最多 6 个。留空可恢复默认标签。").foregroundColor(.secondary)
-                TextField("执行主力 能力强 额度充足",text:$text).textFieldStyle(.roundedBorder)
-                    .onAppear { text = person.tags.joined(separator:" ") }
-                actions("保存") {
-                    let tags = text.split { $0.isWhitespace || $0 == "," || $0 == "，" }.map(String.init)
-                    m.perform("tags",["seat":person.seat,"tags":tags]) { _ in dismiss() }
-                }
-            case .invite:
-                heading("邀请 AI 加入「\(m.title)」")
-                Picker("席位",selection:$seat) {
-                    Text("自动分配").tag("")
-                    ForEach(Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ").map(String.init).filter { s in !m.members.contains { $0.seat == s } },id:\.self) {
-                        Text($0 + " 席").tag($0)
-                    }
-                }.frame(width:180)
-                Text(invite).textSelection(.enabled).lineSpacing(4).padding(14).frame(maxWidth:.infinity,alignment:.leading)
-                    .background(ink.opacity(0.08),in:RoundedRectangle(cornerRadius:10))
-                Text("将指令粘贴到已安装技能的 IDE 对话中。每个窗口使用独立席位。").foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
-                actions(copied ? "已复制" : "复制邀请指令") { m.copy(invite); copied = true }
-                    .onChange(of: seat) { _ in copied = false }
+            case .tags(let seat):
+                TagEditor(seat:seat)
+            case .defaults:
+                TagEditor(seat:nil)
             case .preferences:
                 heading("设置")
                 Label("本机命令行",systemImage:"terminal").font(.headline)
@@ -161,7 +108,7 @@ struct PanelView: View {
                 }
             }
             if let error = m.error { Text(error).foregroundColor(.red) }
-        }.padding(26).frame(width:440).disabled(m.busy)
+        }.padding(26).frame(width:width).disabled(m.busy)
         .onDisappear { m.error = nil }
         .alert("替换现有 am 链接？",isPresented:$confirm) {
             Button("取消",role:.cancel) {}

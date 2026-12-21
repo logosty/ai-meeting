@@ -87,6 +87,7 @@ def parse():
     sub = parser.add_subparsers(dest="op", required=True)
     for name in ("status", "leave", "channels", "stop", "end"):
         sub.add_parser(name)
+    sub.add_parser("seats", help="设置当前频道席位数").add_argument("limit", type=int)
     join = sub.add_parser("join")
     join.add_argument("display_name")
     join.add_argument("--seat", default="")

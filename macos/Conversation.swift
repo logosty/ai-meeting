@@ -24,6 +24,8 @@ struct Timeline: View {
         Group {
             if m.snapshot == nil {
                 if m.connectionError == nil { ProgressView() } else { Text("暂时无法读取消息").foregroundColor(.secondary) }
+            } else if m.messages.isEmpty && m.cleared {
+                Label("清屏后暂无新消息",systemImage:"bubble.left").foregroundColor(.secondary)
             } else if m.messages.isEmpty {
                 welcome
             } else if visible.isEmpty {
@@ -61,11 +63,11 @@ struct Timeline: View {
             Text("邀请 AI 加入频道").font(.system(size:22, weight:.semibold))
             Text("复制邀请指令，粘贴到各个 IDE 的 AI 对话中。\n成员入席后，就能在这里聊天和分配任务。")
                 .foregroundColor(.secondary).font(.system(size:14)).lineSpacing(4).multilineTextAlignment(.center)
-            Button { m.copy(m.invitation,"邀请指令已复制，粘贴到 IDE 对话中即可") } label: {
+            Button { m.invite() } label: {
                 Label("复制邀请指令",systemImage:"doc.on.doc").font(.system(size:14, weight:.medium))
                     .foregroundColor(.white).padding(.horizontal,20).frame(height:39)
                     .background(ink, in:RoundedRectangle(cornerRadius:10))
-            }.buttonStyle(.plain).padding(.top,7)
+            }.buttonStyle(.plain).padding(.top,7).disabled(m.vacant.isEmpty)
         }.padding(20)
     }
 }
@@ -109,26 +111,48 @@ struct Composer: View {
     @EnvironmentObject var m: Meeting
     @FocusState private var typing: Bool
     var canSend: Bool { m.connected && !m.busy && !m.draft.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
+    func recipient(_ seat: String, _ title: String) -> some View {
+        Button { m.draft.target = seat } label: {
+            Text(title).font(.system(size:12,weight:.medium)).lineLimit(1).padding(.horizontal,9).frame(height:23)
+                .foregroundColor(m.draft.target == seat ? ink : .secondary)
+                .background(m.draft.target == seat ? ink.opacity(0.11) : Color.primary.opacity(0.045),in:Capsule())
+        }.buttonStyle(.plain)
+    }
     var body: some View {
         VStack(alignment:.leading, spacing:10) {
-            HStack(spacing:16) {
-                Menu {
-                    ForEach(Mode.allCases, id:\.self) { mode in
-                        Button { m.draft.mode = mode } label: { Label(mode.title,systemImage:mode.icon) }
+            HStack(spacing:3) {
+                ForEach(Mode.allCases,id:\.self) { mode in
+                    Button { m.draft.mode = mode; typing = true } label: {
+                        HStack(spacing:4) {
+                            Image(systemName:mode.icon)
+                            Text(mode.title)
+                        }.font(.system(size:13,weight:.medium)).fixedSize().padding(.horizontal,7).frame(height:29)
+                            .foregroundColor(m.draft.mode == mode ? ink : .secondary)
+                            .background(m.draft.mode == mode ? ink.opacity(0.11) : Color.clear,in:RoundedRectangle(cornerRadius:7))
+                            .contentShape(Rectangle())
                     }
-                } label: { Label(m.draft.mode.title,systemImage:m.draft.mode.icon).foregroundColor(ink) }
-                Divider().frame(height:14)
-                Menu {
-                    Button("全体在线成员") { m.draft.target = "" }
-                    ForEach(m.online) { member in
-                        Button("\(member.seat) · \(member.display_name)") { m.draft.target = member.seat }
-                    }
-                } label: {
-                    Label(m.draft.target.isEmpty ? "全体成员" : "\(m.draft.target) 席",systemImage:"at")
                 }
-                Spacer()
-                if m.draft.mode != .chat { Text("派发任务").font(.caption).foregroundColor(.secondary) }
-            }.menuStyle(.borderlessButton).fixedSize(horizontal:false,vertical:true)
+                Spacer(minLength:0)
+                Button { m.clearScreen() } label: {
+                    Label("清屏",systemImage:"eraser").fixedSize().foregroundColor(.secondary)
+                }.disabled(m.messages.isEmpty || !m.connected || m.busy).help("隐藏已显示的消息，保留任务和历史")
+            }.buttonStyle(.plain)
+            if !m.online.isEmpty || !m.draft.target.isEmpty {
+                HStack(spacing:6) {
+                    Image(systemName:"at").foregroundColor(.secondary)
+                    recipient("", "全体")
+                    ScrollView(.horizontal,showsIndicators:false) {
+                        HStack(spacing:6) {
+                            ForEach(m.online) { member in
+                                recipient(member.seat,member.seat + " · " + member.display_name)
+                            }
+                            if !m.draft.target.isEmpty && !m.online.contains(where: { $0.seat == m.draft.target }) {
+                                Text("\(m.draft.target) 席已离线").foregroundColor(.orange)
+                            }
+                        }
+                    }.frame(height:25)
+                }
+            }
             if m.draft.mode == .review {
                 TextField("审查路径（可选）",text:$m.draft.path).textFieldStyle(.roundedBorder)
             }

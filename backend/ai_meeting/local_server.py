@@ -28,8 +28,10 @@ async def serve() -> None:
         "contact": chat.contact_seat, "leave": chat.leave_channel,
         "status": chat.get_public_status, "history": chat.get_public_history,
         "post": chat.user_send, "host": chat.set_channel_host,
+        "ide-tags": chat.set_ide_default_tags,
         "tags": chat.set_seat_tags, "discussion": chat.set_free_discussion,
-        "create": chat.create_channel, "channels": chat.list_channels,
+        "clear": chat.clear_channel, "seats": chat.set_seat_limit,
+        "delete": chat.delete_channel, "create": chat.create_channel, "channels": chat.list_channels,
         "end": chat.dissolve_channel, "cancel": chat.cancel_thread,
         "blind": chat.open_blind_thread, "reveal": chat.reveal_blind_thread_by_member,
     }
