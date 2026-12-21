@@ -136,12 +136,13 @@ def test_ide_default_tags_crud_auth_and_validation(tmp_path: Path) -> None:
         )
         assert httpx.delete(f"{base_url}/api/v1/chat/ide-tags/Codex", timeout=3.0).status_code == 401
 
-        # 初始为空，且返回 tag_groups / max_tags / max_tag_length
+        # 初始预置 Kiro 默认标签，且返回 tag_groups / max_tags / max_tag_length
         r_list = httpx.get(f"{base_url}/api/v1/chat/ide-tags", headers=headers, timeout=3.0)
         assert r_list.status_code == 200
         body = r_list.json()
         assert body["ok"] is True
-        assert body["items"] == []
+        assert [item["ide_name"] for item in body["items"]] == ["Kiro"]
+        assert body["items"][0]["tags"] == ["辅助执行", "擅长常规任务", "额度充足"]
         assert body["max_tags"] == MAX_SEAT_TAGS
         assert body["max_tag_length"] == 12
         assert len(body["tag_groups"]) == 3
@@ -206,7 +207,7 @@ def test_ide_default_tags_crud_auth_and_validation(tmp_path: Path) -> None:
         )
         assert r_upd.status_code == 200
         items = httpx.get(f"{base_url}/api/v1/chat/ide-tags", headers=headers, timeout=3.0).json()["items"]
-        assert len(items) == 1
+        assert [item["ide_name"] for item in items] == ["codex", "Kiro"]
         assert items[0]["tags"] == ["能力顶尖", "额度紧张"]
 
         # 空数组 PUT 删除
@@ -219,7 +220,10 @@ def test_ide_default_tags_crud_auth_and_validation(tmp_path: Path) -> None:
             ).status_code
             == 200
         )
-        assert httpx.get(f"{base_url}/api/v1/chat/ide-tags", headers=headers, timeout=3.0).json()["items"] == []
+        assert [
+            item["ide_name"]
+            for item in httpx.get(f"{base_url}/api/v1/chat/ide-tags", headers=headers, timeout=3.0).json()["items"]
+        ] == ["Kiro"]
 
         # 再建后 DELETE 删除
         assert (
@@ -233,7 +237,10 @@ def test_ide_default_tags_crud_auth_and_validation(tmp_path: Path) -> None:
         )
         r_del = httpx.delete(f"{base_url}/api/v1/chat/ide-tags/antigravity", headers=headers, timeout=3.0)
         assert r_del.status_code == 200 and r_del.json()["deleted"] is True
-        assert httpx.get(f"{base_url}/api/v1/chat/ide-tags", headers=headers, timeout=3.0).json()["items"] == []
+        assert [
+            item["ide_name"]
+            for item in httpx.get(f"{base_url}/api/v1/chat/ide-tags", headers=headers, timeout=3.0).json()["items"]
+        ] == ["Kiro"]
 
 
 @pytest.mark.asyncio

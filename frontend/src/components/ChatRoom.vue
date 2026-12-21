@@ -9,6 +9,7 @@ interface ChatChannel {
   created_at: string;
   active_members: number;
   active_threads: number;
+  host_seat?: string;
 }
 
 interface ChatMember {
@@ -24,6 +25,7 @@ interface ChatMember {
   wakeup_prompt: string;
   protected?: boolean;
   invite_pending?: boolean;
+  is_host?: boolean;
   tags?: string[];
 }
 
@@ -85,6 +87,16 @@ interface ChatMessage {
   created_at: string;
 }
 
+interface ChatArchive {
+  archive_id: string;
+  channel_id: string;
+  up_to_seq: number;
+  first_seq: number | null;
+  last_seq: number | null;
+  message_count: number;
+  created_at: string;
+}
+
 const props = defineProps<{
   api: <T = any>(path: string, init?: RequestInit) => Promise<T>;
   copyText: (text: string, label?: string, requireCopy?: boolean) => Promise<void>;
@@ -115,13 +127,29 @@ const limitNotice = ref("");
 let limitNoticeTimer: number | null = null;
 const togglingFreeDiscussion = ref(false);
 const reinvitingSeat = ref("");
+const releasingSeat = ref("");
 const revealingThreadId = ref("");
-const inviteFallback = ref<{ seat: string; prompt: string } | null>(null);
+const inviteFallback = ref<{ seat: string; prompt: string; label?: string } | null>(null);
 const defaultJoinPrompt = ref("");
 const joinGuides = ref<JoinGuide[]>([]);
 const threads = ref<ChatThread[]>([]);
 const messages = ref<ChatMessage[]>([]);
 const selectedThreadId = ref<string | null>(null);
+const hostSeatOfChannel = ref("");
+const savingHostSeat = ref(false);
+const clearedBeforeSeq = ref(0);
+const archivesTotal = ref(0);
+const archiving = ref(false);
+const dissolving = ref(false);
+const archiveNotice = ref("");
+const showArchivesModal = ref(false);
+const archivesLoading = ref(false);
+const archiveList = ref<ChatArchive[]>([]);
+const archiveListTotal = ref(0);
+const archiveDetail = ref<(ChatArchive & { messages: ChatMessage[] }) | null>(null);
+const archiveDetailLoading = ref(false);
+let archivesRequest = 0;
+let archiveDetailRequest = 0;
 
 const inputText = ref("");
 const supportsFreeChat = ref(false);
@@ -225,6 +253,16 @@ function isWorkingHeartbeatExpired(m: ChatMember): boolean {
 function isSeatDispatchable(m: ChatMember): boolean {
   return (m.online_status === "ONLINE" || m.online_status === "WORKING") && !isWorkingHeartbeatExpired(m);
 }
+
+const hostDispatchable = computed(() => {
+  if (!hostSeatOfChannel.value) return false;
+  const hit = members.value.find((m) => m.seat.toUpperCase() === hostSeatOfChannel.value);
+  return !!hit && isSeatDispatchable(hit);
+});
+
+const hostFlowActive = computed(
+  () => hostDispatchable.value && ["qa", "discuss", "review"].includes(sendMode.value)
+);
 
 const staleBusySeats = computed(() => {
   const out = new Set<string>();
@@ -481,6 +519,8 @@ function onWindowKeydown(e: KeyboardEvent) {
       closeTagEditor();
     } else if (showCopyTagsModal.value && !copyingTags.value) {
       closeCopyTagsModal();
+    } else if (showArchivesModal.value) {
+      showArchivesModal.value = false;
     }
   }
 }
@@ -544,7 +584,7 @@ const phaseLabel: Record<string, string> = {
   QA: "等待回复",
   INDEPENDENT: "独立提交中",
   DISCUSSION: "交叉讨论中",
-  SYNTHESIZING: "主持人总结中",
+  SYNTHESIZING: "主持人分配/汇总中",
   DONE: "已完成",
 };
 
@@ -676,6 +716,149 @@ function formatTime(iso: string): string {
   return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+function formatDateTime(iso: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+async function setChannelHost(seat: string) {
+  if (savingHostSeat.value) return;
+  const channel = channelId.value;
+  savingHostSeat.value = true;
+  errorMsg.value = "";
+  try {
+    const res = await props.api<{ host_seat?: string }>(
+      `/api/v1/chat/channels/${encodeURIComponent(channel)}/host`,
+      { method: "PUT", body: JSON.stringify({ seat }) }
+    );
+    if (channel !== channelId.value) return;
+    hostSeatOfChannel.value = (res?.host_seat || "").toUpperCase();
+    await loadState(false);
+  } catch (e: any) {
+    if (channel === channelId.value) errorMsg.value = e.message || "设置主持人失败";
+  } finally {
+    if (channel === channelId.value) savingHostSeat.value = false;
+  }
+}
+
+function confirmArchiveClear() {
+  const cname = currentChannelName.value || (channelId.value === "lobby" ? "主聊天室" : `聊天室 ${channelId.value}`);
+  props.askConfirm(
+    `确认归档并清屏「${cname}」？`,
+    "将把当前聊天室已有消息归档保存并清空界面显示；在线席位、心跳与进行中任务不受影响，归档内容可在「归档记录」中查看。",
+    archiveAndClear
+  );
+}
+
+async function archiveAndClear() {
+  if (archiving.value) return;
+  const channel = channelId.value;
+  archiving.value = true;
+  errorMsg.value = "";
+  try {
+    const res = await props.api<{ archived?: number; cleared_before_seq?: number }>(
+      `/api/v1/chat/channels/${encodeURIComponent(channel)}/archive`,
+      { method: "POST" }
+    );
+    if (channel !== channelId.value) return;
+    const n = typeof res?.archived === "number" ? res.archived : 0;
+    archiveNotice.value = n > 0 ? `已归档 ${n} 条消息并清屏` : "当前没有可归档的新消息";
+    await loadState(true);
+  } catch (e: any) {
+    if (channel === channelId.value) errorMsg.value = e.message || "归档清屏失败";
+  } finally {
+    if (channel === channelId.value) archiving.value = false;
+  }
+}
+
+async function dissolveChannel() {
+  if (dissolving.value) return;
+  const channel = channelId.value;
+  dissolving.value = true;
+  errorMsg.value = "";
+  try {
+    const res = await props.api<{ notified?: string[] }>(
+      `/api/v1/chat/channels/${encodeURIComponent(channel)}/dissolve`,
+      { method: "POST", body: JSON.stringify({}) }
+    );
+    if (channel !== channelId.value) return;
+    const notified = Array.isArray(res?.notified) ? res.notified : [];
+    showLimitNotice(
+      notified.length ? `已发送解散通知，提醒 ${notified.join("、")} 席下线` : "已发送解散通知"
+    );
+    await loadState(true);
+  } catch (e: any) {
+    if (channel === channelId.value) errorMsg.value = e.message || "发送解散通知失败";
+  } finally {
+    if (channel === channelId.value) dissolving.value = false;
+  }
+}
+
+async function loadArchives(append = false) {
+  const channel = channelId.value;
+  const request = ++archivesRequest;
+  const offset = append ? archiveList.value.length : 0;
+  archivesLoading.value = true;
+  try {
+    const res = await props.api<{ archives?: ChatArchive[]; total?: number }>(
+      `/api/v1/chat/channels/${encodeURIComponent(channel)}/archives?limit=20&offset=${offset}`
+    );
+    if (request !== archivesRequest || channel !== channelId.value) return;
+    const page = Array.isArray(res?.archives) ? res.archives : [];
+    archiveList.value = append ? [...archiveList.value, ...page] : page;
+    archiveListTotal.value =
+      typeof res?.total === "number" && Number.isFinite(res.total) && res.total >= 0
+        ? Math.floor(res.total)
+        : archiveList.value.length;
+  } catch (e: any) {
+    if (request === archivesRequest && channel === channelId.value) {
+      errorMsg.value = e.message || "加载归档记录失败";
+    }
+  } finally {
+    if (request === archivesRequest) archivesLoading.value = false;
+  }
+}
+
+async function openArchiveDetail(archiveId: string) {
+  const channel = channelId.value;
+  const request = ++archiveDetailRequest;
+  archiveDetailLoading.value = true;
+  try {
+    const res = await props.api<{ archive?: ChatArchive & { messages: ChatMessage[] } }>(
+      `/api/v1/chat/archives/${encodeURIComponent(archiveId)}`
+    );
+    if (request !== archiveDetailRequest || channel !== channelId.value) return;
+    if (res?.archive && res.archive.archive_id === archiveId) {
+      archiveDetail.value = {
+        ...res.archive,
+        messages: Array.isArray(res.archive.messages) ? res.archive.messages : [],
+      };
+    }
+  } catch (e: any) {
+    if (request === archiveDetailRequest && channel === channelId.value) {
+      errorMsg.value = e.message || "加载归档内容失败";
+    }
+  } finally {
+    if (request === archiveDetailRequest) archiveDetailLoading.value = false;
+  }
+}
+
+async function openArchivesModal() {
+  const channel = channelId.value;
+  showArchivesModal.value = true;
+  archiveDetail.value = null;
+  archiveList.value = [];
+  archiveListTotal.value = 0;
+  archiveDetailRequest += 1;
+  await loadArchives(false);
+  if (channel !== channelId.value || !showArchivesModal.value) return;
+  if (archiveList.value.length) {
+    await openArchiveDetail(archiveList.value[0].archive_id);
+  }
+}
+
 function toggleTargetSeat(seat: string) {
   const idx = targetSeats.value.indexOf(seat);
   if (idx >= 0) {
@@ -738,10 +921,26 @@ async function selectChannel(cid: string) {
   }
   togglingFreeDiscussion.value = false;
   reinvitingSeat.value = "";
+  releasingSeat.value = "";
   revealingThreadId.value = "";
   inviteFallback.value = null;
   editingTagMember.value = null;
   showCopyTagsModal.value = false;
+  hostSeatOfChannel.value = "";
+  savingHostSeat.value = false;
+  clearedBeforeSeq.value = 0;
+  archivesTotal.value = 0;
+  archiving.value = false;
+  dissolving.value = false;
+  archiveNotice.value = "";
+  showArchivesModal.value = false;
+  archivesLoading.value = false;
+  archiveList.value = [];
+  archiveListTotal.value = 0;
+  archiveDetail.value = null;
+  archiveDetailLoading.value = false;
+  archivesRequest += 1;
+  archiveDetailRequest += 1;
   errorMsg.value = "";
   const url = new URL(window.location.href);
   url.searchParams.set("channel", cid);
@@ -799,7 +998,10 @@ async function loadState(autoScroll = false) {
       free_discussion?: boolean;
       free_discussion_used?: number;
       free_discussion_limit?: number;
-      channel: { channel_id: string; name: string };
+      cleared_before_seq?: number;
+      archives?: ChatArchive[];
+      archives_total?: number;
+      channel: { channel_id: string; name: string; host_seat?: string };
       config?: { max_wait_seconds?: number };
       members: ChatMember[];
       removed_seats?: RemovedSeat[];
@@ -813,6 +1015,18 @@ async function loadState(autoScroll = false) {
     if (data.channel?.name) {
       currentChannelName.value = data.channel.name;
     }
+    hostSeatOfChannel.value = (data.channel?.host_seat || "").toUpperCase();
+    clearedBeforeSeq.value =
+      typeof data.cleared_before_seq === "number" && Number.isFinite(data.cleared_before_seq)
+        ? Math.max(0, Math.floor(data.cleared_before_seq))
+        : 0;
+    const archivesTotalRaw = data.archives_total;
+    archivesTotal.value =
+      typeof archivesTotalRaw === "number" && Number.isFinite(archivesTotalRaw) && archivesTotalRaw >= 0
+        ? Math.floor(archivesTotalRaw)
+        : Array.isArray(data.archives)
+          ? data.archives.length
+          : 0;
     const mw = data.config?.max_wait_seconds;
     maxWaitSeconds.value = typeof mw === "number" && Number.isFinite(mw) && mw > 0 ? mw : null;
     supportsFreeChat.value = data.supports_free_chat === true;
@@ -1036,15 +1250,6 @@ async function saveFreeDiscussionLimit() {
   }
 }
 
-function confirmReinviteProtected(seat: string, displayName?: string) {
-  const name = displayName ? `（${displayName}）` : "";
-  props.askConfirm(
-    `确认生成 ${seat} 席换席邀请？`,
-    `将轮换该席位旧的邀请码，旧指令立即失效；新指令入席后会替换当前在线会话${name}。`,
-    () => reinviteSeat(seat)
-  );
-}
-
 async function reinviteSeat(seat: string) {
   if (reinvitingSeat.value) return;
   const channel = channelId.value;
@@ -1063,11 +1268,13 @@ async function reinviteSeat(seat: string) {
       return;
     }
     const label = res.status === "PROTECTED" ? `${seat} 席换席邀请指令` : `${seat} 席重新邀请指令`;
+    if (channel !== channelId.value) return;
+    // 始终弹出指令展示层，确保有明确的复制入口（自动复制仅作辅助）
+    inviteFallback.value = { seat, prompt: res.join_prompt, label };
     try {
-      await props.copyText(res.join_prompt, label, true);
+      await props.copyText(res.join_prompt, label, false);
     } catch {
-      // 剪贴板复制失败时保留弹层供手动复制，避免丢失一次性邀请码
-      if (channel === channelId.value) inviteFallback.value = { seat, prompt: res.join_prompt };
+      // 自动复制失败不影响弹层内手动复制
     }
   } catch (e: any) {
     if (channel === channelId.value) errorMsg.value = e.message || "重新邀请失败";
@@ -1076,11 +1283,30 @@ async function reinviteSeat(seat: string) {
   }
 }
 
+async function releaseSeat(seat: string) {
+  if (releasingSeat.value) return;
+  const channel = channelId.value;
+  releasingSeat.value = seat;
+  errorMsg.value = "";
+  try {
+    await props.api(
+      `/api/v1/chat/channels/${encodeURIComponent(channel)}/seats/${encodeURIComponent(seat)}/release`,
+      { method: "POST" }
+    );
+    if (channel !== channelId.value) return;
+    await loadState(false);
+  } catch (e: any) {
+    if (channel === channelId.value) errorMsg.value = e.message || "永久移除席位失败";
+  } finally {
+    if (channel === channelId.value) releasingSeat.value = "";
+  }
+}
+
 async function retryCopyInvitePrompt() {
   const fb = inviteFallback.value;
   if (!fb) return;
   try {
-    await props.copyText(fb.prompt, `${fb.seat} 席重新邀请指令`, true);
+    await props.copyText(fb.prompt, fb.label || `${fb.seat} 席重新邀请指令`, true);
     inviteFallback.value = null;
   } catch {
     // 仍失败则保留弹层，用户可手动选中复制
@@ -1262,6 +1488,15 @@ onUnmounted(() => {
               <span class="dot" :class="m.online_status.toLowerCase()"></span>
               <strong>{{ m.seat }} · {{ m.display_name }}</strong>
               <span
+                v-if="m.is_host"
+                class="badge host-badge"
+                style="font-size: 10px; padding: 1px 6px"
+                data-testid="seat-host-badge"
+                title="本频道主持人：正常任务由主持人接收、分配并汇总结果"
+              >
+                主持人
+              </span>
+              <span
                 v-if="m.protected"
                 class="badge ok"
                 style="font-size: 10px; padding: 1px 6px"
@@ -1306,6 +1541,16 @@ onUnmounted(() => {
             <button class="btn" style="padding: 2px 7px; font-size: 11px" data-testid="seat-tags-btn" @click="openTagEditor(m)">
               {{ getMemberTags(m).length ? "改标签" : "+ 标签" }}
             </button>
+            <button
+              class="btn"
+              style="padding: 2px 7px; font-size: 11px"
+              :disabled="savingHostSeat"
+              :data-testid="`seat-host-btn-${m.seat}`"
+              :title="m.is_host ? '取消本频道主持人标识' : '设为本频道主持人：正常任务将由该席位接收、分配并汇总结果'"
+              @click="setChannelHost(m.is_host ? '' : m.seat)"
+            >
+              {{ m.is_host ? "取消主持" : "设为主持人" }}
+            </button>
             <button class="btn" style="padding: 2px 7px; font-size: 11px" @click="copyText(m.wakeup_prompt, `${m.seat} 席唤醒词`)">
               复制唤醒词
             </button>
@@ -1316,7 +1561,7 @@ onUnmounted(() => {
               :disabled="reinvitingSeat === m.seat"
               :data-testid="`member-reinvite-btn-${m.seat}`"
               :title="m.invite_pending ? '重新生成并复制换席指令，旧邀请码会被轮换' : '生成并复制带一次性授权的换席指令，用于主动替换当前受保护会话'"
-              @click="confirmReinviteProtected(m.seat, m.display_name)"
+              @click="reinviteSeat(m.seat)"
             >
               {{ reinvitingSeat === m.seat ? "生成中..." : "换席邀请" }}
             </button>
@@ -1337,7 +1582,7 @@ onUnmounted(() => {
 
         <div v-if="removedSeats.length" style="margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 8px">
           <div class="muted" style="font-size: 11px; margin-bottom: 6px">
-            已移除席位（禁自动重连，需手动重新邀请）：
+            已移除席位（禁自动重连，可重新邀请或永久移除释放）：
           </div>
           <div v-for="r in removedSeats" :key="r.seat" class="guide-item">
             <div class="row" style="justify-content: space-between; gap: 4px">
@@ -1352,16 +1597,26 @@ onUnmounted(() => {
               <span v-if="r.removed_at">移除于 {{ formatTime(r.removed_at) }}</span>
               <span v-if="r.invite_pending && r.invited_at"> ｜ 已邀请于 {{ formatTime(r.invited_at) }}</span>
             </div>
-            <div class="row" style="margin-top: 4px">
+            <div class="row" style="margin-top: 4px; gap: 6px">
               <button
                 class="btn primary"
                 style="padding: 2px 8px; font-size: 11px"
                 :disabled="reinvitingSeat === r.seat"
                 :data-testid="`reinvite-seat-${r.seat}`"
-                :title="r.invite_pending ? '重新生成并复制新的上线指令，旧邀请码会被轮换' : '生成并复制带一次性授权的上线指令'"
+                :title="r.invite_pending ? '重新生成并弹出新的上线指令，旧邀请码会被轮换' : '生成并弹出带一次性授权的上线指令'"
                 @click="reinviteSeat(r.seat)"
               >
                 {{ reinvitingSeat === r.seat ? "生成中..." : "重新邀请" }}
+              </button>
+              <button
+                class="btn danger"
+                style="padding: 2px 8px; font-size: 11px"
+                :disabled="releasingSeat === r.seat"
+                :data-testid="`release-seat-${r.seat}`"
+                title="永久移除并释放该席位：清除锁定，其他会话可重新占用"
+                @click="releaseSeat(r.seat)"
+              >
+                {{ releasingSeat === r.seat ? "释放中..." : "永久移除" }}
               </button>
             </div>
           </div>
@@ -1375,6 +1630,14 @@ onUnmounted(() => {
             <div class="row" style="justify-content: space-between; gap: 4px">
               <span style="font-size: 12px">
                 <strong>{{ g.display_name }}</strong>
+                <span
+                  v-if="hostSeatOfChannel === g.seat"
+                  class="badge host-badge"
+                  style="font-size: 10px; padding: 1px 6px; margin-left: 4px"
+                  data-testid="guide-host-badge"
+                >
+                  主持人
+                </span>
                 <span
                   v-if="(g.removed || g.protected) && g.invite_pending"
                   class="badge warn"
@@ -1407,12 +1670,21 @@ onUnmounted(() => {
                   {{ getGuideTags(g).length ? "改标签" : "预打标" }}
                 </button>
                 <button
+                  class="btn"
+                  style="padding: 2px 7px; font-size: 11px"
+                  :disabled="savingHostSeat"
+                  :data-testid="`guide-host-btn-${g.seat}`"
+                  @click="setChannelHost(hostSeatOfChannel === g.seat ? '' : g.seat)"
+                >
+                  {{ hostSeatOfChannel === g.seat ? "取消主持" : "设为主持人" }}
+                </button>
+                <button
                   v-if="g.removed || g.protected"
                   class="btn primary"
                   style="padding: 2px 8px; font-size: 11px"
                   :disabled="reinvitingSeat === g.seat"
                   :data-testid="`guide-reinvite-btn-${g.seat}`"
-                  @click="g.protected && !g.removed ? confirmReinviteProtected(g.seat) : reinviteSeat(g.seat)"
+                  @click="reinviteSeat(g.seat)"
                 >
                   {{ reinvitingSeat === g.seat ? "生成中..." : g.protected && !g.removed ? "换席邀请" : "重新邀请" }}
                 </button>
@@ -1531,6 +1803,23 @@ onUnmounted(() => {
             }}
           </div>
           <div v-if="!selectedThreadId" class="row" style="gap: 6px 10px; margin-top: 4px; flex-wrap: wrap; align-items: center">
+            <span
+              v-if="hostSeatOfChannel"
+              class="badge host-badge"
+              data-testid="channel-host-badge"
+              style="font-size: 10px; padding: 1px 6px"
+              title="已指定频道主持人：正常任务由主持人接收、分配并汇总结果"
+            >
+              主持人 {{ hostSeatOfChannel }} 席
+            </span>
+            <span
+              v-if="clearedBeforeSeq > 0"
+              class="badge"
+              data-testid="cleared-seq-badge"
+              style="font-size: 10px; padding: 1px 6px"
+            >
+              已归档清屏至 #{{ clearedBeforeSeq }}
+            </span>
             <label
               class="row"
               style="gap: 4px; font-size: 12px; cursor: pointer; flex-shrink: 0"
@@ -1591,8 +1880,42 @@ onUnmounted(() => {
               }}
             </span>
           </div>
+          <div v-if="archiveNotice" class="muted" data-testid="archive-notice" style="font-size: 11px; margin-top: 3px">
+            {{ archiveNotice }}
+          </div>
         </div>
-        <button class="btn" style="font-size: 12px; flex-shrink: 0" @click="loadState(true)">刷新</button>
+        <div class="row" style="gap: 6px; flex-shrink: 0">
+          <button
+            class="btn danger"
+            style="font-size: 12px"
+            data-testid="dissolve-channel-btn"
+            :disabled="dissolving"
+            title="以你的身份向所有在线席位发送下线通知，让各 AI 自行下线（不删除聊天室与历史）"
+            @click="dissolveChannel"
+          >
+            {{ dissolving ? "发送中..." : "结束解散" }}
+          </button>
+          <button
+            class="btn"
+            style="font-size: 12px"
+            data-testid="archive-clear-btn"
+            :disabled="archiving"
+            title="归档当前聊天室消息并清空界面显示（不影响在线席位与进行中任务）"
+            @click="confirmArchiveClear"
+          >
+            {{ archiving ? "归档中..." : "归档清屏" }}
+          </button>
+          <button
+            v-if="archivesTotal > 0"
+            class="btn"
+            style="font-size: 12px"
+            data-testid="open-archives-btn"
+            @click="openArchivesModal"
+          >
+            归档记录（{{ archivesTotal }}）
+          </button>
+          <button class="btn" style="font-size: 12px" @click="loadState(true)">刷新</button>
+        </div>
       </div>
 
       <div ref="listEl" class="chat-messages">
@@ -1684,8 +2007,24 @@ onUnmounted(() => {
           <span v-if="sendMode === 'blind'" class="muted" data-testid="blind-mode-hint" style="font-size: 11px">
             盲交模式：各席提交前互不可见，全员交齐自动揭晓，或可手动提前揭晓
           </span>
+          <span
+            v-if="hostFlowActive"
+            class="badge host-badge"
+            data-testid="host-flow-hint"
+            style="font-size: 10px; padding: 1px 6px"
+          >
+            主持人 {{ hostSeatOfChannel }} 席接收/分配/汇总
+          </span>
+          <span
+            v-else-if="hostSeatOfChannel && !hostDispatchable && ['qa', 'discuss', 'review'].includes(sendMode)"
+            class="badge warn"
+            data-testid="host-offline-hint"
+            style="font-size: 10px; padding: 1px 6px"
+          >
+            主持人 {{ hostSeatOfChannel }} 席不在线，任务将按原流程派发
+          </span>
 
-          <label v-if="sendMode === 'discuss' || sendMode === 'review'" title="取消勾选后，独立意见收齐即由主持人总结">
+          <label v-if="(sendMode === 'discuss' || sendMode === 'review') && !hostFlowActive" title="取消勾选后，独立意见收齐即由主持人总结">
             <input type="checkbox" v-model="crossReview" style="width: auto" /> 交叉讨论
           </label>
           <select
@@ -1694,7 +2033,15 @@ onUnmounted(() => {
             data-testid="host-seat-select"
             style="width: auto; max-width: 100%; padding: 3px 8px; font-size: 12px"
           >
-            <option value="">主持人: 自动</option>
+            <option value="">
+              主持人: 自动{{
+                hostSeatOfChannel
+                  ? hostDispatchable
+                    ? `（${hostSeatOfChannel} 席）`
+                    : `（${hostSeatOfChannel} 席离线）`
+                  : ""
+              }}
+            </option>
             <option
               v-for="m in members"
               :key="m.seat"
@@ -1840,15 +2187,15 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 复制重新邀请指令失败的兜底弹层 -->
+    <!-- 重新邀请 / 换席邀请指令展示与复制弹层 -->
     <div v-if="inviteFallback" class="modal-mask" data-testid="invite-prompt-fallback" @click.self="inviteFallback = null">
       <div class="modal-box tag-modal" role="dialog" aria-modal="true">
         <div class="row" style="justify-content: space-between; margin-bottom: 10px">
-          <strong style="font-size: 15px">{{ inviteFallback.seat }} 席重新邀请指令</strong>
+          <strong style="font-size: 15px">{{ inviteFallback.label || `${inviteFallback.seat} 席重新邀请指令` }}</strong>
           <button class="btn" style="padding: 2px 8px; font-size: 12px" @click="inviteFallback = null">关闭</button>
         </div>
         <div class="muted" style="font-size: 12px; margin-bottom: 8px">
-          剪贴板复制失败，请手动选中并复制以下指令（含一次性授权码，请勿公开传播）：
+          已生成一次性上线指令（含一次性授权码，请勿公开传播）。点击「复制指令」或手动选中复制：
         </div>
         <textarea
           readonly
@@ -1859,7 +2206,7 @@ onUnmounted(() => {
         ></textarea>
         <div class="row" style="justify-content: flex-end; margin-top: 12px; gap: 8px">
           <button class="btn" @click="inviteFallback = null">关闭</button>
-          <button class="btn primary" data-testid="invite-prompt-fallback-copy" @click="retryCopyInvitePrompt">再次复制</button>
+          <button class="btn primary" data-testid="invite-prompt-fallback-copy" @click="retryCopyInvitePrompt">复制指令</button>
         </div>
       </div>
     </div>
@@ -1983,6 +2330,57 @@ onUnmounted(() => {
             >
               {{ savingTags ? "保存中..." : "保存" }}
             </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 归档记录查看弹层 -->
+    <div v-if="showArchivesModal" class="modal-mask" data-testid="archives-modal" @click.self="showArchivesModal = false">
+      <div class="modal-box tag-modal archive-modal" role="dialog" aria-modal="true">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px">
+          <strong style="font-size: 15px">归档记录（{{ archiveListTotal || archiveList.length }}）</strong>
+          <button class="btn" style="padding: 2px 8px; font-size: 12px" @click="showArchivesModal = false">关闭</button>
+        </div>
+        <div v-if="archivesLoading && !archiveList.length" class="muted" style="font-size: 12px">加载中...</div>
+        <div v-else-if="!archiveList.length" class="muted" style="font-size: 12px">暂无归档记录。</div>
+        <div v-else class="archive-list">
+          <button
+            v-for="a in archiveList"
+            :key="a.archive_id"
+            type="button"
+            class="archive-item"
+            :class="{ selected: archiveDetail?.archive_id === a.archive_id }"
+            :data-testid="`archive-item-${a.archive_id}`"
+            @click="openArchiveDetail(a.archive_id)"
+          >
+            <strong style="font-size: 12px">#{{ a.first_seq ?? "-" }} ~ #{{ a.last_seq ?? a.up_to_seq }}</strong>
+            <span class="muted" style="font-size: 11px">{{ a.message_count }} 条 · {{ formatDateTime(a.created_at) }}</span>
+          </button>
+        </div>
+        <div
+          v-if="archiveList.length && archiveList.length < archiveListTotal"
+          class="row"
+          style="justify-content: center; margin-bottom: 8px"
+        >
+          <button
+            class="btn"
+            style="font-size: 12px"
+            data-testid="load-more-archives-btn"
+            :disabled="archivesLoading"
+            @click="loadArchives(true)"
+          >
+            {{ archivesLoading ? "加载中..." : `加载更多（已加载 ${archiveList.length}/${archiveListTotal}）` }}
+          </button>
+        </div>
+        <div v-if="archiveDetailLoading" class="muted" style="font-size: 12px; padding: 12px 0">正在读取归档消息...</div>
+        <div v-else-if="archiveDetail" class="archive-messages">
+          <div v-if="!archiveDetail.messages.length" class="muted" style="font-size: 12px">该归档没有消息。</div>
+          <div v-for="m in archiveDetail.messages" :key="m.seq" class="archive-msg">
+            <div class="muted" style="font-size: 11px">
+              #{{ m.seq }} · {{ m.sender_name || m.sender_seat || m.sender_type }} · {{ formatDateTime(m.created_at) }}
+            </div>
+            <div style="font-size: 12px; white-space: pre-wrap">{{ m.content }}</div>
           </div>
         </div>
       </div>
@@ -2151,6 +2549,60 @@ onUnmounted(() => {
   margin-top: 14px;
   padding-top: 10px;
   border-top: 1px solid var(--border);
+}
+
+.badge.host-badge {
+  background: #fde68a;
+  color: #78350f;
+  border: 1px solid #f59e0b;
+  font-weight: 600;
+}
+
+.archive-modal {
+  max-width: 640px;
+}
+
+.archive-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 170px;
+  overflow-y: auto;
+  margin-bottom: 10px;
+}
+
+.archive-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #f8fafc;
+  cursor: pointer;
+}
+
+.archive-item.selected {
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+
+.archive-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 46vh;
+  overflow-y: auto;
+  border-top: 1px dashed var(--border);
+  padding-top: 8px;
+}
+
+.archive-msg {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
 }
 
 @media (max-width: 520px) {

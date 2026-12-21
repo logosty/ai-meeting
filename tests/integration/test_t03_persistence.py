@@ -37,13 +37,17 @@ async def test_t03_migration_and_restart_persistence(tmp_path: Path) -> None:
     svc1 = MeetingService(config=cfg, clock=FakeClock())
     with svc1.db.read() as rconn:
         vers = [r["version"] for r in rconn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert vers == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        assert vers == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         assert run_migrations(rconn) == []
         # 005 迁移建表校验
         tbl = rconn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_seat_tags'"
         ).fetchone()
         assert tbl is not None
+        archive_tbl = rconn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_archives'"
+        ).fetchone()
+        assert archive_tbl is not None
 
     # 3. 创建会议并加入 B，同时写入 005 席位标签，然后模拟重启
     chat1 = ChatRoomService(db=svc1.db, config=cfg, clock=FakeClock())

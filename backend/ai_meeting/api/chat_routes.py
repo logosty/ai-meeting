@@ -34,6 +34,14 @@ class SeatTagsBody(BaseModel):
     tags: list[str]
 
 
+class ChannelHostBody(BaseModel):
+    seat: str = ""
+
+
+class DissolveBody(BaseModel):
+    text: str = ""
+
+
 class FreeDiscussionBody(BaseModel):
     enabled: bool | None = None
     limit: Any = None
@@ -93,6 +101,66 @@ def build_chat_router() -> APIRouter:
                 target_path=body.target_path,
             )
             return res
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.put("/channels/{channel_id}/host", dependencies=[Depends(_verify_admin)])
+    async def update_channel_host(
+        channel_id: str, body: ChannelHostBody, request: Request
+    ) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.set_channel_host(channel_id=channel_id, seat=body.seat)
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.post("/channels/{channel_id}/archive", dependencies=[Depends(_verify_admin)])
+    async def archive_channel(channel_id: str, request: Request) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.archive_and_clear_channel(channel_id=channel_id)
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.post("/channels/{channel_id}/dissolve", dependencies=[Depends(_verify_admin)])
+    async def dissolve_channel(
+        channel_id: str, request: Request, body: DissolveBody | None = None
+    ) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.dissolve_channel(
+                channel_id=channel_id, text=body.text if body else ""
+            )
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.get("/channels/{channel_id}/archives", dependencies=[Depends(_verify_admin)])
+    async def list_channel_archives(
+        channel_id: str, request: Request, limit: int = 20, offset: int = 0
+    ) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return chat_svc.list_channel_archives(
+                channel_id=channel_id, limit=limit, offset=offset
+            )
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.get("/archives/{archive_id}", dependencies=[Depends(_verify_admin)])
+    async def get_archive(archive_id: str, request: Request) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return chat_svc.get_archive(archive_id=archive_id)
         except MeetingError as exc:
             raise HTTPException(
                 status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
@@ -173,6 +241,16 @@ def build_chat_router() -> APIRouter:
         chat_svc = request.app.state.chat_service
         try:
             return await chat_svc.reinvite_seat(channel_id=channel_id, seat=seat)
+        except MeetingError as exc:
+            raise HTTPException(
+                status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
+            ) from exc
+
+    @router.post("/channels/{channel_id}/seats/{seat}/release", dependencies=[Depends(_verify_admin)])
+    async def release_seat(channel_id: str, seat: str, request: Request) -> dict[str, Any]:
+        chat_svc = request.app.state.chat_service
+        try:
+            return await chat_svc.release_removed_seat(channel_id=channel_id, seat=seat)
         except MeetingError as exc:
             raise HTTPException(
                 status_code=exc.http_status, detail={"code": exc.code.value, "message": exc.message}
