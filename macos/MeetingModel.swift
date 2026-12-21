@@ -10,11 +10,34 @@ struct Room: Decodable, Equatable, Identifiable {
 }
 
 struct Member: Decodable, Equatable, Identifiable {
+    let member_id: String?
     let seat, display_name, status: String
     let is_host: Bool
+    let listening: Bool?
     let tags, defaults: [String]
     var id: String { seat }
-    var active: Bool { status != "STALE" }
+    var isListening: Bool { listening == true }
+    var active: Bool { status != "STALE" || isListening }
+    var statusLabel: String {
+        if isListening {
+            return status == "WORKING" ? "执行中 · 已连接" : "在线待命"
+        }
+        if status == "WORKING" { return "执行中 · 未等待" }
+        if status == "ONLINE" { return "未等待 · 刚活跃" }
+        return "已断开 · 心跳超时"
+    }
+    var statusColor: Color {
+        if status == "WORKING" { return ink }
+        if isListening { return mint }
+        if status == "ONLINE" { return .orange }
+        return .gray
+    }
+}
+
+struct RemovedSeat: Decodable, Equatable, Identifiable {
+    let seat, display_name, status: String
+    let has_invite: Bool
+    var id: String { seat }
 }
 
 struct Job: Decodable, Equatable, Identifiable {
@@ -46,6 +69,7 @@ struct Snapshot: Decodable, Equatable {
         let seat_limit: Int
         let seat_tags, ide_defaults: [String:[String]]
         let online_members: [Member]
+        let removed_seats: [RemovedSeat]?
         let active_threads: [Job]
         let free_discussion: Bool
     }
@@ -62,6 +86,8 @@ struct Receipt: Decodable {
     let channel: Room?
     let warning: String?
     let notified: [String]?
+    let released: Int?
+    let join_prompt: String?
 }
 
 struct LocalError: LocalizedError {
@@ -180,6 +206,7 @@ struct Draft {
     private var deletions: [String:Task<Void,Never>] = [:]
     var title: String { rooms.first { $0.id == room }?.name ?? "主聊天室" }
     var members: [Member] { snapshot?.state.online_members ?? [] }
+    var removedSeats: [RemovedSeat] { snapshot?.state.removed_seats ?? [] }
     var online: [Member] { members.filter(\.active) }
     var jobs: [Job] { snapshot?.state.active_threads ?? [] }
     var messages: [Message] { snapshot?.history.messages ?? [] }
@@ -194,7 +221,11 @@ struct Draft {
     var defaults: [String:[String]] { snapshot?.state.ide_defaults ?? [:] }
     var capacity: Int { snapshot?.state.seat_limit ?? 5 }
     var cleared: Bool { (snapshot?.history.cleared_before_seq ?? 0) > 0 }
-    var vacant: [String] { seats.prefix(capacity).filter { seat in !members.contains { $0.seat == seat } } }
+    var vacant: [String] {
+        seats.prefix(capacity).filter { seat in
+            !members.contains { $0.seat == seat } && !removedSeats.contains { $0.seat == seat }
+        }
+    }
 
     func clearScreen(restore: Bool = false) {
         guard let seq = restore ? 0 : messages.last?.seq else { return }

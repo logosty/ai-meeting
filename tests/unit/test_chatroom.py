@@ -220,3 +220,44 @@ async def test_join_channel_auto_assigns_seats_atomically(tmp_path: Path) -> Non
     with pytest.raises(MeetingError) as exc:
         await svc.join_channel(channel_id="103")
     assert exc.value.code == ErrorCode.REQUEST_CONFLICT
+
+
+@pytest.mark.asyncio
+async def test_remove_reinvite_release_and_force_dissolve(tmp_path: Path) -> None:
+    """验证移出席位、禁止自动重连、一次性重新邀请、释放锁定及强制清场。"""
+    from ai_meeting.domain.enums import ErrorCode
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    a = await svc.join_channel(channel_id="104", seat="A", display_name="ClientA")
+    b = await svc.join_channel(channel_id="104", seat="B", display_name="ClientB")
+
+    # 移出 A 席后 wait 返回 REMOVED，且无邀请码不能直接重连
+    removed = await svc.remove_member(channel_id="104", seat="A")
+    assert removed["removed"] is True and removed["seat"] == "A"
+    assert (await svc.wait_next(channel_id="104", binding=a["binding"], wait_seconds=1))["action"] == "REMOVED"
+    with pytest.raises(MeetingError) as exc:
+        await svc.join_channel(channel_id="104", seat="A")
+    assert exc.value.code == ErrorCode.FORBIDDEN
+
+    status = svc.get_public_status("104", desktop=True)
+    assert [r["seat"] for r in status["removed_seats"]] == ["A"]
+    assert status["online_members"][0]["seat"] == "B"
+    assert status["online_members"][0]["listening"] is False
+
+    # 一次性重新邀请后可凭邀请码重入
+    invite = await svc.reinvite_seat(channel_id="104", seat="A")
+    rejoined = await svc.join_channel(channel_id="104", seat="A", invite_code=invite["invite_code"])
+    assert rejoined["seat"] == "A"
+
+    # 再次移出后释放锁定，可直接空席重入
+    await svc.remove_member(member_id=rejoined["member_id"])
+    released = await svc.release_removed_seat(channel_id="104", seat="A")
+    assert released["released"] is True
+    assert (await svc.join_channel(channel_id="104", seat="A"))["seat"] == "A"
+
+    # 强制清场会释放所有未离席成员
+    ended = await svc.dissolve_channel(channel_id="104", force=True)
+    assert ended["released"] == 2
+    assert svc.get_public_status("104", desktop=True)["online_members"] == []
+    assert b["seat"] == "B"

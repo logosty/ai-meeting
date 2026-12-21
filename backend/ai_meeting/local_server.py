@@ -14,6 +14,9 @@ from ai_meeting.domain.errors import MeetingError
 from ai_meeting.storage.database import Database
 
 
+SERVER_VERSION = "3.3"
+
+
 async def serve() -> None:
     os.umask(0o077)
     cfg = AppConfig()
@@ -23,9 +26,12 @@ async def serve() -> None:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     chat = ChatRoomService(db=Database(cfg.db_path), config=cfg)
     routes = {
+        "ping": lambda: {"ok": True, "server_version": SERVER_VERSION},
         "join": chat.join_channel, "wait": chat.wait_next,
         "send": chat.submit_reply, "reply": chat.submit_reply,
         "contact": chat.contact_seat, "leave": chat.leave_channel,
+        "remove": chat.remove_member, "reinvite": chat.reinvite_seat,
+        "release": chat.release_removed_seat,
         "status": chat.get_public_status, "history": chat.get_public_history,
         "post": chat.user_send, "host": chat.set_channel_host,
         "ide-tags": chat.set_ide_default_tags,

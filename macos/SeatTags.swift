@@ -66,6 +66,7 @@ struct TagList: View {
 struct MembersSection: View {
     @EnvironmentObject var m: Meeting
     @State private var preview: Double?
+    @State private var removing: Member?
     var body: some View {
         HStack(spacing:8) {
             Text("席位").font(.system(size:14,weight:.semibold))
@@ -88,8 +89,8 @@ struct MembersSection: View {
                             Text(person.display_name).fontWeight(.medium).lineLimit(1)
                         }
                         HStack(spacing:5) {
-                            Circle().fill(person.active ? (person.status == "WORKING" ? ink : mint) : Color.gray).frame(width:6,height:6)
-                            Text(person.active ? (person.status == "WORKING" ? "执行中" : "在线") : "心跳超时").font(.caption).foregroundColor(.secondary)
+                            Circle().fill(person.statusColor).frame(width:6,height:6)
+                            Text(person.statusLabel).font(.caption).foregroundColor(.secondary)
                         }
                     }
                     Spacer(minLength:0)
@@ -99,11 +100,39 @@ struct MembersSection: View {
                         Image(systemName:person.is_host ? "crown.fill" : "crown")
                             .foregroundColor(person.is_host ? Color.orange : Color.secondary)
                     }.buttonStyle(.plain).help(person.is_host ? "取消主持" : "设为主持人").disabled(m.busy)
+                    Button { removing = person } label: {
+                        Image(systemName:"person.fill.xmark").foregroundColor(.secondary)
+                    }.buttonStyle(.plain).help("移出 \(person.seat) 席并禁止自动重连").disabled(m.busy)
                 }
                 Button { m.panel = .tags(person.seat) } label: {
                     if person.tags.isEmpty { Label("添加标签",systemImage:"plus").font(.caption).foregroundColor(ink) }
                     else { TagList(tags:person.tags,manual:m.seatTags[person.seat] ?? []) }
                 }.buttonStyle(.plain)
+            }
+        }
+        ForEach(m.removedSeats) { removed in
+            HStack(spacing:10) {
+                Text(removed.seat).font(.system(size:13,weight:.semibold,design:.rounded))
+                    .frame(width:27,height:27).background(Color.red.opacity(0.10),in:RoundedRectangle(cornerRadius:8))
+                    .foregroundColor(.red)
+                VStack(alignment:.leading,spacing:2) {
+                    Text(removed.display_name).font(.callout).lineLimit(1)
+                    Text(removed.status == "PROTECTED" ? "受保护 · 需邀请码" : "已移出 · 禁重连")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                Spacer(minLength:0)
+                Button("邀请") {
+                    m.perform("reinvite",["seat":removed.seat]) { receipt in
+                        if let prompt = receipt.join_prompt {
+                            m.copy(prompt, "\(removed.seat) 席一次性重邀指令已复制")
+                        }
+                    }
+                }.buttonStyle(.plain).font(.caption).foregroundColor(ink).disabled(!m.connected || m.busy)
+                Button("释放") {
+                    m.perform("release",["seat":removed.seat]) { _ in
+                        m.toast("已释放 \(removed.seat) 席")
+                    }
+                }.buttonStyle(.plain).font(.caption).foregroundColor(.secondary).disabled(!m.connected || m.busy)
             }
         }
         ForEach(m.vacant,id:\.self) { seat in
@@ -128,6 +157,21 @@ struct MembersSection: View {
         if !m.members.isEmpty {
             Text("蓝色为席位设置，灰色为 IDE 默认").font(.caption).foregroundColor(.secondary)
         }
+        Spacer().frame(height:0)
+            .alert("确定移出 \(removing?.seat ?? "") 席？",
+                   isPresented: Binding(get:{ removing != nil }, set:{ if !$0 { removing = nil } }),
+                   presenting: removing) { person in
+                Button("取消", role:.cancel) {}
+                Button("移出席位", role:.destructive) {
+                    var params: [String:Any] = ["seat": person.seat]
+                    if let mid = person.member_id { params["member_id"] = mid }
+                    m.perform("remove", params) { _ in
+                        m.toast("已移出 \(person.seat) 席")
+                    }
+                }
+            } message: { person in
+                Text("将下线 \(person.display_name) 并禁止自动重连。之后可在席位栏点「邀请」生成一次性凭证，或点「释放」恢复空席。")
+            }
     }
     func resize(_ value:Int) {
         guard value != m.capacity else { return }

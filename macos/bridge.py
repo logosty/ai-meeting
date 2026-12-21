@@ -3,9 +3,29 @@
 import json
 import os
 import sys
+import time
 
 from ai_meeting.cli import request
 from ai_meeting.config import default_data_dir
+from ai_meeting.local_server import SERVER_VERSION
+
+
+def ensure_server_version(root):
+    """确保后台 local_server 与当前应用协议版本一致，旧版本自动重启。"""
+    try:
+        info = request(root, "ping", {})
+        if isinstance(info, dict) and info.get("server_version") == SERVER_VERSION:
+            return
+    except ValueError:
+        pass
+    try:
+        request(root, "stop", {})
+    except ValueError:
+        pass
+    for _ in range(40):
+        if not (root / "am.sock").exists():
+            break
+        time.sleep(0.05)
 
 
 def dispatch(root, op, args):
@@ -13,7 +33,16 @@ def dispatch(root, op, args):
         channel = args["channel_id"]
         if not args.get("start") and not (root / "am.sock").exists():
             raise ValueError("服务已停止，请点击重新连接")
-        rooms = request(root, "channels", {"desktop": True})
+        if args.get("start"):
+            ensure_server_version(root)
+        try:
+            rooms = request(root, "channels", {"desktop": True})
+        except ValueError as exc:
+            if "unexpected keyword" in str(exc):
+                ensure_server_version(root)
+                rooms = request(root, "channels", {"desktop": True})
+            else:
+                raise
         if not any(r["channel_id"] == channel for r in rooms):
             channel = "lobby"
         target = {"channel_id": channel}
@@ -23,7 +52,10 @@ def dispatch(root, op, args):
         for member in state["online_members"]:
             member.pop("idle_s", None)
         return dict(rooms=rooms, state=state, history=history)
-    if op not in {"create", "clear", "seats", "delete", "ide-tags", "host", "tags", "discussion", "end", "post", "cancel"}:
+    if op not in {
+        "create", "clear", "seats", "delete", "ide-tags", "host", "tags",
+        "discussion", "end", "post", "cancel", "remove", "reinvite", "release",
+    }:
         raise ValueError("不支持的操作")
     return request(root, op, args)
 

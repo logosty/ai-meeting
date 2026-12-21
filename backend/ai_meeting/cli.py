@@ -85,8 +85,13 @@ def parse():
     parser.add_argument("-s", "--session", default=os.getenv("AM_SESSION") or os.getenv("CODEX_THREAD_ID"))
     parser.add_argument("-c", "--channel", default="lobby")
     sub = parser.add_subparsers(dest="op", required=True)
-    for name in ("status", "leave", "channels", "stop", "end"):
+    for name in ("status", "leave", "channels", "stop"):
         sub.add_parser(name)
+    end = sub.add_parser("end", help="向在线席位发送结束通知")
+    end.add_argument("--force", action="store_true", help="同时强制释放所有未离席成员")
+    sub.add_parser("remove", help="移出指定席位并禁止自动重连").add_argument("seat")
+    sub.add_parser("reinvite", help="为已移除席位生成一次性邀请码").add_argument("seat")
+    sub.add_parser("release", help="解除已移除席位锁定").add_argument("seat")
     sub.add_parser("seats", help="设置当前频道席位数").add_argument("limit", type=int)
     join = sub.add_parser("join")
     join.add_argument("display_name")
