@@ -14,12 +14,12 @@ python="$(uv python find --managed-python --no-project 3.12)"
 "$python" -I -c 'import platform, sys; assert platform.machine()=="arm64" and sys.version_info[:2]==(3,12)'
 version="$("$python" -c 'import tomllib;print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
 cp -L "$python" "$runtime/bin/python3.12"
-cp macos/am "$res/am"
+cp macos/bridge.py macos/am "$res/"
 chmod 755 "$res/am"
 cp -R skills "$res/skills"
 "$python" -I scripts/bundle_runtime.py "$contents" "$version"
 cp macos/AppIcon.icns "$res/"
-arch -arm64 swiftc -O -target arm64-apple-macos13.0 -o "$contents/MacOS/AI Meeting" macos/AIMeetingApp.swift
+arch -arm64 swiftc -parse-as-library -O -target arm64-apple-macos13.0 -o "$contents/MacOS/AI Meeting" macos/*.swift
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 "$res/am" --help >/dev/null

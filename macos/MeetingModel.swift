@@ -1,0 +1,264 @@
+import AppKit
+import SwiftUI
+
+struct Room: Decodable, Equatable, Identifiable {
+    let channel_id, name: String
+    let active_threads: Int
+    var id: String { channel_id }
+}
+
+struct Member: Decodable, Equatable, Identifiable {
+    let seat, display_name, status: String
+    let is_host: Bool
+    let tags: [String]
+    var id: String { seat }
+    var active: Bool { status != "STALE" }
+}
+
+struct Job: Decodable, Equatable, Identifiable {
+    let thread_id, topic, kind, phase: String
+    var id: String { thread_id }
+    var stage: String {
+        ["INDEPENDENT":"独立提交", "DISCUSSION":"讨论中", "QA":"待回复",
+         "SYNTHESIZING":"汇总中", "WAITING":"等待中"][phase] ?? phase
+    }
+}
+
+struct Message: Decodable, Equatable, Identifiable {
+    let seq: Int
+    let type, from, content, created_at: String
+    let seat, thread_id: String?
+    var id: Int { seq }
+    var mine: Bool { from == "我" && (seat ?? "").isEmpty }
+    var time: String {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = iso.date(from: created_at) ?? ISO8601DateFormatter().date(from: created_at) else { return "" }
+        return date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .shortened)
+    }
+}
+
+struct Snapshot: Decodable, Equatable {
+    struct Status: Decodable, Equatable {
+        let channel_id: String
+        let online_members: [Member]
+        let active_threads: [Job]
+        let free_discussion: Bool
+    }
+    struct History: Decodable, Equatable {
+        let messages: [Message]
+        let free_discussion_limit, free_discussion_used: Int
+    }
+    let rooms: [Room]
+    let state: Status
+    let history: History
+}
+
+struct Receipt: Decodable {
+    let channel: Room?
+    let warning: String?
+    let notified: [String]?
+}
+
+struct LocalError: LocalizedError {
+    let text: String
+    var errorDescription: String? { text }
+}
+
+enum LocalPaths {
+    static let resources = Bundle.main.resourceURL!
+    static let cli = resources.appendingPathComponent("am")
+    static let bin = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin")
+    static let link = bin.appendingPathComponent("am")
+    static var current: String? { try? FileManager.default.destinationOfSymbolicLink(atPath: link.path) }
+    static func install() throws {
+        if cli.path.contains("/AppTranslocation/") {
+            throw LocalError(text: "请先把应用移到「应用程序」再打开")
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        if current == nil {
+            try fm.createSymbolicLink(at: link, withDestinationURL: cli)
+        } else if current != cli.path {
+            let temp = bin.appendingPathComponent(UUID().uuidString)
+            try fm.createSymbolicLink(at: temp, withDestinationURL: cli)
+            defer { try? fm.removeItem(at: temp) }
+            guard rename(temp.path, link.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        }
+    }
+}
+
+// 单个子进程与窗口同寿命。串行读写，避免并发刷新和派单串线。
+actor Client {
+    private var process: Process?
+    private var input: FileHandle?
+    private var output: FileHandle?
+
+    private func launch() throws {
+        let child = Process(), commands = Pipe(), replies = Pipe()
+        child.executableURL = LocalPaths.resources.appendingPathComponent("runtime/bin/python3.12")
+        child.arguments = ["-I", "-B", LocalPaths.resources.appendingPathComponent("bridge.py").path]
+        child.standardInput = commands
+        child.standardOutput = replies
+        try child.run()
+        process = child
+        input = commands.fileHandleForWriting
+        output = replies.fileHandleForReading
+    }
+
+    func call<T: Decodable>(_ payload: Data, as: T.Type) throws -> T {
+        if process?.isRunning != true { try launch() }
+        guard let input, let output else { throw LocalError(text: "本地客户端未启动") }
+        try input.write(contentsOf: payload + Data([10]))
+        var data = Data()
+        repeat {
+            let part = output.availableData
+            if part.isEmpty { throw LocalError(text: "本地客户端断开，请检查应用安装并重试") }
+            data.append(part)
+        } while data.last != 10
+        let decoder = JSONDecoder()
+        if let failure = try? decoder.decode([String:String].self, from: data), let text = failure["error"] {
+            throw LocalError(text: text)
+        }
+        return try decoder.decode(T.self, from: data)
+    }
+}
+
+enum Panel: Identifiable {
+    case create, preferences, invite, tags(Member)
+    var id: String { String(describing: self) }
+}
+
+enum Mode: String, CaseIterable {
+    case chat, qa, discuss, review, blind
+    var title: String {
+        switch self {
+        case .chat: return "聊天"
+        case .qa: return "问答"
+        case .discuss: return "讨论"
+        case .review: return "审查"
+        case .blind: return "盲交"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .chat: return "bubble.left"
+        case .qa: return "questionmark.bubble"
+        case .discuss: return "person.2"
+        case .review: return "doc.text.magnifyingglass"
+        case .blind: return "lock"
+        }
+    }
+}
+
+struct Draft {
+    var text = ""
+    var mode = Mode.chat
+    var target = ""
+    var path = ""
+}
+
+@MainActor final class Meeting: ObservableObject {
+    private let client = Client()
+    private var refreshing = false
+    private var drafts: [String: Draft] = [:]
+    @Published var room = "lobby"
+    @Published var snapshot: Snapshot?
+    @Published var draft = Draft()
+    @Published var busy = false
+    @Published var panel: Panel?
+    @Published var error: String?
+    @Published var connectionError: String?
+    @Published var notice: String?
+    @Published var search = ""
+    @Published var rooms: [Room] = []
+    var title: String { rooms.first { $0.id == room }?.name ?? "主聊天室" }
+    var members: [Member] { snapshot?.state.online_members ?? [] }
+    var online: [Member] { members.filter(\.active) }
+    var jobs: [Job] { snapshot?.state.active_threads ?? [] }
+    var messages: [Message] { snapshot?.history.messages ?? [] }
+    var connected: Bool { snapshot != nil && connectionError == nil }
+    var invitation: String {
+        "请使用 ai-meeting-chat 技能加入 AI Meeting 频道 \(room)，以你的 IDE 名称入席，随后在同一频道持续待命。"
+    }
+
+    func copy(_ text: String, _ note: String = "已复制") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        toast(note)
+    }
+
+    func toast(_ text: String) {
+        notice = text
+        Task {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if notice == text { notice = nil }
+        }
+    }
+
+    func select(_ value: String) {
+        guard room != value, !busy else { return }
+        drafts[room] = draft
+        room = value
+        draft = drafts[value] ?? Draft()
+        snapshot = nil
+        search = ""
+        Task { await refresh(start: true) }
+    }
+
+    func refresh(start: Bool = false) async {
+        if refreshing || (!start && connectionError != nil) { return }
+        refreshing = true
+        let id = room
+        defer {
+            refreshing = false
+            if room != id { Task { await refresh(start: true) } }
+        }
+        do {
+            let args: [String:Any] = ["channel_id": id, "start": start]
+            let data = try JSONSerialization.data(withJSONObject: ["snapshot", args])
+            let response = try await client.call(data, as: Snapshot.self)
+            guard room == id else { return }
+            if connectionError != nil { connectionError = nil }
+            if rooms != response.rooms { rooms = response.rooms }
+            if response.state.channel_id != id { select(response.state.channel_id); return }
+            if snapshot != response { snapshot = response }
+        } catch {
+            if room == id { connectionError = error.localizedDescription }
+        }
+    }
+
+    func perform(_ op: String, _ params: [String:Any] = [:], success: @escaping (Receipt) -> Void = { _ in }) {
+        guard !busy else { return }
+        busy = true
+        var args = params
+        if op != "create" && op != "cancel" { args["channel_id"] = room }
+        Task {
+            do {
+                let data = try JSONSerialization.data(withJSONObject: [op, args])
+                let receipt = try await client.call(data, as: Receipt.self)
+                busy = false
+                success(receipt)
+                await refresh(start: true)
+            } catch {
+                busy = false
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func send() {
+        let body = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty, connected, !busy else { return }
+        if draft.mode != .chat && online.isEmpty { error = "请先邀请 AI 入席，再派发任务。"; return }
+        var args: [String:Any] = ["text":body, "mode":draft.mode.rawValue]
+        if !draft.target.isEmpty { args["target_seats"] = [draft.target] }
+        if draft.mode == .review { args["target_path"] = draft.path }
+        let original = draft.text
+        perform("post", args) { result in
+            if self.draft.text == original { self.draft.text = "" }
+            if let warning = result.warning { self.toast(warning) }
+            else if result.notified?.isEmpty == true { self.toast("已记录，当前没有可通知的席位") }
+        }
+    }
+}

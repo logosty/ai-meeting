@@ -1,0 +1,46 @@
+"""管理窗口的本机客户端，复用 CLI 的启动锁和 Unix 套接字协议。"""
+
+import json
+import os
+import sys
+
+from ai_meeting.cli import request
+from ai_meeting.config import default_data_dir
+
+
+def dispatch(root, op, args):
+    if op == "snapshot":
+        channel = args["channel_id"]
+        if not args.get("start") and not (root / "am.sock").exists():
+            raise ValueError("服务已停止，请点击重新连接")
+        rooms = request(root, "channels", {})
+        if not any(r["channel_id"] == channel for r in rooms):
+            channel = "lobby"
+        target = {"channel_id": channel}
+        state = request(root, "status", target)
+        history = request(root, "history", dict(target, limit=100))
+        # 界面仅使用席位状态，避免心跳秒数使未变化的消息列表持续重绘。
+        for member in state["online_members"]:
+            member.pop("idle_s", None)
+        return dict(rooms=rooms, state=state, history=history)
+    if op not in {"create", "host", "tags", "discussion", "end", "post", "cancel"}:
+        raise ValueError("不支持的操作")
+    return request(root, op, args)
+
+
+def main():
+    os.umask(0o077)
+    root = default_data_dir()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+        raise PermissionError("需要仅本人可读写的数据目录")
+    for line in sys.stdin:
+        try:
+            result = dispatch(root, *json.loads(line))
+        except (ValueError, OSError, KeyError) as exc:
+            result = {"error": str(exc)}
+        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
+if __name__ == "__main__":
+    main()

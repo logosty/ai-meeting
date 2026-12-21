@@ -1,52 +1,204 @@
+import SwiftUI
 import AppKit
-import Foundation
 
-// Finder 入口只负责把命令链接到当前账户。首次业务调用才启动聊天室。
-let files = FileManager.default
-let app = NSApplication.shared
-app.setActivationPolicy(.regular)
-app.activate(ignoringOtherApps: true)
-let source = Bundle.main.resourceURL!.appendingPathComponent("am")
-let bin = files.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin")
-let target = bin.appendingPathComponent("am")
-
-func alert(_ title: String, _ detail: String, action: String = "好") -> Bool {
-    let dialog = NSAlert()
-    dialog.messageText = title
-    dialog.informativeText = detail
-    dialog.addButton(withTitle: action)
-    if action != "好" {
-        dialog.addButton(withTitle: "取消")
-    }
-    return dialog.runModal() == .alertFirstButtonReturn
-}
-
-do {
-    let link = try? files.destinationOfSymbolicLink(atPath: target.path)
-    if source.path.contains("/AppTranslocation/") {
-        _ = alert("请先移动应用", "把 AI Meeting 拖到「应用程序」后再打开。")
-    } else if link == source.path {
-        _ = alert("AI Meeting 已安装", "在终端运行 am status 查看席位，或让 IDE 加入聊天室。")
-    } else if link == nil && files.fileExists(atPath: target.path) {
-        _ = alert("已有同名命令", "未覆盖现有文件 " + target.path)
-    } else {
-        let detail = "将 " + target.path + " 指向此应用内的 CLI。请保留应用位置。"
-            + (link.map { "\n当前链接指向 " + $0 } ?? "")
-        if alert("安装 AI Meeting 命令", detail, action: link == nil ? "安装" : "替换链接") {
-            try files.createDirectory(at: bin, withIntermediateDirectories: true)
-            if link == nil {
-                try files.createSymbolicLink(at: target, withDestinationURL: source)
-            } else {
-                let temp = bin.appendingPathComponent(UUID().uuidString)
-                try files.createSymbolicLink(at: temp, withDestinationURL: source)
-                defer { try? files.removeItem(at: temp) }
-                guard rename(temp.path, target.path) == 0 else {
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+@main
+struct AIMeetingApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    var body: some Scene {
+        Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("设置…") { delegate.show(); delegate.model.panel = .preferences }
+                        .keyboardShortcut(",")
+                }
+                CommandGroup(replacing: .newItem) {
+                    Button("新建频道") { delegate.show(); delegate.model.panel = .create }
+                        .keyboardShortcut("n")
                 }
             }
-            _ = alert("安装完成", "在终端运行 ~/.local/bin/am status。若已将 ~/.local/bin 加入 PATH，可直接运行 am。")
+    }
+}
+
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let model = Meeting()
+    private var item: NSStatusItem!
+    private var window: NSWindow!
+    private var polling: Task<Void,Never>?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGPIPE, SIG_IGN)
+        NSApp.setActivationPolicy(.regular)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1140, height: 738),
+                          styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+                          backing: .buffered, defer: false)
+        window.title = "AI Meeting"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.isMovableByWindowBackground = true
+        window.delegate = self
+        window.contentView = NSHostingView(rootView: Workspace().environmentObject(model))
+        window.minSize = NSSize(width: 970, height: 610)
+        window.center()
+        window.setFrameAutosaveName("MeetingWorkspace")
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill", accessibilityDescription: "AI Meeting")
+        let menu = NSMenu()
+        for (title, selector) in [("打开 AI Meeting", #selector(show)), ("设置…", #selector(preferences)), ("退出 AI Meeting", #selector(quit))] {
+            let action = menu.addItem(withTitle: title, action: selector, keyEquivalent: "")
+            action.target = self
+        }
+        item.menu = menu
+        show()
+    }
+
+    @objc func show() {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        if polling == nil {
+            polling = Task { [weak self] in
+                await self?.model.refresh(start: true)
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                    guard !Task.isCancelled else { return }
+                    if self?.window.isVisible == true && self?.window.isMiniaturized == false {
+                        await self?.model.refresh()
+                    }
+                }
+            }
         }
     }
-} catch {
-    _ = alert("无法安装命令", error.localizedDescription)
+
+    @objc func preferences() { show(); model.panel = .preferences }
+    @objc func quit() { NSApp.terminate(nil) }
+    func windowWillClose(_ notification: Notification) { polling?.cancel(); polling = nil }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { show(); return true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+
+let ink = Color(red: 0.19, green: 0.39, blue: 0.89)
+let mint = Color(red: 0.08, green: 0.67, blue: 0.46)
+let line = Color.primary.opacity(0.09)
+let paper = Color(nsColor: .textBackgroundColor)
+
+struct ActionLabel: View {
+    let icon: String
+    let title: String
+    var body: some View {
+        HStack(spacing: 6) { Image(systemName: icon); Text(title) }
+            .font(.system(size: 13, weight: .medium)).padding(.horizontal, 12).frame(height: 32)
+            .background(ink.opacity(0.10), in: RoundedRectangle(cornerRadius: 8)).foregroundColor(ink)
+    }
+}
+
+struct Workspace: View {
+    @EnvironmentObject var m: Meeting
+    @State private var searching = false
+    @State private var end = false
+    @State private var details = true
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar.frame(width: 203)
+            Divider()
+            VStack(spacing: 0) {
+                header
+                Divider()
+                if let problem = m.connectionError {
+                    HStack {
+                        Label(problem, systemImage: "exclamationmark.triangle")
+                        Spacer()
+                        Button("重新连接") { Task { await m.refresh(start:true) } }
+                    }.padding(12).background(Color.orange.opacity(0.1))
+                }
+                if searching {
+                    HStack {
+                        Image(systemName:"magnifyingglass")
+                        TextField("搜索最近 100 条公开消息", text:$m.search).textFieldStyle(.plain)
+                        Button("完成") { searching = false; m.search = "" }.buttonStyle(.plain)
+                    }.padding(14).background(line.opacity(0.5))
+                }
+                Timeline().id(m.room)
+                Composer().padding(.horizontal, 20).padding(.bottom, 18)
+            }.frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
+            if details {
+                Divider()
+                Details().frame(width: 240)
+            }
+        }
+        .background(paper).ignoresSafeArea(.container, edges: .top).tint(ink)
+        .overlay(alignment:.top) {
+            if let note = m.notice {
+                Text(note).foregroundColor(.white).padding(.horizontal, 15).padding(.vertical, 9)
+                    .background(Color.black.opacity(0.84), in: Capsule()).padding(.top, 78).allowsHitTesting(false)
+            }
+        }
+        .sheet(item: $m.panel) { panel in PanelView(panel: panel).environmentObject(m) }
+        .alert("操作未完成", isPresented: Binding(get:{ m.error != nil && m.panel == nil }, set:{ if !$0 { m.error = nil } })) {
+            Button("好") { m.error = nil }
+        } message: { Text(m.error ?? "") }
+        .alert("通知所有在线成员结束协作？", isPresented: $end) {
+            Button("取消", role:.cancel) {}
+            Button("发送结束通知") { m.perform("end") }
+        } message: { Text("会向「" + m.title + "」发送下线通知，保留聊天记录。") }
+    }
+
+    var sidebar: some View {
+        VStack(alignment:.leading,spacing: 0) {
+            HStack(spacing: 10) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 39, height: 39)
+                Text("AI Meeting").font(.system(size: 18,weight:.bold))
+            }.padding(.top, 40).padding(.horizontal, 15)
+            HStack {
+                Text("频道").font(.system(size:12, weight:.semibold)).foregroundColor(.secondary)
+                Spacer()
+                Button { m.panel = .create } label: { Image(systemName:"plus").frame(width:22,height:22) }
+                    .buttonStyle(.plain).help("新建频道 ⌘N")
+            }.padding(.horizontal,20).padding(.top,28).padding(.bottom,8)
+            ScrollView {
+                VStack(spacing: 4) {
+                    ForEach(m.rooms) { room in
+                        Button { m.select(room.id) } label: {
+                            HStack(spacing:10) {
+                                Image(systemName: "number").font(.system(size:15, weight:.medium))
+                                Text(room.name).lineLimit(1).font(.system(size:14, weight: room.id == m.room ? .semibold : .regular))
+                                Spacer()
+                                if room.active_threads > 0 { Text("\(room.active_threads)").font(.caption).padding(4) }
+                            }.padding(.horizontal,12).frame(height:39)
+                                .foregroundColor(room.id == m.room ? ink : .primary)
+                                .background(room.id == m.room ? ink.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius:9))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).help(room.name)
+                    }
+                }.padding(.horizontal,11)
+            }
+            Divider().padding(.horizontal,14)
+            HStack(spacing:8) {
+                Circle().fill(m.connected ? mint : Color.orange).frame(width:8,height:8)
+                Text(m.connected ? "本地服务在线" : (m.connectionError == nil ? "正在连接" : "连接已断开")).font(.system(size:12)).foregroundColor(.secondary)
+                Spacer()
+                Button { m.panel = .preferences } label: { Image(systemName:"gearshape").font(.system(size:16)) }
+                    .buttonStyle(.plain).help("设置 ⌘,")
+            }.padding(20)
+        }.background(Color(nsColor:.controlBackgroundColor).overlay(ink.opacity(0.045)))
+    }
+
+    var header: some View {
+        HStack(spacing:16) {
+            VStack(alignment:.leading,spacing:4) {
+                Text(m.title).font(.system(size:19,weight:.semibold)).lineLimit(1)
+                Text("频道 \(m.room)  ·  \(m.online.count) 人在线").font(.system(size:12)).foregroundColor(.secondary)
+            }
+            Spacer()
+            Button { m.panel = .invite } label: { ActionLabel(icon:"person.badge.plus",title:"邀请 AI") }
+            Button { searching.toggle(); m.search = "" } label: { Image(systemName:"magnifyingglass") }.help("搜索消息")
+            Button { details.toggle() } label: { Image(systemName:"sidebar.right") }.help("显示或隐藏频道详情")
+            Menu {
+                Button("复制邀请指令") { m.copy(m.invitation) }
+                Button("刷新频道") { Task { await m.refresh(start:true) } }
+                Divider()
+                Button("发送结束通知…") { end = true }
+            } label: { Image(systemName:"ellipsis.circle") }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        }.font(.system(size:16)).buttonStyle(.plain).padding(.horizontal,22).frame(height:82)
+    }
 }

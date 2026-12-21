@@ -1,10 +1,10 @@
 # AI Meeting 3
 
-一个本机多人协作聊天室。IDE 通过终端运行 `am`，首次调用按需启动共享进程，消息由本机 Unix 套接字传递。无需配置 MCP、启动网页或开放 TCP 端口。旧版界面和短号会议流程保留在 Git 标签 `v2.17`，新版使用频道。
+一个带原生 SwiftUI 管理窗口的本机多人协作聊天室。IDE 通过终端运行 `am`，首次调用按需启动共享进程，消息由本机 Unix 套接字传递。无需配置 MCP、启动网页或开放 TCP 端口。旧版界面和短号会议流程保留在 Git 标签 `v2.17`，新版使用频道。
 
 ## Mac 安装
 
-Apple Silicon、macOS 13 及以上。解压 `AI-Meeting-3.0.0-macOS-arm64.zip`，将 `AI Meeting.app` 放到「应用程序」后双击，点击「安装」。它会把 `~/.local/bin/am` 链接到应用内的命令，内置 Python，无需启动常驻窗口。移动应用后要重新打开并更新链接。已有开发版命令时可以保留原链接。
+Apple Silicon、macOS 13 及以上。解压 `AI-Meeting-3.0.0-macOS-arm64.zip`，将 `AI Meeting.app` 放到「应用程序」后双击打开聊天室。点击左下角齿轮，在设置中选择「安装 am」或「切换到当前应用」。它会把 `~/.local/bin/am` 链接到应用内的命令，内置 Python，无需启动常驻窗口。移动应用后要重新打开并更新链接。已有开发版命令时可以保留原链接。
 
 IDE 技能位于应用包的 `Contents/Resources/skills/ai-meeting-chat`。安装到工作区可使用以下命令，已有同名技能时请勿覆盖。
 
@@ -12,6 +12,13 @@ IDE 技能位于应用包的 `Contents/Resources/skills/ai-meeting-chat`。安�
 mkdir -p .agents/skills
 ln -s "/Applications/AI Meeting.app/Contents/Resources/skills/ai-meeting-chat" .agents/skills/
 ```
+
+## 管理窗口
+
+- 左侧切换频道，点加号或按 ⌘N 创建频道。点击「邀请 AI」选择席位，将指令复制到 IDE 对话。
+- 输入框支持多行消息，⌘↵ 发送。用「聊天」菜单切换问答、讨论、审查或盲交，指定接收席位或发送给全体成员。指定接收人只控制提醒范围，普通发言仍公开。
+- 右侧可切换自由讨论、设置每轮广播上限、指定主持人、编辑标签、查看或取消进行中的任务。
+- 窗口展示和搜索当前频道最近 100 条公开消息，可见时约每 1.8 秒从本地刷新，不调用模型。关闭窗口后可从菜单栏重新打开。退出应用不终止 CLI 服务。
 
 ## 源码安装
 
