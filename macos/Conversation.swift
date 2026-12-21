@@ -1,4 +1,73 @@
+import AppKit
 import SwiftUI
+
+struct ComposerEditor: NSViewRepresentable {
+    @Binding var text: String
+    var onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+
+        let tv = NSTextView()
+        tv.delegate = context.coordinator
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.allowsUndo = true
+        tv.drawsBackground = false
+        tv.backgroundColor = .clear
+        tv.font = .systemFont(ofSize: 14)
+        tv.textColor = .labelColor
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.textContainerInset = NSSize(width: 0, height: 2)
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.textContainer?.widthTracksTextView = true
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.string = text
+
+        scroll.documentView = tv
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let tv = scroll.documentView as? NSTextView else { return }
+        if !tv.hasMarkedText() && tv.string != text {
+            tv.string = text
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: ComposerEditor
+        init(_ parent: ComposerEditor) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let tv = notification.object as? NSTextView, !tv.hasMarkedText() else { return }
+            parent.text = tv.string
+        }
+
+        func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard selector == #selector(NSResponder.insertNewline(_:)),
+                  !textView.hasMarkedText() else {
+                return false
+            }
+            let flags = NSApp.currentEvent?.modifierFlags ?? []
+            if flags.contains(.shift) || flags.contains(.option) {
+                return false
+            }
+            parent.onSubmit()
+            return true
+        }
+    }
+}
 
 struct Avatar: View {
     let seat: String
@@ -164,11 +233,22 @@ struct Composer: View {
             if m.draft.mode == .review {
                 TextField("审查路径（可选）",text:$m.draft.path).textFieldStyle(.roundedBorder)
             }
-            TextField(m.draft.mode == .chat ? "输入消息，使用 @A 提醒指定成员" : "输入\(m.draft.mode.title)任务的目标和要求",
-                      text:$m.draft.text,axis:.vertical)
-                .lineLimit(2...7).textFieldStyle(.plain).font(.system(size:14)).focused($typing)
+            ZStack(alignment: .topLeading) {
+                if m.draft.text.isEmpty {
+                    Text(m.draft.mode == .chat ? "输入消息，使用 @A 提醒指定成员" : "输入\(m.draft.mode.title)任务的目标和要求")
+                        .font(.system(size: 14))
+                        .foregroundColor(.secondary.opacity(0.65))
+                        .padding(.top, 2)
+                        .allowsHitTesting(false)
+                }
+                ComposerEditor(text: $m.draft.text) {
+                    if canSend { m.send() }
+                }
+                .frame(minHeight: 44, maxHeight: 112)
+                .focused($typing)
+            }
             HStack(spacing:12) {
-                Text("⌘ ↵ 发送").font(.system(size:11)).foregroundColor(.secondary)
+                Text("↵ 发送 · ⇧↵ 换行").font(.system(size:11)).foregroundColor(.secondary)
                 Spacer()
                 Button { m.send(); typing = true } label: {
                     Label(m.draft.mode == .chat ? "发送" : "派发", systemImage:"paperplane.fill")
