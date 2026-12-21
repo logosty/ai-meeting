@@ -1,0 +1,105 @@
+"""只接受私有 Unix 套接字请求的聊天室进程。"""
+
+import asyncio
+import fcntl
+import inspect
+import json
+import os
+import signal
+from contextlib import closing
+
+from ai_meeting.application.chatroom import ChatRoomService
+from ai_meeting.config import AppConfig
+from ai_meeting.domain.errors import MeetingError
+from ai_meeting.storage.database import Database
+
+
+async def serve() -> None:
+    os.umask(0o077)
+    cfg = AppConfig()
+    root = cfg.data_dir
+    # 启动锁只管冷启动，运行锁保证存活期间只有一个通知器。
+    lock = (root / "server.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    chat = ChatRoomService(db=Database(cfg.db_path), config=cfg)
+    routes = {
+        "join": chat.join_channel, "wait": chat.wait_next,
+        "send": chat.submit_reply, "reply": chat.submit_reply,
+        "contact": chat.contact_seat, "leave": chat.leave_channel,
+        "status": chat.get_public_status, "history": chat.get_public_history,
+        "post": chat.user_send, "host": chat.set_channel_host,
+        "tags": chat.set_seat_tags, "discussion": chat.set_free_discussion,
+        "create": chat.create_channel, "channels": chat.list_channels,
+        "end": chat.dissolve_channel, "cancel": chat.cancel_thread,
+        "blind": chat.open_blind_thread, "reveal": chat.reveal_blind_thread_by_member,
+    }
+    stop = asyncio.Event()
+    connections = set()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """连接断开时取消未完成的等待，避免幽灵心跳与代领任务。"""
+        task = asyncio.current_task()
+        connections.add(task)
+        task.add_done_callback(connections.discard)
+        with closing(writer):
+            try:
+                raw = await asyncio.wait_for(reader.readline(), 5)
+                if not raw:
+                    return
+                op, args = json.loads(raw)
+                if op == "stop":
+                    stop.set()
+                    result = {"ok": True}
+                else:
+                    result = routes[op](**args)
+                    if op == "wait":
+                        async with asyncio.TaskGroup() as group:
+                            pending = group.create_task(wait_event(result))
+                            disconnected = group.create_task(reader.read(1))
+                            stopping = group.create_task(stop.wait())
+                            done, remaining = await asyncio.wait(
+                                [pending, disconnected, stopping], return_when=asyncio.FIRST_COMPLETED
+                            )
+                            for task in remaining:
+                                task.cancel()
+                        if disconnected in done:
+                            return
+                        result = pending.result() if pending in done else {"action": "STOP"}
+                    elif inspect.isawaitable(result):
+                        result = await result
+            except MeetingError as exc:
+                result = {"error": exc.message, "code": exc.code.value}
+            except (TimeoutError, ConnectionError):
+                return
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                result = {"error": "本地服务异常，请查看 server.log"}
+            writer.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")
+            await writer.drain()
+
+    socket_path = root / "am.sock"
+    socket_path.unlink(missing_ok=True)
+    try:
+        async with await asyncio.start_unix_server(handle, str(socket_path), limit=1024 * 1024):
+            await stop.wait()
+        if connections:
+            await asyncio.wait(connections, timeout=1)
+    finally:
+        socket_path.unlink(missing_ok=True)
+        lock.close()
+
+
+async def wait_event(request):
+    """保留业务错误，不让 TaskGroup 将其包装成异常组。"""
+    try:
+        return await request
+    except MeetingError as exc:
+        return {"error": exc.message, "code": exc.code.value}
+
+
+if __name__ == "__main__":
+    asyncio.run(serve())

@@ -1,0 +1,219 @@
+"""聊天室派单、心跳、重投和交卷。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from ai_meeting.application.chatroom import ChatRoomService, parse_user_intent
+from ai_meeting.clock import FakeClock
+from ai_meeting.config import AppConfig
+from ai_meeting.domain.errors import MeetingError
+from ai_meeting.storage.database import Database
+
+
+def test_parse_user_intent_rules() -> None:
+    online = ["A", "B", "C"]
+
+    r1 = parse_user_intent("你们审核一下 src/auth.py 代码", online)
+    assert r1.kind == "REVIEW"
+    assert r1.target_path == "src/auth.py"
+    assert r1.participants == ["A", "B", "C"]
+
+    r2 = parse_user_intent("A 席位你作为主持人商量一个缓存方案出来", online)
+    assert r2.kind == "DISCUSS"
+    assert r2.host_seat == "A"
+    assert r2.participants == ["A", "B", "C"]
+
+    r3 = parse_user_intent("@B 这里并发翻倍怎么改？", online)
+    assert r3.kind == "QA"
+    assert r3.participants == ["B"]
+
+    r4 = parse_user_intent("随便聊聊", online, explicit_mode="discuss", explicit_host="C")
+    assert r4.kind == "DISCUSS"
+    assert r4.host_seat == "C"
+
+
+@pytest.mark.asyncio
+async def test_unrelated_notifications_share_wait_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    binding = (await svc.join_channel(seat="A"))["binding"]
+    ticks = iter([0.0, 0.0, 1.0, 2.0])
+    monkeypatch.setattr("ai_meeting.application.chatroom.time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    notify = AsyncMock(side_effect=[True, True, False])
+    monkeypatch.setattr(svc.notifier, "wait_for_change", notify)
+
+    idle = await svc.wait_next(binding=binding, wait_seconds=5)
+    assert [call.kwargs["timeout"] for call in notify.await_args_list] == [5, 4, 3]
+    assert idle["action"] == "WAIT" and idle["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_free_chat_and_seat_delivery(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    a = (await svc.join_channel(seat="A"))["binding"]
+    b = (await svc.join_channel(seat="B"))["binding"]
+    broadcast = await svc.user_send(text="讨论交叉审核")
+    assert broadcast["thread"] is None and broadcast["notified"] == ["A", "B"]
+    assert (await svc.wait_next(binding=a))["seq"] == broadcast["seq"]
+    assert (await svc.wait_next(binding=b))["seq"] == broadcast["seq"]
+    assert (await svc.wait_next(binding=a, ack_seq=broadcast["seq"], wait_seconds=1))["action"] == "WAIT"
+    offline_mention = await svc.user_send(text="@Z 单独找离线席位", mode="chat")
+    assert offline_mention["thread"] is None and offline_mention["notified"] == []
+    chat = await svc.user_send(text="@b 讨论审核", mode="auto")
+    assert chat["notified"] == ["B"] and chat["thread"] is None
+    assert not svc.get_channel_state()["threads"]
+    assert (await svc.wait_next(binding=b, ack_seq=broadcast["seq"]))["seq"] == chat["seq"]
+    note = await svc.contact_seat(binding=a, to_seat="B", content="补充背景")
+    msg = await svc.wait_next(binding=b, ack_seq=chat["seq"])
+    assert msg["seq"] == note["seq"] and msg["from"] == "A"
+    with pytest.raises(MeetingError):
+        await svc.contact_seat(binding=a, to_seat="A", content="循环")
+    with pytest.raises(MeetingError):
+        await svc.contact_seat(binding=a, to_seat="C", content="离线")
+    await svc.user_send(text="@A 分析", mode="qa")
+    parent = await svc.wait_next(binding=a)
+    job = await svc.contact_seat(binding=a, to_seat="B", content="核查", delegate=True)
+    with pytest.raises(MeetingError):
+        await svc.contact_seat(binding=b, to_seat="A", content="回派", delegate=True)
+    # 即使未确认刚收到的提醒，也能领取后续任务。
+    task = await svc.wait_next(binding=b)
+    assert task["kind"] == "DELEGATE" and task["thread_id"] == job["thread_id"]
+    args = dict(binding=b, thread_id=job["thread_id"], task_id=task["task_id"], content="核查完毕")
+    receipt = await svc.submit_reply(**args)
+    assert receipt["thread_done"] and await svc.submit_reply(**args) == receipt
+    result = await svc.wait_next(binding=a, skip_task_id=parent["task_id"])
+    assert result["type"] == "RESULT" and result["content"] == "核查完毕"
+    a = (await svc.join_channel(seat="A"))["binding"]
+    assert await svc.wait_next(binding=a) == result
+    assert (await svc.wait_next(binding=a, ack_seq=result["seq"]))["task_id"] == parent["task_id"]
+
+
+@pytest.mark.asyncio
+async def test_optional_cross_review(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    a = (await svc.join_channel(seat="A"))["binding"]
+    b = (await svc.join_channel(seat="B"))["binding"]
+    assert parse_user_intent("@a 审核", ["A", "B"], explicit_mode="review").participants == ["A"]
+    await svc.user_send(text="方案", mode="discuss", cross_review=False, host_seat="A")
+    for binding in (a, b):
+        task = await svc.wait_next(binding=binding)
+        await svc.submit_reply(
+            binding=binding, thread_id=task["thread_id"], task_id=task["task_id"], content="建议",
+        )
+    assert (await svc.wait_next(binding=a))["phase"] == "SYNTHESIZING"
+
+
+@pytest.mark.asyncio
+async def test_redelivered_flag_and_result_delivery_once(tmp_path: Path) -> None:
+    """验证 TASK 的 redelivered 标记、同参重交幂等、委派结果只投递一次及完成后不再领取。"""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    clk = FakeClock()
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=clk)
+    a = (await svc.join_channel(seat="A"))["binding"]
+    b = (await svc.join_channel(seat="B"))["binding"]
+
+    job = await svc.contact_seat(binding=a, to_seat="B", content="核查", delegate=True)
+
+    # 首次领取：redelivered=False
+    first = await svc.wait_next(binding=b, wait_seconds=1)
+    assert first["action"] == "TASK"
+    assert first["redelivered"] is False
+
+    # 租约内同一会话不重复领取
+    again = await svc.wait_next(binding=b, wait_seconds=1)
+    assert again["action"] == "WAIT"
+
+    # 同席重连释放旧租约，立即恢复领取且标记重投
+    b2 = (await svc.join_channel(seat="B"))["binding"]
+    recovered = await svc.wait_next(binding=b2, wait_seconds=1)
+    assert recovered["action"] == "TASK"
+    assert recovered["task_id"] == first["task_id"]
+    assert recovered["redelivered"] is True
+
+    # 重连后租约内仍不重复领取，推进时钟超过租期后可重投
+    assert (await svc.wait_next(binding=b2, wait_seconds=1))["action"] == "WAIT"
+    clk.advance(seconds=svc.task_lease_seconds + 1)
+    expired = await svc.wait_next(binding=b2, wait_seconds=1)
+    assert expired["action"] == "TASK"
+    assert expired["task_id"] == first["task_id"]
+    assert expired["redelivered"] is True
+
+    # 同参重交返回原回执
+    args = dict(binding=b2, thread_id=job["thread_id"], task_id=first["task_id"], content="核查完毕")
+    receipt = await svc.submit_reply(**args)
+    assert receipt["thread_done"] is True
+    assert await svc.submit_reply(**args) == receipt
+
+    # 委派人只收到一次 RESULT，确认后不再投递
+    result = await svc.wait_next(binding=a, wait_seconds=1)
+    assert result["action"] == "MESSAGE" and result["type"] == "RESULT"
+    assert result["content"] == "核查完毕"
+    assert (await svc.wait_next(binding=a, ack_seq=result["seq"], wait_seconds=1))["action"] == "WAIT"
+    assert (await svc.wait_next(binding=a, wait_seconds=1))["action"] == "WAIT"
+
+    # 幂等重交不会产生第二条 RESULT
+    assert await svc.submit_reply(**args) == receipt
+    assert (await svc.wait_next(binding=a, wait_seconds=1))["action"] == "WAIT"
+
+    # 完成后受委派人不再重复领取该任务
+    assert (await svc.wait_next(binding=b2, wait_seconds=1))["action"] == "WAIT"
+
+
+@pytest.mark.asyncio
+async def test_repeated_topic_followup_survives_context_window(tmp_path: Path) -> None:
+    """原题同文追问即使在长线程中也必须可见。"""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    binding = (await svc.join_channel(seat="A"))["binding"]
+    topic = "重新核对上次结果"
+    tid = (await svc.user_send(text=topic, mode="qa"))["thread"]["thread_id"]
+    for i in range(9):
+        task = await svc.wait_next(binding=binding, wait_seconds=1)
+        if i:
+            assert task["context"][-1]["text"] == topic
+        await svc.submit_reply(binding=binding, thread_id=tid, task_id=task["task_id"], content=f"核对 {i}")
+        await svc.thread_followup(thread_id=tid, text=topic)
+
+
+@pytest.mark.asyncio
+async def test_join_channel_auto_assigns_seats_atomically(tmp_path: Path) -> None:
+    """未传 seat 时按 A→Z 顺延分配空席，离席后可复用空位，并发调用不撞席，满 26 席报冲突。"""
+    import asyncio
+    import string
+    from ai_meeting.domain.enums import ErrorCode
+    from ai_meeting.domain.errors import MeetingError
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+
+    first = await svc.join_channel(channel_id="103", display_name="Client1")
+    second = await svc.join_channel(channel_id="103", seat="   ", display_name="Client2")
+    assert first["seat"] == "A"
+    assert second["seat"] == "B"
+
+    # A 席离开后，下次自动分配应补回 A 席；再下次顺延到 C 席
+    await svc.leave_channel(channel_id="103", binding=first["binding"])
+    refill = await svc.join_channel(channel_id="103")
+    third = await svc.join_channel(channel_id="103")
+    assert refill["seat"] == "A" and refill["display_name"] == "A席"
+    assert third["seat"] == "C" and third["display_name"] == "C席"
+
+    # 并发无 seat 加入应分配互不冲突的连续席位
+    concurrent = await asyncio.gather(
+        *(svc.join_channel(channel_id="103", display_name=f"P{i}") for i in range(4))
+    )
+    assert sorted(r["seat"] for r in concurrent) == ["D", "E", "F", "G"]
+
+    # 填满剩余 A–Z 席位后，继续缺省加入应返回 REQUEST_CONFLICT
+    for _ in range(len(string.ascii_uppercase) - 7):
+        await svc.join_channel(channel_id="103")
+    with pytest.raises(MeetingError) as exc:
+        await svc.join_channel(channel_id="103")
+    assert exc.value.code == ErrorCode.REQUEST_CONFLICT

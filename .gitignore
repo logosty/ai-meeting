@@ -7,9 +7,6 @@ dist/
 build/
 *.app/
 
-frontend/node_modules/
-frontend/dist/
-
 .idea/
 .vscode/
 .DS_Store
@@ -18,6 +15,4 @@ frontend/dist/
 *.db-wal
 *.db-shm
 *.bak
-admin_token
-server.pid
 logs/

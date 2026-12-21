@@ -8,7 +8,8 @@ from pathlib import Path
 
 
 def default_migrations_dir() -> Path:
-    return Path(__file__).resolve().parents[3] / "migrations"
+    packaged = Path(__file__).resolve().parents[1] / "migrations"
+    return packaged if packaged.is_dir() else Path(__file__).resolve().parents[3] / "migrations"
 
 
 def run_migrations(conn: sqlite3.Connection, migrations_dir: Path | None = None) -> list[int]:

@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS chat_members (
     seat TEXT NOT NULL,
     display_name TEXT NOT NULL,
     role_hint TEXT NOT NULL DEFAULT '',
-    adapter_type TEXT NOT NULL DEFAULT 'mcp',
+    adapter_type TEXT NOT NULL DEFAULT 'cli',
     binding_hash TEXT NOT NULL,
     last_delivered_seq INTEGER NOT NULL DEFAULT 0,
     empty_waits INTEGER NOT NULL DEFAULT 0,

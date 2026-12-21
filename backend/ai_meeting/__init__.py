@@ -1,3 +1,3 @@
-"""AI Meeting 本机多 IDE MCP 协作协调服务。"""
+"""AI Meeting 本地 CLI 协作服务。"""
 
-__version__ = "0.1.0"
+__version__ = "3.0.0"

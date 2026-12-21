@@ -1,9 +1,0 @@
-# Codex MCP 配置样例（若环境已安装 Codex）
-[mcp_servers.ai-meeting]
-url = "http://127.0.0.1:8765/mcp"
-
-# 若需 stdio 转接：
-# [mcp_servers.ai-meeting-stdio]
-# command = "/path/to/ai-meeting/.venv/bin/ai-meeting-stdio"
-# args = []
-# env = { AI_MEETING_MCP_URL = "http://127.0.0.1:8765/mcp" }

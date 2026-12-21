@@ -1,216 +1,262 @@
-"""AI Meeting 本机命令行入口：start、stop、status、doctor、backup、restore、token、config-snippet。"""
+"""AI Meeting 轻量客户端。只用标准库，不加载 Web 或模型 SDK。"""
 
-from __future__ import annotations
-
-import asyncio
+import argparse
+import fcntl
+import hashlib
 import json
 import os
-import signal
+import secrets
+import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-import httpx
-import typer
-import uvicorn
-
-from ai_meeting import __version__
-from ai_meeting.api.app import create_app
-from ai_meeting.application.security import load_or_create_admin_token, redact_text
-from ai_meeting.application.service import MeetingService
-from ai_meeting.config import AppConfig
-from ai_meeting.storage.database import Database
-
-cli = typer.Typer(help="AI Meeting 本机多 IDE 协作协调服务")
+from ai_meeting.config import default_data_dir
 
 
-@cli.command()
-def version() -> None:
-    """显示版本号。"""
-    typer.echo(f"ai-meeting {__version__}")
+def connect(root: Path, start: bool) -> socket.socket:
+    """仅在第一次需要服务时启动，在锁内复查其他 IDE 的启动结果。"""
+    path = str(root / "am.sock")
 
-
-@cli.command()
-def start(
-    host: str = typer.Option("127.0.0.1", help="监听地址（仅限本机回环）"),
-    port: int = typer.Option(8765, help="监听端口"),
-    daemon: bool = typer.Option(False, "--daemon", "-d", help="后台守护启动并写入 PID 文件"),
-) -> None:
-    """启动 AI Meeting 单进程服务。"""
-    cfg = AppConfig(host=host, port=port)
-    cfg.ensure_dirs()
-    if daemon:
-        if cfg.pid_path.exists():
-            try:
-                old_pid = int(cfg.pid_path.read_text().strip())
-                os.kill(old_pid, 0)
-                typer.echo(f"服务已在运行中 (PID={old_pid})。")
-                raise typer.Exit(1)
-            except OSError:
-                cfg.pid_path.unlink(missing_ok=True)
-        with open(cfg.log_path, "a", encoding="utf-8") as log_f:
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "ai_meeting.cli", "start", "--host", cfg.host, "--port", str(cfg.port)],
-                stdout=log_f,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        cfg.pid_path.write_text(str(proc.pid), encoding="utf-8")
-        for _ in range(30):
-            try:
-                if httpx.get(f"http://{cfg.host}:{cfg.port}/health", timeout=0.3).status_code == 200:
-                    break
-            except Exception:
-                time.sleep(0.1)
-        typer.echo(f"AI Meeting 已后台启动 (PID={proc.pid}) -> http://{cfg.host}:{cfg.port}")
-        return
-
-    cfg.pid_path.write_text(str(os.getpid()), encoding="utf-8")
-    try:
-        app = create_app(config=cfg)
-        uvicorn.run(app, host=cfg.host, port=cfg.port, workers=1, log_level="info")
-    finally:
-        cfg.pid_path.unlink(missing_ok=True)
-
-
-@cli.command()
-def stop() -> None:
-    """停止后台运行的 AI Meeting 服务。"""
-    cfg = AppConfig()
-    if not cfg.pid_path.exists():
-        typer.echo("未检测到运行中的 PID 文件。")
-        return
-    pid = int(cfg.pid_path.read_text().strip())
-    try:
-        os.kill(pid, signal.SIGTERM)
-        for _ in range(20):
-            time.sleep(0.15)
-            try:
-                os.kill(pid, 0)
-            except OSError:
-                break
-        typer.echo(f"已停止服务 (PID={pid})。")
-    except ProcessLookupError:
-        typer.echo("进程已不存在，清理 PID 文件。")
-    finally:
-        cfg.pid_path.unlink(missing_ok=True)
-
-
-@cli.command()
-def status(
-    host: str = typer.Option("127.0.0.1", help="监听地址"),
-    port: int = typer.Option(8765, help="监听端口"),
-) -> None:
-    """查看本地服务健康状态。"""
-    try:
-        r = httpx.get(f"http://{host}:{port}/health", timeout=1.5)
-        typer.echo(r.text)
-    except Exception as exc:
-        typer.echo(f"服务未运行或不可达 ({host}:{port}): {exc}")
-        raise typer.Exit(1)
-
-
-@cli.command()
-def doctor(
-    host: str = typer.Option("127.0.0.1", help="监听地址"),
-    port: int = typer.Option(8765, help="监听端口"),
-) -> None:
-    """运行脱敏诊断检查（端口、版本、迁移、传输、策略与最近握手）。"""
-    cfg = AppConfig(host=host, port=port)
-    svc = MeetingService(config=cfg)
-    report = svc.doctor_report()
-    try:
-        r = httpx.get(f"http://{cfg.host}:{cfg.port}/health", timeout=1.0)
-        report["http_listening"] = r.status_code == 200
-    except Exception:
-        report["http_listening"] = False
-    typer.echo(redact_text(json.dumps(report, ensure_ascii=False, indent=2)))
-
-
-@cli.command()
-def backup(
-    output: Path | None = typer.Option(None, help="备份输出文件路径（默认写入 backups/ 目录）"),
-) -> None:
-    """使用 SQLite 在线一致性备份导出数据库副本（只读源库，不触发迁移）。"""
-    cfg = AppConfig()
-    if not cfg.db_path.exists():  # type: ignore[union-attr]
-        typer.echo(f"错误：数据库文件不存在: {cfg.db_path}")
-        raise typer.Exit(1)
-    target = output or (cfg.backups_dir / f"ai-meeting-{int(time.time())}.db")
-    saved = Database.backup_file_to(cfg.db_path, target)  # type: ignore[arg-type]
-    typer.echo(f"备份完成: {saved}")
-
-
-@cli.command()
-def restore(
-    backup_file: Path = typer.Argument(..., help="要恢复的备份数据库文件路径"),
-) -> None:
-    """停服校验后从备份恢复数据库，并自动保留旧库副本。"""
-    cfg = AppConfig()
-    if cfg.pid_path.exists():
+    def dial():
+        client = socket.socket(socket.AF_UNIX)
         try:
-            pid = int(cfg.pid_path.read_text().strip())
-            os.kill(pid, 0)
-            typer.echo("错误：请先运行 ai-meeting stop 停止服务后再执行恢复。")
-            raise typer.Exit(1)
+            client.settimeout(3)
+            client.connect(path)
+            return client
         except OSError:
-            pass
-    preserved = Database.restore_from(backup_file, cfg.db_path)  # type: ignore[arg-type]
-    typer.echo(f"恢复成功。原数据库已保留为: {preserved}")
+            client.close()
+            raise
+
+    offline = (FileNotFoundError, ConnectionRefusedError)
+    try:
+        return dial()
+    except offline:
+        if not start:
+            raise ValueError("服务未运行") from None
+    with (root / "start.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return dial()
+        except offline:
+            with (root / "server.log").open("ab") as log:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-m", "ai_meeting.local_server"],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                    start_new_session=True, cwd=root,
+                )
+            for _ in range(150):
+                time.sleep(0.03)
+                try:
+                    return dial()
+                except offline:
+                    if proc.poll() is not None:
+                        break
+            raise ValueError(f"启动失败，请查看 {root / 'server.log'}") from None
 
 
-@cli.command()
-def token() -> None:
-    """显示本机管理令牌（用于登录 Web 管理面板）。"""
-    cfg = AppConfig()
-    cfg.ensure_dirs()
-    tok = load_or_create_admin_token(cfg.admin_token_path)
-    typer.echo(tok)
+def request(root, op, args):
+    """只有等待可以安全重连，发送中断时禁止盲目重放。"""
+    data = json.dumps([op, args], ensure_ascii=False).encode() + b"\n"
+    if len(data) > 1024 * 1024:
+        raise ValueError("请求过大")
+    for attempt in range(3):
+        try:
+            with connect(root, op != "stop") as client:
+                client.settimeout(90 if op == "wait" else 15)
+                client.sendall(data)
+                with client.makefile("rb") as stream:
+                    line = stream.readline()
+                if not line.endswith(b"\n"):
+                    raise ConnectionError("服务已断开")
+                result = json.loads(line)
+                if isinstance(result, dict) and "error" in result:
+                    raise ValueError(result["error"])
+                return result
+        except (ConnectionError, TimeoutError):
+            if op != "wait" or attempt == 2:
+                raise ValueError("连接中断，请核对状态，勿重复提交") from None
+            time.sleep(0.2)
 
 
-@cli.command("config-snippet")
-def config_snippet(port: int = typer.Option(8765, help="服务端口")) -> None:
-    """打印脱敏后的各 IDE MCP 配置样例。"""
-    snippet = {
-        "mcpServers": {
-            "ai-meeting": {"url": f"http://127.0.0.1:{port}/mcp"},
-        }
-    }
-    typer.echo(json.dumps(snippet, ensure_ascii=False, indent=2))
+def parse():
+    parser = argparse.ArgumentParser(prog="am", description="AI Meeting 本地聊天室")
+    parser.add_argument("-s", "--session", default=os.getenv("AM_SESSION") or os.getenv("CODEX_THREAD_ID"))
+    parser.add_argument("-c", "--channel", default="lobby")
+    sub = parser.add_subparsers(dest="op", required=True)
+    for name in ("status", "leave", "channels", "stop", "end"):
+        sub.add_parser(name)
+    join = sub.add_parser("join")
+    join.add_argument("display_name")
+    join.add_argument("--seat", default="")
+    join.add_argument("--role", dest="role_hint", default="")
+    join.add_argument("--invite", dest="invite_code", default="")
+    join.add_argument("--replace", action="store_true", help="显式替换本会话旧席")
+    wait = sub.add_parser("wait")
+    wait.add_argument("--seconds", type=int, help="总等待上限，默认持续等到事件或休眠")
+    wait.add_argument("--skip", dest="skip_task_id")
+    wait.add_argument("--forever", action="store_true", help="持续待命，忽略空闲休眠")
+    sub.add_parser("send").add_argument("content")
+    reply = sub.add_parser("reply")
+    reply.add_argument("content")
+    reply.add_argument("--task", dest="task_id")
+    contact = sub.add_parser("contact")
+    contact.add_argument("to_seat")
+    contact.add_argument("content")
+    contact.add_argument("--delegate", dest="delegate", action="store_true")
+    history = sub.add_parser("history")
+    history.add_argument("--after", dest="after_seq", type=int, default=0)
+    history.add_argument("--limit", type=int, default=10)
+    post = sub.add_parser("post", help="用户从终端发言或派任务")
+    post.add_argument("text")
+    post.add_argument("--mode", choices=("chat", "qa", "discuss", "review", "blind"), default="chat")
+    post.add_argument("--to", dest="target_seats", nargs="+")
+    post.add_argument("--host", dest="host_seat")
+    post.add_argument("--path", dest="target_path", default="")
+    sub.add_parser("host").add_argument("seat")
+    tags = sub.add_parser("tags")
+    tags.add_argument("seat")
+    tags.add_argument("tags", nargs="*")
+    discussion = sub.add_parser("discussion")
+    discussion.add_argument("enabled", choices=("on", "off"))
+    discussion.add_argument("--limit", type=int)
+    sub.add_parser("create").add_argument("topic", nargs="?", default="")
+    sub.add_parser("blind").add_argument("topic")
+    sub.add_parser("reveal").add_argument("thread_id")
+    sub.add_parser("cancel").add_argument("thread_id")
+    return vars(parser.parse_args())
 
 
-@cli.command("room-status")
-def room_status(code: str = typer.Option("", help="按会议短号过滤（可选）")) -> None:
-    """查看本地数据库中的会议列表与状态（只读，不泄露 binding）。"""
-    cfg = AppConfig()
-    db = Database(cfg.db_path)  # type: ignore[arg-type]
-    with db.read() as conn:
-        if code:
-            rows = conn.execute(
-                "SELECT room_id, code, topic, mode, status, phase, outcome, updated_at FROM rooms WHERE code = ? ORDER BY created_at DESC",
-                (code,),
-            ).fetchall()
+def wait_for_event(root, args, state):
+    seconds = args.pop("seconds")
+    forever = args.pop("forever")
+    if seconds is not None and seconds < 1:
+        raise ValueError("--seconds 必须为正数")
+    deadline = time.monotonic() + seconds if seconds else None
+    args["ack_seq"] = state.get("ack")
+    while True:
+        if deadline is not None:
+            args["wait_seconds"] = max(1, min(60, round(deadline - time.monotonic())))
+        result = request(root, "wait", args)
+        args["ack_seq"] = None
+        action = result.get("action")
+        if action != "WAIT" and not (forever and action == "HOLD"):
+            return result
+        if deadline is not None and time.monotonic() >= deadline - 0.01:
+            return {"action": "WAIT"}
+
+
+def emit(result):
+    if isinstance(result, dict):
+        for key in ("ok", "next_step", "reply_instruction", "binding"):
+            result.pop(key, None)
+        if result.get("action") in ("MESSAGE", "WAIT", "HOLD"):
+            result.pop("hint", None)
+        if result.get("action") in ("MESSAGE", "TASK"):
+            for key in ("redelivered", "free_discussion", "context"):
+                if not result.get(key):
+                    result.pop(key, None)
+            if result.get("channel_id") == "lobby":
+                result.pop("channel_id")
+        result = {k: v for k, v in result.items() if v is not None and v != ""}
+    print(json.dumps("OK" if result == {} else result, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
+def run():
+    args = parse()
+    op = args.pop("op")
+    session = args.pop("session")
+    channel = args.pop("channel")
+    os.umask(0o077)
+    root = default_data_dir()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+        raise ValueError(f"请确保数据目录仅本人可访问 (0700) {root}")
+    if op not in ("stop", "channels", "create", "cancel"):
+        args["channel_id"] = channel
+    if op == "discussion":
+        args["enabled"] = args["enabled"] == "on"
+    if op not in ("join", "wait", "send", "reply", "leave", "contact", "blind", "reveal"):
+        emit(request(root, op, args))
+        return
+
+    generated = not session
+    if generated and op != "join":
+        raise ValueError("请用 am -s 会话号 操作本次入席")
+    session = session or secrets.token_hex(6)
+    key = hashlib.sha256(json.dumps([session, channel]).encode()).hexdigest()
+    sessions = root / "sessions"
+    sessions.mkdir(exist_ok=True)
+    path = sessions / key
+    with path.with_suffix(".lock").open("a") as lock:
+        if op in ("join", "wait", "leave", "reply"):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("本会话已有操作等待中，请先结束原命令") from None
+        state = json.loads(path.read_text()) if path.exists() else {}
+        if op == "join":
+            replace = args.pop("replace")
+            if state and not replace:
+                raise ValueError("已有记录，请直接 wait，失效后仅在明确授权时 --replace")
+            if state and replace:
+                if args["seat"] and args["seat"].upper() != state["seat"]:
+                    raise ValueError("更换席位前必须先离席")
+                args["seat"] = state["seat"]
+            result = request(root, op, dict(args, adapter_type="cli"))
+            state = {"binding": result.pop("binding"), "seat": result["seat"], "tasks": {}}
+            result.pop("online_members", None)
+            result.pop("member_id", None)
+            if generated:
+                result["session"] = session
         else:
-            rows = conn.execute(
-                "SELECT room_id, code, topic, mode, status, phase, outcome, updated_at FROM rooms ORDER BY created_at DESC LIMIT 20"
-            ).fetchall()
-        typer.echo(json.dumps([dict(r) for r in rows], ensure_ascii=False, indent=2))
+            if not state:
+                raise ValueError("找不到本会话的入席记录，请检查 -s 和 -c")
+            args["binding"] = state["binding"]
+            tasks = state["tasks"]
+            if op == "wait":
+                result = wait_for_event(root, args, state)
+                if result.get("action") == "MESSAGE":
+                    state["ack"] = result["seq"]
+                else:
+                    state.pop("ack", None)
+                if result.get("action") == "TASK":
+                    tasks[result["task_id"]] = [result["thread_id"], result.pop("reply_type")]
+            else:
+                if op == "reply":
+                    task = args["task_id"]
+                    if not task and len(tasks) == 1:
+                        task = next(iter(tasks))
+                    if task not in tasks:
+                        raise ValueError("请用 --task 指定已领取的任务")
+                    args["ack_seq"] = state.pop("ack", None)
+                    args["task_id"] = task
+                    args["thread_id"], args["msg_type"] = tasks[task]
+                result = request(root, op, args)
+                if op == "reply":
+                    tasks.pop(task)
+        if op == "leave" or result.get("action") == "REMOVED":
+            path.unlink(missing_ok=True)
+        elif op in ("join", "reply", "wait"):
+            # 消息交给终端后，下次等待才确认。中断时宁可重复，不提前丢弃。
+            if result.get("action") == "MESSAGE":
+                emit(result.copy())
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state))
+            tmp.replace(path)
+            if result.get("action") == "MESSAGE":
+                return
+        emit(result)
 
 
-@cli.command("room-stop")
-def room_stop(
-    room_id: str = typer.Argument(..., help="要终止的会议 room_id"),
-    reason: str = typer.Option("命令行人工终止", help="终止原因"),
-) -> None:
-    """通过本机管理命令强制终止指定会议并生成阶段报告。"""
-    svc = MeetingService(config=AppConfig())
-    res = asyncio.run(svc.admin_stop_room(room_id=room_id, reason=reason))
-    typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
-
-
-def main() -> None:
-    cli()
+def main():
+    try:
+        run()
+    except (OSError, ValueError) as exc:
+        sys.exit(f"am: {exc}")
+    except KeyboardInterrupt:
+        sys.exit(130)
 
 
 if __name__ == "__main__":

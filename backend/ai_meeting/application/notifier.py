@@ -1,4 +1,4 @@
-"""会议事件异步通知器，用于 MCP 长轮询唤醒。"""
+"""会议事件异步通知器，用于 CLI 长轮询唤醒。"""
 
 import asyncio
 from collections import defaultdict

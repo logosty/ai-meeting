@@ -4,7 +4,7 @@ from ai_meeting.domain.enums import ErrorCode
 
 
 class MeetingError(Exception):
-    """可映射为标准 MCP/HTTP 错误信封的业务异常。"""
+    """聊天室业务异常。"""
 
     def __init__(
         self,
