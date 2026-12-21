@@ -824,7 +824,7 @@ class ChatRoomService:
         return targets
 
     def clear_channel(self, *, channel_id: str, through: int) -> dict[str, Any]:
-        """仅更新公开消息的显示起点，传零恢复历史，不修改投递确认和任务。"""
+        """更新公开消息的显示起点，传零恢复历史，不修改任务状态，并清理已清屏普通群聊的待投递标记。"""
         with self.db.write() as conn:
             row = conn.execute(
                 "SELECT cleared_before_seq FROM chat_channels WHERE channel_id = ?", (channel_id,)
@@ -835,6 +835,19 @@ class ChatRoomService:
                 raise MeetingError(ErrorCode.INVALID_PAYLOAD, "清屏位置无效，请刷新频道。")
             cursor = max(row["cleared_before_seq"], through) if through else 0
             conn.execute("UPDATE chat_channels SET cleared_before_seq = ? WHERE channel_id = ?", (cursor, channel_id))
+            if cursor > 0:
+                # 清理已清屏普通群聊的 pending，防止重连或恢复历史后重放旧消息；保留任务与线程提醒。
+                conn.execute(
+                    """UPDATE chat_messages
+                       SET meta_json = json_set(meta_json, '$.pending', json('[]'))
+                       WHERE channel_id = ? AND seq <= ? AND visibility = 'PUBLIC'
+                         AND msg_type = 'CHAT' AND thread_id IS NULL
+                         AND json_array_length(meta_json, '$.pending') > 0""",
+                    (channel_id, cursor),
+                )
+        if cursor > 0:
+            for key in [k for k in self._msg_deliveries if k[0] == channel_id and k[2] <= cursor]:
+                del self._msg_deliveries[key]
         return {"ok": True, "cleared_before_seq": cursor}
 
     async def delete_channel(self, *, channel_id: str, created_at: str, latest_seq: int) -> dict[str, Any]:
@@ -1196,14 +1209,19 @@ class ChatRoomService:
         member_id = member["member_id"]
         floor_key = (channel_id, seat)
         floor = self._pending_floor.get(floor_key, 0)
+        ch_row = conn.execute(
+            "SELECT cleared_before_seq FROM chat_channels WHERE channel_id = ?", (channel_id,)
+        ).fetchone()
+        cleared_before = int(ch_row["cleared_before_seq"] or 0) if ch_row else 0
         max_seq = self._next_seq(conn, channel_id) - 1
         rows = conn.execute(
             """SELECT seq, sender_seat, sender_type, content, thread_id, msg_type
                FROM chat_messages
                WHERE channel_id = ? AND seq > ? AND visibility = 'PUBLIC'
                  AND EXISTS (SELECT 1 FROM json_each(meta_json, '$.pending') WHERE value = ?)
+                 AND NOT (msg_type = 'CHAT' AND thread_id IS NULL AND seq <= ?)
                ORDER BY seq ASC""",
-            (channel_id, floor, seat),
+            (channel_id, floor, seat, cleared_before),
         ).fetchall()
         if not rows:
             self._pending_floor[floor_key] = max_seq
@@ -2790,7 +2808,7 @@ class ChatRoomService:
             if cursor <= 0:
                 rows = conn.execute(
                     """SELECT seq, thread_id, sender_type, sender_seat, sender_name,
-                              msg_type, content, created_at
+                              msg_type, target_seats_json, content, created_at
                        FROM chat_messages
                        WHERE channel_id = ? AND visibility = 'PUBLIC' AND seq > ?
                        ORDER BY seq DESC LIMIT ?""",
@@ -2800,25 +2818,32 @@ class ChatRoomService:
             else:
                 rows = conn.execute(
                     """SELECT seq, thread_id, sender_type, sender_seat, sender_name,
-                              msg_type, content, created_at
+                              msg_type, target_seats_json, content, created_at
                        FROM chat_messages
                        WHERE channel_id = ? AND visibility = 'PUBLIC' AND seq > ?
                        ORDER BY seq ASC LIMIT ?""",
                     (channel_id, max(cursor, cleared_before), clamped_limit),
                 ).fetchall()
 
-        messages = [
-            {
-                "seq": int(r["seq"]),
-                "thread_id": r["thread_id"],
-                "from": r["sender_name"] or r["sender_seat"] or r["sender_type"],
-                "seat": r["sender_seat"],
-                "type": r["msg_type"],
-                "content": r["content"],
-                "created_at": r["created_at"],
-            }
-            for r in rows
-        ]
+        messages = []
+        for r in rows:
+            try:
+                raw_targets = json.loads(r["target_seats_json"] or "[]")
+                targets = [t for t in raw_targets if isinstance(t, str) and t.strip()]
+            except (json.JSONDecodeError, TypeError):
+                targets = []
+            messages.append(
+                {
+                    "seq": int(r["seq"]),
+                    "thread_id": r["thread_id"],
+                    "from": r["sender_name"] or r["sender_seat"] or r["sender_type"],
+                    "seat": r["sender_seat"],
+                    "type": r["msg_type"],
+                    "target_seats": targets,
+                    "content": r["content"],
+                    "created_at": r["created_at"],
+                }
+            )
         return {
             "ok": True,
             "channel_id": channel_id,

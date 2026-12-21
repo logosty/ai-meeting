@@ -42,6 +42,7 @@ async def serve() -> None:
         "blind": chat.open_blind_thread, "reveal": chat.reveal_blind_thread_by_member,
     }
     stop = asyncio.Event()
+    explicit_stop = False
     connections = set()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -49,6 +50,7 @@ async def serve() -> None:
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """连接断开时取消未完成的等待，避免幽灵心跳与代领任务。"""
+        nonlocal explicit_stop
         task = asyncio.current_task()
         connections.add(task)
         task.add_done_callback(connections.discard)
@@ -59,6 +61,7 @@ async def serve() -> None:
                     return
                 op, args = json.loads(raw)
                 if op == "stop":
+                    explicit_stop = True
                     stop.set()
                     result = {"ok": True}
                 else:
@@ -75,7 +78,13 @@ async def serve() -> None:
                                 task.cancel()
                         if disconnected in done:
                             return
-                        result = pending.result() if pending in done else {"action": "STOP"}
+                        if pending in done:
+                            result = pending.result()
+                        elif explicit_stop:
+                            result = {"action": "STOP"}
+                        else:
+                            # SIGTERM/SIGINT 多为重启场景，直接断开让 wait --forever 走退避重连，避免误停。
+                            return
                     elif inspect.isawaitable(result):
                         result = await result
             except MeetingError as exc:

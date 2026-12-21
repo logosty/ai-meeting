@@ -78,7 +78,7 @@ struct Bubble: View {
     var body: some View {
         Group {
             if message.type == "SYSTEM" || (message.from == "SYSTEM" && (message.seat ?? "").isEmpty) {
-                Text(message.content).font(.system(size:12)).multilineTextAlignment(.center)
+                Text("#\(message.seq)  \(message.content)").font(.system(size:12)).multilineTextAlignment(.center)
                     .foregroundColor(.secondary).textSelection(.enabled)
             } else {
                 HStack(alignment:.top, spacing:10) {
@@ -88,6 +88,14 @@ struct Bubble: View {
                         HStack(spacing:8) {
                             Text(message.from).font(.system(size:13,weight:.semibold))
                             if message.type == "RESULT" { Text("交付结果").font(.caption).foregroundColor(mint) }
+                            if let targets = message.target_seats, !targets.isEmpty {
+                                Text(targets.map { "@\($0)" }.joined(separator: " "))
+                                    .font(.system(size:11, weight:.medium))
+                                    .foregroundColor(ink)
+                                    .padding(.horizontal,6).padding(.vertical,1)
+                                    .background(ink.opacity(0.11), in: Capsule())
+                            }
+                            Text("#\(message.seq)").font(.system(size:11, design:.monospaced)).foregroundColor(.secondary)
                             Text(message.time).font(.system(size:11)).foregroundColor(.secondary)
                         }
                         Text(message.content).font(.system(size:14)).lineSpacing(4)

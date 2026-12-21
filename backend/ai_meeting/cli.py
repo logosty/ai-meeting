@@ -56,7 +56,7 @@ def connect(root: Path, start: bool) -> socket.socket:
             raise ValueError(f"启动失败，请查看 {root / 'server.log'}") from None
 
 
-def request(root, op, args):
+def request(root, op, args, *, raise_transient=False):
     """只有等待可以安全重连，发送中断时禁止盲目重放。"""
     data = json.dumps([op, args], ensure_ascii=False).encode() + b"\n"
     if len(data) > 1024 * 1024:
@@ -76,6 +76,8 @@ def request(root, op, args):
                 return result
         except (ConnectionError, TimeoutError):
             if op != "wait" or attempt == 2:
+                if raise_transient:
+                    raise
                 raise ValueError("连接中断，请核对状态，勿重复提交") from None
             time.sleep(0.2)
 
@@ -141,10 +143,20 @@ def wait_for_event(root, args, state):
         raise ValueError("--seconds 必须为正数")
     deadline = time.monotonic() + seconds if seconds else None
     args["ack_seq"] = state.get("ack")
+    failures = 0
     while True:
         if deadline is not None:
             args["wait_seconds"] = max(1, min(60, round(deadline - time.monotonic())))
-        result = request(root, "wait", args)
+        try:
+            result = request(root, "wait", args, raise_transient=bool(forever))
+            failures = 0
+        except (ConnectionError, TimeoutError, OSError):
+            if not forever:
+                raise
+            # 持续待命遇服务端重启或短暂断连时退避重连；业务错误（ValueError）不吞掉。
+            failures += 1
+            time.sleep(min(15, 2 ** min(failures - 1, 4)))
+            continue
         args["ack_seq"] = None
         action = result.get("action")
         if action != "WAIT" and not (forever and action == "HOLD"):

@@ -53,6 +53,7 @@ struct Message: Decodable, Equatable, Identifiable {
     let seq: Int
     let type, from, content, created_at: String
     let seat, thread_id: String?
+    let target_seats: [String]?
     var id: Int { seq }
     var mine: Bool { from == "我" && (seat ?? "").isEmpty }
     var time: String {
