@@ -81,8 +81,14 @@ struct Avatar: View {
 }
 
 struct Timeline: View {
+    private struct BottomAnchorKey: PreferenceKey {
+        static let defaultValue: CGFloat = 0
+        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+    }
+
     @EnvironmentObject var m: Meeting
     @State private var follow = true
+    @State private var pendingScroll = false
     var visible: [Message] {
         m.search.isEmpty ? m.messages : m.messages.filter {
             $0.content.localizedCaseInsensitiveContains(m.search) || $0.from.localizedCaseInsensitiveContains(m.search)
@@ -101,29 +107,53 @@ struct Timeline: View {
                 Label("未找到匹配消息", systemImage:"magnifyingglass").foregroundColor(.secondary)
             } else {
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 18) {
-                            if m.messages.count == 100 { Text("最近 100 条公开消息").font(.caption).foregroundColor(.secondary) }
-                            ForEach(visible) { message in
-                                Bubble(message:message)
+                    GeometryReader { viewport in
+                        ScrollView {
+                            // 消息上限 100 条，使用 VStack 一次性布局，避免 LazyVStack 长文本测量引发的布局反馈循环
+                            VStack(spacing: 18) {
+                                if m.messages.count == 100 { Text("最近 100 条公开消息").font(.caption).foregroundColor(.secondary) }
+                                ForEach(visible) { message in
+                                    Bubble(message:message)
+                                }
+                                Color.clear.frame(height:1).id("bottom")
+                                    .background(GeometryReader { geo in
+                                        Color.clear.preference(key: BottomAnchorKey.self, value: geo.frame(in: .named("timeline")).maxY)
+                                    })
+                            }.padding(.horizontal,22).padding(.vertical,16)
+                        }
+                        .coordinateSpace(name: "timeline")
+                        .onPreferenceChange(BottomAnchorKey.self) { bottomY in
+                            // 按实际视口判断底部是否可见，仅在可见性变化时更新状态
+                            guard !pendingScroll else { return }
+                            let visible = bottomY <= viewport.size.height
+                            if visible != follow { follow = visible }
+                        }
+                        .onAppear { scrollToBottom(proxy) }
+                        .onChange(of:m.messages.last?.seq) { _ in
+                            guard follow || m.messages.last?.mine == true else { return }
+                            scrollToBottom(proxy)
+                        }
+                        .overlay(alignment:.bottomTrailing) {
+                            if !follow {
+                                Button { scrollToBottom(proxy) } label: {
+                                    Image(systemName:"arrow.down").frame(width:30,height:30).background(.regularMaterial, in:Circle())
+                                }.buttonStyle(.plain).padding(10).help("回到最新消息")
                             }
-                            Color.clear.frame(height:1).id("bottom").onAppear { follow = true }.onDisappear { follow = false }
-                        }.padding(.horizontal,22).padding(.vertical,16)
-                    }
-                    .onAppear { proxy.scrollTo("bottom",anchor:.bottom) }
-                    .onChange(of:m.messages.last?.seq) { _ in
-                        if follow || m.messages.last?.mine == true { proxy.scrollTo("bottom",anchor:.bottom) }
-                    }
-                    .overlay(alignment:.bottomTrailing) {
-                        if !follow {
-                            Button { proxy.scrollTo("bottom",anchor:.bottom) } label: {
-                                Image(systemName:"arrow.down").frame(width:30,height:30).background(.regularMaterial, in:Circle())
-                            }.buttonStyle(.plain).padding(10).help("回到最新消息")
                         }
                     }
                 }
             }
         }.frame(maxWidth:.infinity, maxHeight:.infinity)
+    }
+
+    // 延迟到布局完成后再滚动到底部，避免在布局过程中重入
+    private func scrollToBottom(_ proxy: ScrollViewProxy) {
+        follow = true
+        pendingScroll = true
+        DispatchQueue.main.async {
+            proxy.scrollTo("bottom", anchor: .bottom)
+            DispatchQueue.main.async { pendingScroll = false }
+        }
     }
 
     var welcome: some View {

@@ -430,26 +430,61 @@ class ChatRoomService:
         return (row["host_seat"] or "").strip().upper() if row else ""
 
     async def set_channel_host(self, *, channel_id: str, seat: str) -> dict[str, Any]:
-        """设置或清空频道独立主持人标识（与席位标签分离）。"""
+        """设置或清空频道独立主持人标识，并在变更时通知全体在线席位。"""
         norm_seat = (seat or "").strip().upper()
         if norm_seat and (len(norm_seat) != 1 or norm_seat not in string.ascii_uppercase):
             raise MeetingError(ErrorCode.INVALID_PAYLOAD, "主持人席位必须为 A-Z 单字母。", http_status=400)
+        now = self.clock.now().isoformat()
+        changed = False
+        seq: int | None = None
+        notified: list[str] = []
         with self.db.write() as conn:
             ch = conn.execute(
-                "SELECT channel_id FROM chat_channels WHERE channel_id = ?", (channel_id,)
+                "SELECT channel_id, host_seat FROM chat_channels WHERE channel_id = ?", (channel_id,)
             ).fetchone()
             if ch is None:
                 raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "聊天室不存在。", http_status=404)
+            prev_host = (ch["host_seat"] or "").strip().upper()
             if norm_seat:
                 self._check_seat(conn, channel_id, norm_seat)
-            conn.execute(
-                "UPDATE chat_channels SET host_seat = ? WHERE channel_id = ?",
-                (norm_seat, channel_id),
-            )
+            if prev_host != norm_seat:
+                changed = True
+                conn.execute(
+                    "UPDATE chat_channels SET host_seat = ? WHERE channel_id = ?",
+                    (norm_seat, channel_id),
+                )
+                notified = list(self._online_members(conn, channel_id))
+                if norm_seat and prev_host:
+                    content = f"主持人已从 {prev_host} 席切换为 {norm_seat} 席。"
+                elif norm_seat:
+                    content = f"主持人已指定为 {norm_seat} 席。"
+                else:
+                    content = f"已取消当前主持人（原：{prev_host} 席）。"
+                seq = self._append_msg(
+                    conn,
+                    channel_id=channel_id,
+                    sender_type="SYSTEM",
+                    msg_type="SYSTEM",
+                    target_seats=notified,
+                    content=content,
+                    meta={
+                        "pending": notified,
+                        "host_change": True,
+                        "host_seat": norm_seat,
+                        "prev_host_seat": prev_host,
+                    },
+                    created_at=now,
+                )
+        if changed:
+            await self._after_commit(channel_id)
         return {
             "ok": True,
             "channel_id": channel_id,
             "host_seat": norm_seat,
+            "prev_host_seat": prev_host,
+            "changed": changed,
+            "seq": seq,
+            "notified": notified,
         }
 
     async def set_ide_default_tags(self, *, ide_name: str, tags: list[str]) -> dict[str, Any]:
@@ -836,12 +871,13 @@ class ChatRoomService:
             cursor = max(row["cleared_before_seq"], through) if through else 0
             conn.execute("UPDATE chat_channels SET cleared_before_seq = ? WHERE channel_id = ?", (cursor, channel_id))
             if cursor > 0:
-                # 清理已清屏普通群聊的 pending，防止重连或恢复历史后重放旧消息；保留任务与线程提醒。
+                # 清理已清屏普通群聊的 pending，防止重连或恢复历史后重放旧消息；保留任务、线程提醒与下线指令。
                 conn.execute(
                     """UPDATE chat_messages
                        SET meta_json = json_set(meta_json, '$.pending', json('[]'))
                        WHERE channel_id = ? AND seq <= ? AND visibility = 'PUBLIC'
                          AND msg_type = 'CHAT' AND thread_id IS NULL
+                         AND COALESCE(json_extract(meta_json, '$.dissolve'), 0) != 1
                          AND json_array_length(meta_json, '$.pending') > 0""",
                     (channel_id, cursor),
                 )
@@ -1195,6 +1231,29 @@ class ChatRoomService:
                         (ack_seq, member_id),
                     )
 
+    @staticmethod
+    def _has_pending_dissolve(
+        conn: sqlite3.Connection, channel_id: str, seat: str | None = None
+    ) -> bool:
+        """检查频道或指定席位是否存在尚未确认的结束下线指令。"""
+        if seat:
+            row = conn.execute(
+                """SELECT 1 FROM chat_messages
+                   WHERE channel_id = ? AND json_extract(meta_json, '$.dissolve') = 1
+                     AND EXISTS (SELECT 1 FROM json_each(meta_json, '$.pending') WHERE value = ?)
+                   LIMIT 1""",
+                (channel_id, seat),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """SELECT 1 FROM chat_messages
+                   WHERE channel_id = ? AND json_extract(meta_json, '$.dissolve') = 1
+                     AND json_array_length(COALESCE(json_extract(meta_json, '$.pending'), '[]')) > 0
+                   LIMIT 1""",
+                (channel_id,),
+            ).fetchone()
+        return row is not None
+
     def _next_message(
         self,
         conn: sqlite3.Connection,
@@ -1215,11 +1274,14 @@ class ChatRoomService:
         cleared_before = int(ch_row["cleared_before_seq"] or 0) if ch_row else 0
         max_seq = self._next_seq(conn, channel_id) - 1
         rows = conn.execute(
-            """SELECT seq, sender_seat, sender_type, content, thread_id, msg_type
+            """SELECT seq, sender_seat, sender_type, content, thread_id, msg_type, meta_json
                FROM chat_messages
                WHERE channel_id = ? AND seq > ? AND visibility = 'PUBLIC'
                  AND EXISTS (SELECT 1 FROM json_each(meta_json, '$.pending') WHERE value = ?)
-                 AND NOT (msg_type = 'CHAT' AND thread_id IS NULL AND seq <= ?)
+                 AND NOT (
+                     msg_type = 'CHAT' AND thread_id IS NULL AND seq <= ?
+                     AND COALESCE(json_extract(meta_json, '$.dissolve'), 0) != 1
+                 )
                ORDER BY seq ASC""",
             (channel_id, floor, seat, cleared_before),
         ).fetchall()
@@ -1234,6 +1296,13 @@ class ChatRoomService:
             if prev_exp is None or now_ts >= prev_exp:
                 redelivered = prev_exp is not None
                 self._msg_deliveries[key] = now_ts + self.message_retry_seconds
+                try:
+                    msg_meta = json.loads(row["meta_json"] or "{}")
+                    if not isinstance(msg_meta, dict):
+                        msg_meta = {}
+                except (json.JSONDecodeError, TypeError):
+                    msg_meta = {}
+                channel_host = self._channel_host_seat(conn, channel_id)
                 fd_enabled, fd_limit = self._get_free_discussion_config(conn, channel_id)
                 hint = ""
                 payload: dict[str, Any] = {
@@ -1245,9 +1314,20 @@ class ChatRoomService:
                     "content": row["content"],
                     "thread_id": row["thread_id"],
                     "type": row["msg_type"],
+                    "host_seat": channel_host,
                     "redelivered": redelivered,
                     "free_discussion": fd_enabled,
                 }
+                if msg_meta.get("host_change"):
+                    payload["host_change"] = True
+                    if msg_meta.get("prev_host_seat"):
+                        payload["prev_host_seat"] = msg_meta["prev_host_seat"]
+                    if not channel_host:
+                        payload["host_cleared"] = True
+                if msg_meta.get("dissolve"):
+                    payload["dissolve"] = True
+                    payload["must_leave"] = True
+                    hint += " 收到结束下线通知，请立即停止续调 am wait 并执行 am leave 离席。"
                 if fd_enabled:
                     _, fd_used = self._free_discussion_round_stats(conn, channel_id)
                     fd_left = max(0, fd_limit - fd_used)
@@ -1257,7 +1337,7 @@ class ChatRoomService:
                             hint += f" 自由讨论仅剩 {fd_left} 条广播，请合并发言准备收口。"
                     else:
                         hint += " 本轮自由讨论广播额度已用尽，后续发言仅落历史记录不再互投。"
-                payload["hint"] = hint
+                payload["hint"] = hint.strip()
                 return payload, None
             if next_retry_at is None or prev_exp < next_retry_at:
                 next_retry_at = prev_exp
@@ -1414,6 +1494,7 @@ class ChatRoomService:
                             "topic": topic_text,
                             "target_path": task["thread_target_path"],
                             "host_seat": task["thread_host_seat"],
+                            "channel_host_seat": self._channel_host_seat(conn, channel_id),
                             "prompt": task["prompt"],
                             "context": ctx_msgs,
                             "reply_type": suggested_type,
@@ -1717,14 +1798,23 @@ class ChatRoomService:
                             "UPDATE chat_threads SET phase = 'DONE', status = 'DONE', summary_md = ?, closed_at = ? WHERE thread_id = ?",
                             (text, now, thread_id),
                         )
+                        dissolving = self._has_pending_dissolve(conn, channel_id)
+                        qa_done_msg = (
+                            f"{seat} 席已向 {th['host_seat']} 席交付结果。"
+                            if th["kind"] == "DELEGATE"
+                            else (
+                                "本轮问答已完成；已收到下线指令的席位请执行 am leave 离席。"
+                                if dissolving
+                                else "本轮问答已完成，各席位继续保持心跳待命。"
+                            )
+                        )
                         latest_seq = self._append_msg(
                             conn,
                             channel_id=channel_id,
                             thread_id=thread_id,
                             sender_type="SYSTEM",
                             msg_type="SYSTEM",
-                            content=(f"{seat} 席已向 {th['host_seat']} 席交付结果。"
-                                     if th["kind"] == "DELEGATE" else "本轮问答已完成，各席位继续保持心跳待命。"),
+                            content=qa_done_msg,
                             created_at=now,
                         )
                         next_phase = "DONE"
@@ -1844,13 +1934,19 @@ class ChatRoomService:
                             "UPDATE chat_threads SET phase = 'DONE', status = 'DONE', summary_md = ?, closed_at = ? WHERE thread_id = ?",
                             (text, now, thread_id),
                         )
+                        dissolving = self._has_pending_dissolve(conn, channel_id)
+                        synth_done_msg = (
+                            "结论已发布，本任务完成；已收到下线指令的席位请执行 am leave 离席。"
+                            if dissolving
+                            else "结论已发布，本任务完成。"
+                        )
                         latest_seq = self._append_msg(
                             conn,
                             channel_id=channel_id,
                             thread_id=thread_id,
                             sender_type="SYSTEM",
                             msg_type="SYSTEM",
-                            content="结论已发布，本任务完成；各席位保持在线心跳等待下一条指令。",
+                            content=synth_done_msg,
                             created_at=now,
                         )
                         next_phase = "DONE"
@@ -1858,14 +1954,21 @@ class ChatRoomService:
                 else:
                     next_phase = cur_phase
 
+            dissolve_pending = self._has_pending_dissolve(conn, channel_id, seat=seat)
             receipt = {
                 "ok": True,
                 "seq": reply_seq if not thread_id else latest_seq,
                 "thread_id": thread_id,
                 "thread_phase": next_phase,
                 "thread_done": thread_done,
-                "next_step": "立即续调 am wait。",
+                "next_step": (
+                    "已收到结束下线通知，请立即执行 am leave 离席，勿再续调 am wait。"
+                    if dissolve_pending
+                    else "立即续调 am wait。"
+                ),
             }
+            if dissolve_pending:
+                receipt["dissolve_pending"] = True
             if not thread_id:
                 receipt.update(chat_extra)
             if thread_id:
@@ -2023,6 +2126,7 @@ class ChatRoomService:
             "seat": norm_seat,
             "invite_code": invite_code,
             "join_prompt": (
+                f"频道 {channel_id}-{ch['name']}讨论\n"
                 f"请使用 ai-meeting-chat 技能加入 AI Meeting 频道 {channel_id}，指定 {norm_seat} 席，"
                 f"携带 --invite {invite_code} 入席，随后在同一频道持续待命。"
             ),
@@ -2080,7 +2184,12 @@ class ChatRoomService:
                 created_at=now,
             )
         await self._after_commit(channel_id)
-        return {"ok": True, "left": True, "seat": m["seat"]}
+        return {
+            "ok": True,
+            "left": True,
+            "seat": m["seat"],
+            "next_step": "已离席，请停止调用 am wait，勿保持心跳。",
+        }
 
     # ---------------- 人类总控端（Web / macOS App API） ----------------
 
@@ -2133,6 +2242,8 @@ class ChatRoomService:
         await self._after_commit(channel_id)
         return {
             "ok": True,
+            "action": "DISSOLVE",
+            "dissolved": True,
             "channel_id": channel_id,
             "seq": seq,
             "notified": online,
@@ -2157,6 +2268,10 @@ class ChatRoomService:
             raise MeetingError(ErrorCode.INVALID_PAYLOAD, "消息内容不能为空。", http_status=400)
         now = self.clock.now().isoformat()
         mode = mode.strip().lower()
+        # 仅完整的离席指令覆盖输入框保留的任务模式，保留用户选中的接收范围。
+        leaving = re.fullmatch(r"(?:请)?(?:大家|全员|全部)?(?:下线|离席)[。！!]*", body) is not None
+        if leaving:
+            mode = "chat"
         if mode in ("chat", "auto", ""):
             with self.db.write() as conn:
                 self._ensure_channel_in_tx(conn, channel_id)
@@ -2170,7 +2285,7 @@ class ChatRoomService:
                 seq = self._append_msg(
                     conn, channel_id=channel_id, sender_type="USER", sender_name="我",
                     msg_type="CHAT", target_seats=targets, content=body,
-                    meta={"pending": targets}, created_at=now,
+                    meta={"pending": targets, "dissolve": leaving}, created_at=now,
                 )
             await self._after_commit(channel_id)
             return {"ok": True, "thread": None, "seq": seq, "notified": targets}
@@ -2184,6 +2299,19 @@ class ChatRoomService:
             channel_host = self._channel_host_seat(conn, channel_id)
             if channel_host not in members_by_seat:
                 channel_host = ""
+            # 点名当前主持人执行任务、其他人离席时，单独通知非参与席位。
+            others = []
+            directed = re.fullmatch(
+                r"@?([a-zA-Z])\s*(?:席)?[，, ]*你.+?[。！!，,；;\n]\s*(其他人(?:可以|请)?下线了?[。！!]*)",
+                body, re.DOTALL,
+            )
+            host_only = (directed is not None and directed[1].upper() == channel_host and mode in ("qa", "discuss")
+                    and not target_seats and not host_seat)
+            if host_only and directed:
+                target_seats = [channel_host]
+                host_seat = channel_host
+                others = [seat for seat in online_seats if seat != channel_host]
+                body = body[:directed.start(2)].rstrip()
             has_mentions = any(_MENTION_RE.finditer(body))
             default_host: str | None = None
             if channel_host:
@@ -2221,6 +2349,13 @@ class ChatRoomService:
                 meta={"cross_review": cross_review, "intent_kind": intent.kind, "host_seat": intent.host_seat, "target_path": intent.target_path},
                 created_at=now,
             )
+
+            if others and directed:
+                self._append_msg(
+                    conn, channel_id=channel_id, sender_type="USER", sender_name="我",
+                    msg_type="CHAT", target_seats=others, content=directed[2],
+                    meta={"pending": others, "dissolve": True}, created_at=now,
+                )
 
             if not intent.participants:
                 latest_seq = self._append_msg(
@@ -2291,6 +2426,8 @@ class ChatRoomService:
                     "（可先 am status 查看 tags），收齐全部 RESULT 后用 am reply 提交汇总结论"
                     "（结论/依据/风险/下一步）。"
                 )
+                if host_only:
+                    prompt = "请独立完成本任务并用 am reply 提交结论。其他席位已另行通知离席，无需转达或委派。"
                 self._create_task_in_tx(
                     conn,
                     thread_id=thread_id,
@@ -2455,13 +2592,19 @@ class ChatRoomService:
                 "UPDATE chat_threads SET status = 'CANCELLED', phase = 'DONE', closed_at = ? WHERE thread_id = ?",
                 (now, thread_id),
             )
+            dissolving = self._has_pending_dissolve(conn, channel_id)
+            cancel_msg = (
+                "已手动结束本任务；已收到下线指令的席位请执行 am leave 离席。"
+                if dissolving
+                else "已手动结束本任务，各席位继续保持心跳待命。"
+            )
             seq = self._append_msg(
                 conn,
                 channel_id=channel_id,
                 thread_id=thread_id,
                 sender_type="SYSTEM",
                 msg_type="SYSTEM",
-                content="已手动结束本任务，各席位继续保持心跳待命。",
+                content=cancel_msg,
                 created_at=now,
             )
         await self._after_commit(channel_id)

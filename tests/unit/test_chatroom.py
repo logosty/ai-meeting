@@ -261,3 +261,151 @@ async def test_remove_reinvite_release_and_force_dissolve(tmp_path: Path) -> Non
     assert ended["released"] == 2
     assert svc.get_public_status("104", desktop=True)["online_members"] == []
     assert b["seat"] == "B"
+
+
+@pytest.mark.asyncio
+async def test_host_change_notifies_online_seats_and_syncs_host_seat(tmp_path: Path) -> None:
+    """验证主持切换向在线席位广播通知、去重重复设置、清空时标 host_cleared，且 MESSAGE/TASK 同步当前主持人。"""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    a = (await svc.join_channel(channel_id="105", seat="A", display_name="HostA"))["binding"]
+    b = (await svc.join_channel(channel_id="105", seat="B", display_name="WorkerB"))["binding"]
+
+    # 首次指定主持人 A
+    r1 = await svc.set_channel_host(channel_id="105", seat="A")
+    assert r1["changed"] is True and r1["host_seat"] == "A" and r1["prev_host_seat"] == ""
+    assert sorted(r1["notified"]) == ["A", "B"]
+
+    msg_a = await svc.wait_next(channel_id="105", binding=a, wait_seconds=1)
+    msg_b = await svc.wait_next(channel_id="105", binding=b, wait_seconds=1)
+    assert msg_a["action"] == "MESSAGE" and msg_a["host_change"] is True and msg_a["host_seat"] == "A"
+    assert "A 席" in msg_b["content"]
+
+    # 重复设置同一主持人不重复发通知
+    dup = await svc.set_channel_host(channel_id="105", seat="A")
+    assert dup["changed"] is False and dup["notified"] == [] and dup["seq"] is None
+
+    # 切换主持人 A -> B
+    r2 = await svc.set_channel_host(channel_id="105", seat="B")
+    assert r2["changed"] is True and r2["prev_host_seat"] == "A" and r2["host_seat"] == "B"
+    sw_a = await svc.wait_next(channel_id="105", binding=a, ack_seq=msg_a["seq"], wait_seconds=1)
+    assert sw_a["host_change"] is True and sw_a["prev_host_seat"] == "A" and sw_a["host_seat"] == "B"
+    assert "A 席" in sw_a["content"] and "B 席" in sw_a["content"]
+
+    # 清空主持人 B -> ""
+    r3 = await svc.set_channel_host(channel_id="105", seat="")
+    assert r3["changed"] is True and r3["host_seat"] == "" and r3["prev_host_seat"] == "B"
+    clr_a = await svc.wait_next(channel_id="105", binding=a, ack_seq=sw_a["seq"], wait_seconds=1)
+    assert clr_a["host_change"] is True and clr_a["host_cleared"] is True and clr_a["prev_host_seat"] == "B"
+
+    # 再次指定 B，普通消息与任务均携带最新频道主持人信息
+    await svc.set_channel_host(channel_id="105", seat="B")
+    await svc.wait_next(channel_id="105", binding=a, ack_seq=clr_a["seq"], wait_seconds=1)
+    await svc.user_send(channel_id="105", text="@A 核查", mode="qa")
+    tk = await svc.wait_next(channel_id="105", binding=a, wait_seconds=1)
+    assert tk["action"] == "TASK" and tk["channel_host_seat"] == "B"
+
+
+@pytest.mark.asyncio
+async def test_dissolve_directive_and_no_heartbeat_hint_after_leave(tmp_path: Path) -> None:
+    """验证明确下线指令透传且豁免清屏、解散态交卷/取消/离席不再提示保持心跳。"""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    a = (await svc.join_channel(channel_id="105", seat="A", display_name="HostA"))["binding"]
+    b = (await svc.join_channel(channel_id="105", seat="B", display_name="WorkerB"))["binding"]
+
+    await svc.user_send(channel_id="105", text="@A 收尾", mode="qa")
+    tk = await svc.wait_next(channel_id="105", binding=a, wait_seconds=1)
+    await svc.user_send(channel_id="105", text="@B 辅助", mode="qa")
+    tk_b = await svc.wait_next(channel_id="105", binding=b, wait_seconds=1)
+
+    ended = await svc.dissolve_channel(channel_id="105", text="会议结束，请全员离席")
+    assert ended["action"] == "DISSOLVE" and ended["dissolved"] is True
+    assert sorted(ended["notified"]) == ["A", "B"]
+
+    # 即使执行清屏，未确认的 dissolve 指令仍必须送达
+    svc.clear_channel(channel_id="105", through=ended["seq"])
+    d_msg = await svc.wait_next(channel_id="105", binding=a, wait_seconds=1)
+    assert d_msg["action"] == "MESSAGE" and d_msg["dissolve"] is True and d_msg["must_leave"] is True
+    assert "am leave" in d_msg["hint"]
+
+    # 仍有待确认 dissolve 时交卷，不得提示续调 am wait 或保持心跳
+    rec = await svc.submit_reply(
+        channel_id="105", binding=a, thread_id=tk["thread_id"], task_id=tk["task_id"], content="已收尾"
+    )
+    assert rec["dissolve_pending"] is True
+    assert "am leave" in rec["next_step"] and "立即续调 am wait" not in rec["next_step"] and "勿再续调" in rec["next_step"]
+    history = svc.get_public_history(channel_id="105", after_seq=ended["seq"])["messages"]
+    assert all("保持心跳" not in m["content"] and "保持在线心跳" not in m["content"] for m in history)
+
+    # 取消任务同样不提示保持心跳
+    await svc.cancel_thread(thread_id=tk_b["thread_id"])
+    history2 = svc.get_public_history(channel_id="105", after_seq=ended["seq"])["messages"]
+    assert all("保持心跳" not in m["content"] for m in history2)
+
+    # 离席返回值明确提示停止调用 am wait，勿保持心跳
+    left = await svc.leave_channel(channel_id="105", binding=a)
+    assert left["left"] is True and "停止调用 am wait" in left["next_step"]
+
+
+def test_cli_emit_preserves_dissolve_and_host_change_fields(capsys: pytest.CaptureFixture[str]) -> None:
+    """验证 CLI emit 对 dissolve 消息保留 hint/dissolve/must_leave，对普通消息去掉 hint，对清空主持保留 host_cleared。"""
+    import json
+    from ai_meeting.cli import emit
+
+    emit({
+        "ok": True,
+        "action": "MESSAGE",
+        "from": "USER",
+        "seq": 10,
+        "content": "普通消息",
+        "hint": "不应显示",
+        "host_seat": "B",
+    })
+    normal = json.loads(capsys.readouterr().out)
+    assert "hint" not in normal and normal["host_seat"] == "B"
+
+    emit({
+        "ok": True,
+        "action": "MESSAGE",
+        "from": "USER",
+        "seq": 11,
+        "content": "请下线",
+        "dissolve": True,
+        "must_leave": True,
+        "hint": "收到结束下线通知，请执行 am leave。",
+    })
+    dissolve = json.loads(capsys.readouterr().out)
+    assert dissolve["dissolve"] is True and dissolve["must_leave"] is True and "am leave" in dissolve["hint"]
+
+    emit({
+        "ok": True,
+        "action": "MESSAGE",
+        "from": "SYSTEM",
+        "seq": 12,
+        "content": "已取消主持人",
+        "host_change": True,
+        "host_seat": "",
+        "prev_host_seat": "B",
+        "host_cleared": True,
+    })
+    clr = json.loads(capsys.readouterr().out)
+    assert clr["host_change"] is True and clr["host_cleared"] is True and clr["prev_host_seat"] == "B"
+    assert "host_seat" not in clr
+
+
+@pytest.mark.asyncio
+async def test_discuss_leave_routing(tmp_path: Path) -> None:
+    """讨论模式下，主持人独立收尾，其余席位仅收到离席通知。"""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    await svc.join_channel(seat="D", display_name="Host")
+    a = (await svc.join_channel(seat="A", display_name="Worker"))["binding"]
+    await svc.set_channel_host(channel_id="lobby", seat="D")
+    notice = await svc.wait_next(binding=a, wait_seconds=1)
+    result = await svc.user_send(text="d你把还有问题的地方列一下给我吧。 其他人可以下线了", mode="discuss")
+    assert result["thread"]["participants"] == ["D"]
+    leave = await svc.wait_next(binding=a, ack_seq=notice["seq"], wait_seconds=1)
+    assert leave["action"] == "MESSAGE" and leave["must_leave"]
+    end = await svc.user_send(text="下线", mode="discuss", target_seats=["D"])
+    assert end["thread"] is None and end["notified"] == ["D"]

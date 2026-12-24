@@ -238,7 +238,7 @@ struct Draft {
 
     func invite(_ seat: String = "") {
         let target = seat.isEmpty ? "自动分配席位" : "指定 \(seat) 席"
-        copy("请使用 ai-meeting-chat 技能加入 AI Meeting 频道 \(room)，\(target)，以你的 IDE 名称入席，随后在同一频道持续待命。",
+        copy("频道 \(room)-\(title)讨论\n请使用 ai-meeting-chat 技能加入 AI Meeting 频道 \(room)，\(target)，以你的 IDE 名称入席，随后在同一频道持续待命。",
              (seat.isEmpty ? "" : "\(seat) 席") + "邀请指令已复制，粘贴到 IDE 对话中即可")
     }
 

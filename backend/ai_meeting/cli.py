@@ -169,7 +169,9 @@ def emit(result):
     if isinstance(result, dict):
         for key in ("ok", "next_step", "reply_instruction", "binding"):
             result.pop(key, None)
-        if result.get("action") in ("MESSAGE", "WAIT", "HOLD"):
+        if result.get("action") in ("WAIT", "HOLD") or (
+            result.get("action") == "MESSAGE" and not result.get("dissolve")
+        ):
             result.pop("hint", None)
         if result.get("action") in ("MESSAGE", "TASK"):
             for key in ("redelivered", "free_discussion", "context"):
