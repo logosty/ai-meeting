@@ -171,7 +171,11 @@ struct Workspace: View {
             Button { m.panel = .defaults } label: {
                 Label("IDE 默认标签",systemImage:"tag").font(.system(size:13,weight:.medium))
                     .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
-            }.buttonStyle(.plain).padding(.horizontal,21).padding(.vertical,14).disabled(!m.connected)
+            }.buttonStyle(.plain).padding(.horizontal,21).padding(.vertical,10).disabled(!m.connected)
+            Button { m.panel = .presets } label: {
+                Label("CLI 模型预设",systemImage:"bolt").font(.system(size:13,weight:.medium))
+                    .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).padding(.horizontal,21).padding(.bottom,12).disabled(!m.connected)
             Divider().padding(.horizontal,14)
             HStack(spacing:8) {
                 Circle().fill(m.connected ? mint : Color.orange).frame(width:8,height:8)
@@ -195,6 +199,24 @@ struct Workspace: View {
                     }
                 }.font(.system(size:12)).foregroundColor(.secondary)
             }.frame(maxWidth:.infinity,alignment:.leading)
+            Menu {
+                if m.agyAvailable {
+                    ForEach(m.cliPresets) { preset in
+                        Button(preset.name) {
+                            m.spawn(presetId: preset.preset_id)
+                        }
+                    }
+                } else {
+                    Text("未检测到 agy 命令")
+                }
+            } label: {
+                ActionLabel(icon:"bolt.fill",title:"唤起 AI")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(m.agyAvailable ? "选择 CLI 模型直接唤起并自动分配空席" : "未检测到 agy 命令")
+            .disabled(!m.connected || m.busy || m.vacant.isEmpty || !m.agyAvailable || m.cliPresets.isEmpty)
             Button { m.invite() } label: { ActionLabel(icon:"person.badge.plus",title:"邀请 AI") }
                 .fixedSize().help("直接复制邀请指令，自动分配席位").disabled(!m.connected || m.vacant.isEmpty)
             Button { searching.toggle(); m.search = "" } label: { Image(systemName:"magnifyingglass") }.help("搜索消息")

@@ -81,27 +81,49 @@ struct MembersSection: View {
                 .disabled(m.capacity >= 26).help("增加一席")
         }.buttonStyle(.plain).disabled(!m.connected || m.busy)
         ForEach(m.members) { person in
-            VStack(alignment:.leading,spacing:7) {
-                HStack(spacing:10) {
+            VStack(alignment:.leading,spacing:8) {
+                HStack(alignment:.center, spacing:9) {
                     Avatar(seat:person.seat)
                     VStack(alignment:.leading,spacing:3) {
-                        HStack(spacing:4) {
-                            Text(person.display_name).fontWeight(.medium).lineLimit(1)
+                        HStack(spacing:5) {
+                            Text(person.display_name).font(.system(size:13,weight:.medium)).lineLimit(1)
+                                .help(person.display_name)
+                            if person.managed != nil {
+                                Image(systemName:"terminal").font(.system(size:10)).foregroundColor(ink)
+                                    .help("本机 CLI 托管：" + (person.managed?.model ?? ""))
+                            }
+                            Spacer(minLength:0)
                         }
                         HStack(spacing:5) {
                             Circle().fill(person.statusColor).frame(width:6,height:6)
-                            Text(person.statusLabel).font(.caption).foregroundColor(.secondary)
+                            Text(person.statusLabel).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                .help(person.statusLabel)
+                            Spacer(minLength:0)
+                        }
+                    }
+                }
+                HStack(spacing:10) {
+                    Button { m.draft.target = person.seat } label: {
+                        Label("提及", systemImage:"at").font(.caption)
+                    }.buttonStyle(.plain).foregroundColor(.secondary).help("指定为接收人").disabled(!person.active)
+                    Button { m.perform("host",["seat":person.is_host ? "" : person.seat]) } label: {
+                        Label(person.is_host ? "取消" : "主持", systemImage:person.is_host ? "crown.fill" : "crown")
+                            .font(.caption)
+                            .foregroundColor(person.is_host ? Color.orange : Color.secondary)
+                    }.buttonStyle(.plain).help(person.is_host ? "取消主持" : "设为主持人").disabled(m.busy)
+                    if person.managed != nil, let mid = person.member_id {
+                        Button { m.panel = .logs(mid, "\(person.seat) · \(person.display_name)") } label: {
+                            Label("日志", systemImage:"doc.plaintext").font(.caption)
+                        }.buttonStyle(.plain).foregroundColor(.secondary).help("查看托管执行日志")
+                        if person.isRunningTurn {
+                            Button { m.stopTurn(person) } label: {
+                                Label("停止", systemImage:"stop.circle").font(.caption).foregroundColor(.orange)
+                            }.buttonStyle(.plain).help("停止本轮执行（保持在线）").disabled(m.busy)
                         }
                     }
                     Spacer(minLength:0)
-                    Button { m.draft.target = person.seat } label: { Image(systemName:"at") }
-                        .buttonStyle(.plain).help("指定为接收人").disabled(!person.active)
-                    Button { m.perform("host",["seat":person.is_host ? "" : person.seat]) } label: {
-                        Image(systemName:person.is_host ? "crown.fill" : "crown")
-                            .foregroundColor(person.is_host ? Color.orange : Color.secondary)
-                    }.buttonStyle(.plain).help(person.is_host ? "取消主持" : "设为主持人").disabled(m.busy)
                     Button { removing = person } label: {
-                        Image(systemName:"person.fill.xmark").foregroundColor(.secondary)
+                        Image(systemName:"person.fill.xmark").font(.caption).foregroundColor(.secondary)
                     }.buttonStyle(.plain).help("移出 \(person.seat) 席并禁止自动重连").disabled(m.busy)
                 }
                 Button { m.panel = .tags(person.seat) } label: {
@@ -109,6 +131,8 @@ struct MembersSection: View {
                     else { TagList(tags:person.tags,manual:m.seatTags[person.seat] ?? []) }
                 }.buttonStyle(.plain)
             }
+            .padding(9)
+            .background(Color.primary.opacity(0.032), in: RoundedRectangle(cornerRadius:10))
         }
         ForEach(m.removedSeats) { removed in
             HStack(spacing:10) {
@@ -137,7 +161,7 @@ struct MembersSection: View {
         }
         ForEach(m.vacant,id:\.self) { seat in
             VStack(alignment:.leading,spacing:6) {
-                HStack(spacing:15) {
+                HStack(spacing:9) {
                     Text(seat).font(.system(size:13,weight:.semibold,design:.rounded))
                         .frame(width:27,height:27).background(Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:8))
                     Text("空席").foregroundColor(.secondary)
@@ -148,6 +172,27 @@ struct MembersSection: View {
                     }.help(m.host == seat ? "取消主持" : "预设 \(seat) 席主持")
                     Button { m.panel = .tags(seat) } label: { Image(systemName:"tag") }
                         .help("预设 \(seat) 席标签").foregroundColor(.secondary)
+                    if !m.cliPresets.isEmpty {
+                        Menu {
+                            if m.agyAvailable {
+                                ForEach(m.cliPresets) { preset in
+                                    Button(preset.name) {
+                                        m.spawn(presetId: preset.preset_id, seat: seat)
+                                    }
+                                }
+                            } else {
+                                Text("未检测到 agy 命令")
+                            }
+                        } label: {
+                            Image(systemName:"bolt.fill")
+                                .foregroundColor(m.agyAvailable ? ink : .secondary)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .disabled(!m.agyAvailable)
+                        .help("选择 CLI 模型唤起入驻 \(seat) 席")
+                    }
                     Button("邀请") { m.invite(seat) }.help("复制 \(seat) 席邀请指令").foregroundColor(ink)
                 }.buttonStyle(.plain).disabled(!m.connected || m.busy)
                 let tags = m.seatTags[seat] ?? []

@@ -11,6 +11,7 @@ struct Details: View {
                     Spacer()
                 }.frame(height:30)
                 HostSelector()
+                WorkspaceBar()
                 Divider()
                 HStack {
                     Label("自由讨论",systemImage:"bubble.left.and.bubble.right").font(.system(size:13,weight:.medium))
@@ -69,7 +70,8 @@ struct PanelView: View {
     @State private var confirm = false
     private var width: CGFloat {
         switch panel {
-        case .tags, .defaults: return 560
+        case .tags, .defaults, .presets: return 560
+        case .logs: return 620
         default: return 440
         }
     }
@@ -85,6 +87,10 @@ struct PanelView: View {
                 TagEditor(seat:seat)
             case .defaults:
                 TagEditor(seat:nil)
+            case .presets:
+                PresetsEditor()
+            case .logs(let memberId, let title):
+                MemberLogsView(memberId: memberId, title: title)
             case .preferences:
                 heading("设置")
                 Label("本机命令行",systemImage:"terminal").font(.headline)

@@ -12,6 +12,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from ai_meeting.application.notifier import RoomNotifier
@@ -1065,6 +1066,15 @@ class ChatRoomService:
                 "UPDATE chat_members SET left_at = ?, leave_reason = 'REPLACED' WHERE channel_id = ? AND seat = ? AND left_at IS NULL",
                 (now, channel_id, norm_seat),
             )
+            # 新成员入驻空席时清空该席位全部历史 pending；原地 --replace 仅清旧 dissolve。
+            self._clear_seat_pending(
+                conn,
+                channel_id,
+                [norm_seat],
+                dissolve_only=bool(replaced_ids),
+            )
+            if not replaced_ids:
+                self._pending_floor.pop((channel_id, norm_seat), None)
             # 新会话从未确认的提醒开始重放。
             cur_seq = 0
             conn.execute(
@@ -1230,6 +1240,48 @@ class ChatRoomService:
                         "UPDATE chat_members SET last_delivered_seq = ? WHERE member_id = ?",
                         (ack_seq, member_id),
                     )
+
+    @staticmethod
+    def _clear_seat_pending(
+        conn: sqlite3.Connection,
+        channel_id: str,
+        seats: list[str],
+        *,
+        dissolve_only: bool = False,
+    ) -> None:
+        """从历史未确认提醒中移除指定席位，避免前任消息波及新入席会话。"""
+        targets = {(s or "").strip().upper() for s in seats if (s or "").strip()}
+        if not targets:
+            return
+        if dissolve_only:
+            rows = conn.execute(
+                """SELECT seq, meta_json FROM chat_messages
+                   WHERE channel_id = ? AND json_extract(meta_json, '$.dissolve') = 1
+                     AND json_array_length(COALESCE(json_extract(meta_json, '$.pending'), '[]')) > 0""",
+                (channel_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT seq, meta_json FROM chat_messages
+                   WHERE channel_id = ?
+                     AND json_array_length(COALESCE(json_extract(meta_json, '$.pending'), '[]')) > 0""",
+                (channel_id,),
+            ).fetchall()
+        for row in rows:
+            try:
+                meta = json.loads(row["meta_json"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                continue
+            pending = meta.get("pending")
+            if not isinstance(pending, list):
+                continue
+            remaining = [p for p in pending if str(p).strip().upper() not in targets]
+            if len(remaining) != len(pending):
+                meta["pending"] = remaining
+                conn.execute(
+                    "UPDATE chat_messages SET meta_json = ? WHERE channel_id = ? AND seq = ?",
+                    (json.dumps(meta, ensure_ascii=False), channel_id, row["seq"]),
+                )
 
     @staticmethod
     def _has_pending_dissolve(
@@ -2065,6 +2117,7 @@ class ChatRoomService:
                 (m["channel_id"], m["seat"], m["display_name"], m["role_hint"], target_id, now),
             )
             self._release_member_state(target_id)
+            self._clear_seat_pending(conn, m["channel_id"], [m["seat"]], dissolve_only=False)
             self._append_msg(
                 conn,
                 channel_id=m["channel_id"],
@@ -2173,6 +2226,7 @@ class ChatRoomService:
                 (m["member_id"], m["display_name"], m["role_hint"], now, channel_id, m["seat"]),
             )
             self._release_member_state(m["member_id"])
+            self._clear_seat_pending(conn, channel_id, [m["seat"]], dissolve_only=False)
             seq = self._append_msg(
                 conn,
                 channel_id=channel_id,
@@ -2229,6 +2283,7 @@ class ChatRoomService:
                         "UPDATE chat_members SET left_at = ?, leave_reason = 'REMOVED' WHERE channel_id = ? AND left_at IS NULL",
                         (now, channel_id),
                     )
+                    self._clear_seat_pending(conn, channel_id, [r["seat"] for r in rows], dissolve_only=False)
                     self._append_msg(
                         conn,
                         channel_id=channel_id,
@@ -2811,7 +2866,7 @@ class ChatRoomService:
         now = self.clock.now()
         with self.db.read() as conn:
             ch = conn.execute(
-                "SELECT channel_id, name, description, created_at, free_discussion, free_discussion_limit, host_seat, seat_limit, cleared_before_seq FROM chat_channels WHERE channel_id = ?",
+                "SELECT channel_id, name, description, created_at, free_discussion, free_discussion_limit, host_seat, seat_limit, cleared_before_seq, workspace_path FROM chat_channels WHERE channel_id = ?",
                 (channel_id,),
             ).fetchone()
             if ch is None:
@@ -2863,7 +2918,11 @@ class ChatRoomService:
                 (channel_id,),
             ).fetchall()
             return {
-                "channel": {"host_seat": host_seat, "seat_limit": ch["seat_limit"]},
+                "channel": {
+                    "host_seat": host_seat,
+                    "seat_limit": ch["seat_limit"],
+                    "workspace_path": ch["workspace_path"] or "",
+                },
                 "free_discussion": bool(ch["free_discussion"]),
                 "seat_tags": seat_tags,
                 "ide_defaults": ide_defaults,
@@ -2891,6 +2950,8 @@ class ChatRoomService:
                     "seat_tags": st["seat_tags"],
                     "ide_defaults": st["ide_defaults"],
                     "removed_seats": st["removed_seats"],
+                    "workspace_path": st["channel"].get("workspace_path") or "",
+                    "cli_presets": self.list_cli_presets(),
                 }
                 if desktop
                 else {}
@@ -2927,6 +2988,154 @@ class ChatRoomService:
                 for t in st["threads"]
             ],
         }
+
+    @staticmethod
+    def _validate_directory(raw_path: str) -> str:
+        """校验并规范化可选的本地工作区目录。"""
+        cleaned = (raw_path or "").strip()
+        if not cleaned:
+            return ""
+        resolved = Path(cleaned).expanduser().resolve()
+        if not resolved.is_dir():
+            raise MeetingError(
+                ErrorCode.INVALID_PAYLOAD,
+                f"目录不存在或不可访问：{resolved}",
+                retryable=False,
+                http_status=400,
+            )
+        return str(resolved)
+
+    def set_channel_workspace(self, *, channel_id: str, workspace_path: str = "") -> dict[str, Any]:
+        """设置或清空频道默认工作区目录。"""
+        resolved = self._validate_directory(workspace_path)
+        with self.db.write() as conn:
+            self._ensure_channel_in_tx(conn, channel_id)
+            conn.execute(
+                "UPDATE chat_channels SET workspace_path = ? WHERE channel_id = ?",
+                (resolved, channel_id),
+            )
+        return {"ok": True, "channel_id": channel_id, "workspace_path": resolved}
+
+    @staticmethod
+    def _preset_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "preset_id": row["preset_id"],
+            "name": row["name"],
+            "tool": row["tool"],
+            "model": row["model"],
+            "effort": row["effort"],
+            "display_name": row["display_name"],
+            "default_cwd": row["default_cwd"],
+            "sort_order": row["sort_order"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_cli_presets(self) -> list[dict[str, Any]]:
+        """返回按排序排列的本机 CLI 启动预设列表。"""
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cli_presets ORDER BY sort_order ASC, created_at ASC"
+            ).fetchall()
+        return [self._preset_row_to_dict(r) for r in rows]
+
+    def get_cli_preset(self, preset_id: str) -> dict[str, Any] | None:
+        """按 ID 获取单个 CLI 启动预设。"""
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM cli_presets WHERE preset_id = ?",
+                ((preset_id or "").strip(),),
+            ).fetchone()
+        return self._preset_row_to_dict(row) if row is not None else None
+
+    def save_cli_preset(
+        self,
+        *,
+        preset_id: str = "",
+        name: str,
+        tool: str = "agy",
+        model: str,
+        effort: str = "",
+        display_name: str = "",
+        default_cwd: str = "",
+        sort_order: int = 100,
+    ) -> dict[str, Any]:
+        """新增或更新本机 CLI 启动预设。"""
+        clean_name = (name or "").strip()
+        clean_tool = (tool or "agy").strip().lower()
+        clean_model = (model or "").strip()
+        clean_effort = (effort or "").strip().lower()
+        clean_display = (display_name or "").strip()
+        if not clean_name:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "预设名称不能为空。", http_status=400)
+        if len(clean_name) > 40:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "预设名称最多 40 个字符。", http_status=400)
+        if clean_tool != "agy":
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, f"暂不支持工具类型：{clean_tool}", http_status=400)
+        if not clean_model:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "模型 ID 不能为空。", http_status=400)
+        resolved_cwd = self._validate_directory(default_cwd)
+        pid = (preset_id or "").strip() or f"{clean_tool}-{uuid.uuid4().hex[:8]}"
+        now = self.clock.now().isoformat()
+        with self.db.write() as conn:
+            conn.execute(
+                """
+                INSERT INTO cli_presets(
+                    preset_id, name, tool, model, effort, display_name, default_cwd,
+                    sort_order, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(preset_id) DO UPDATE SET
+                    name = excluded.name,
+                    tool = excluded.tool,
+                    model = excluded.model,
+                    effort = excluded.effort,
+                    display_name = excluded.display_name,
+                    default_cwd = excluded.default_cwd,
+                    sort_order = excluded.sort_order,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    pid, clean_name, clean_tool, clean_model, clean_effort,
+                    clean_display, resolved_cwd, int(sort_order), now, now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM cli_presets WHERE preset_id = ?", (pid,)).fetchone()
+        return {"ok": True, "preset": self._preset_row_to_dict(row)}
+
+    def delete_cli_preset(self, *, preset_id: str) -> dict[str, Any]:
+        """删除指定 CLI 启动预设。"""
+        pid = (preset_id or "").strip()
+        if not pid:
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "preset_id 不能为空。", http_status=400)
+        with self.db.write() as conn:
+            cursor = conn.execute("DELETE FROM cli_presets WHERE preset_id = ?", (pid,))
+            if cursor.rowcount == 0:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "预设不存在。", http_status=404)
+        return {"ok": True, "preset_id": pid, "deleted": True}
+
+    def touch_member(self, member_id: str) -> None:
+        """刷新成员活跃时间，供托管 Worker 执行耗时任务期间保活。"""
+        now = self.clock.now().isoformat()
+        with self.db.write() as conn:
+            conn.execute(
+                "UPDATE chat_members SET last_seen = ? WHERE member_id = ? AND left_at IS NULL",
+                (now, member_id),
+            )
+
+    def latest_member_activity(self, channel_id: str, seat: str) -> tuple[int, int]:
+        """查询该席位最新消息序号及发起中的委派子线程数量。"""
+        with self.db.read() as conn:
+            msg_row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM chat_messages "
+                "WHERE channel_id = ? AND sender_type = 'AI' AND sender_seat = ?",
+                (channel_id, seat),
+            ).fetchone()
+            del_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM chat_threads "
+                "WHERE channel_id = ? AND kind = 'DELEGATE' AND host_seat = ? AND status = 'ACTIVE'",
+                (channel_id, seat),
+            ).fetchone()
+        return int(msg_row["max_seq"]), int(del_row["cnt"])
 
     def get_public_history(
         self,

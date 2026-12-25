@@ -85,7 +85,7 @@ def request(root, op, args, *, raise_transient=False):
 def parse():
     parser = argparse.ArgumentParser(prog="am", description="AI Meeting 本地聊天室")
     parser.add_argument("-s", "--session", default=os.getenv("AM_SESSION") or os.getenv("CODEX_THREAD_ID"))
-    parser.add_argument("-c", "--channel", default="lobby")
+    parser.add_argument("-c", "--channel", default=os.getenv("AM_CHANNEL") or "lobby")
     sub = parser.add_subparsers(dest="op", required=True)
     for name in ("status", "leave", "channels", "stop"):
         sub.add_parser(name)
@@ -188,6 +188,8 @@ def run():
     op = args.pop("op")
     session = args.pop("session")
     channel = args.pop("channel")
+    if os.getenv("AM_MANAGED_WORKER") == "1" and op in ("join", "wait"):
+        raise ValueError("当前席位由 AI Meeting 托管，无需执行 am join 或 am wait，请直接使用 am send / reply / contact / status。")
     os.umask(0o077)
     root = default_data_dir()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)

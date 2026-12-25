@@ -9,25 +9,73 @@ struct Room: Decodable, Equatable, Identifiable {
     var id: String { channel_id }
 }
 
+struct ManagedInfo: Decodable, Equatable {
+    let preset_id, preset_name, tool, model, cwd, phase, last_error, cli_session_id, resume_command: String
+    let running: Bool
+}
+
+struct CliPreset: Decodable, Equatable, Identifiable {
+    let preset_id, name, tool, model, effort, display_name, default_cwd: String
+    let sort_order: Int
+    var id: String { preset_id }
+}
+
+struct LauncherTool: Decodable, Equatable {
+    let tool, path: String
+    let available: Bool
+}
+
+struct CliModelOption: Decodable, Equatable, Identifiable {
+    let id, label: String
+}
+
+struct CliModelsResponse: Decodable {
+    let tool: String
+    let models: [CliModelOption]
+}
+
+struct MemberLogEntry: Decodable, Equatable, Identifiable {
+    let ts, kind, detail: String
+    let tool, state, output, status, action, content: String?
+    var id: String { ts + kind + detail.prefix(24) }
+    var shortTime: String {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = iso.date(from: ts) ?? ISO8601DateFormatter().date(from: ts) else { return "" }
+        return date.formatted(date: .omitted, time: .standard)
+    }
+}
+
+struct MemberLogsResponse: Decodable {
+    let member_id, cwd, cli_session_id, resume_command: String
+    let running: Bool
+    let entries: [MemberLogEntry]
+}
+
 struct Member: Decodable, Equatable, Identifiable {
     let member_id: String?
     let seat, display_name, status: String
     let is_host: Bool
     let listening: Bool?
     let tags, defaults: [String]
+    let managed: ManagedInfo?
     var id: String { seat }
-    var isListening: Bool { listening == true }
+    var isListening: Bool { listening == true || managed != nil }
+    var isRunningTurn: Bool { managed?.running == true }
     var active: Bool { status != "STALE" || isListening }
     var statusLabel: String {
+        if let managed, managed.running {
+            return managed.phase.isEmpty ? "执行中 · 托管" : managed.phase
+        }
         if isListening {
-            return status == "WORKING" ? "执行中 · 已连接" : "在线待命"
+            return status == "WORKING" ? "执行中 · 已连接" : (managed != nil ? "托管待命" : "在线待命")
         }
         if status == "WORKING" { return "执行中 · 未等待" }
         if status == "ONLINE" { return "未等待 · 刚活跃" }
         return "已断开 · 心跳超时"
     }
     var statusColor: Color {
-        if status == "WORKING" { return ink }
+        if status == "WORKING" || isRunningTurn { return ink }
         if isListening { return mint }
         if status == "ONLINE" { return .orange }
         return .gray
@@ -73,6 +121,9 @@ struct Snapshot: Decodable, Equatable {
         let removed_seats: [RemovedSeat]?
         let active_threads: [Job]
         let free_discussion: Bool
+        let workspace_path: String?
+        let cli_presets: [CliPreset]?
+        let launcher_tools: [String:LauncherTool]?
     }
     struct History: Decodable, Equatable {
         let messages: [Message]
@@ -89,6 +140,10 @@ struct Receipt: Decodable {
     let notified: [String]?
     let released: Int?
     let join_prompt: String?
+    let seat: String?
+    let display_name: String?
+    let stopped: Bool?
+    let workspace_path: String?
 }
 
 struct LocalError: LocalizedError {
@@ -156,7 +211,7 @@ actor Client {
 }
 
 enum Panel: Identifiable {
-    case create, preferences, defaults, tags(String)
+    case create, preferences, defaults, presets, tags(String), logs(String, String)
     var id: String { String(describing: self) }
 }
 
@@ -206,6 +261,11 @@ struct Draft {
     @Published private(set) var countdown: [String:Int] = [:]
     private var deletions: [String:Task<Void,Never>] = [:]
     var title: String { rooms.first { $0.id == room }?.name ?? "主聊天室" }
+    var workspacePath: String { snapshot?.state.workspace_path ?? "" }
+    var cliPresets: [CliPreset] { snapshot?.state.cli_presets ?? [] }
+    var launcherTools: [String:LauncherTool] { snapshot?.state.launcher_tools ?? [:] }
+    var agyTool: LauncherTool? { launcherTools["agy"] }
+    var agyAvailable: Bool { agyTool?.available == true }
     var members: [Member] { snapshot?.state.online_members ?? [] }
     var removedSeats: [RemovedSeat] { snapshot?.state.removed_seats ?? [] }
     var online: [Member] { members.filter(\.active) }
@@ -329,11 +389,48 @@ struct Draft {
         }
     }
 
+    func spawn(presetId: String, seat: String = "") {
+        guard connected, !busy else { return }
+        var args: [String:Any] = ["preset_id": presetId]
+        if !seat.isEmpty { args["seat"] = seat }
+        perform("spawn", args) { receipt in
+            let who = receipt.display_name ?? "CLI"
+            let whereSeat = receipt.seat.map { " \($0) 席" } ?? ""
+            self.toast("已唤起 \(who) 入席\(whereSeat)")
+        }
+    }
+
+    func setWorkspace(_ path: String) {
+        perform("workspace", ["workspace_path": path]) { receipt in
+            let value = receipt.workspace_path ?? path
+            self.toast(value.isEmpty ? "已清空频道工作区" : "已设置工作区：\((value as NSString).lastPathComponent)")
+        }
+    }
+
+    func stopTurn(_ member: Member) {
+        guard let mid = member.member_id else { return }
+        perform("stop-turn", ["member_id": mid]) { receipt in
+            self.toast(receipt.stopped == true ? "已停止 \(member.seat) 席本轮执行" : "当前无运行中的轮次")
+        }
+    }
+
+    func fetchLogs(memberId: String) async throws -> MemberLogsResponse {
+        let data = try JSONSerialization.data(withJSONObject: ["member-logs", ["member_id": memberId, "limit": 120]])
+        return try await client.call(data, as: MemberLogsResponse.self)
+    }
+
+    func fetchModels(tool: String = "agy") async throws -> [CliModelOption] {
+        let data = try JSONSerialization.data(withJSONObject: ["cli-models", ["tool": tool]])
+        return try await client.call(data, as: CliModelsResponse.self).models
+    }
+
     func perform(_ op: String, _ params: [String:Any] = [:], success: @escaping (Receipt) -> Void = { _ in }) {
         guard !busy else { return }
         busy = true
         var args = params
-        if !["create", "cancel", "ide-tags"].contains(op) { args["channel_id"] = room }
+        if !["create", "cancel", "ide-tags", "save-preset", "delete-preset", "cli-models", "stop-turn", "member-logs"].contains(op) {
+            args["channel_id"] = room
+        }
         Task {
             do {
                 let data = try JSONSerialization.data(withJSONObject: [op, args])

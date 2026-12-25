@@ -11,10 +11,11 @@ from contextlib import closing
 from ai_meeting.application.chatroom import ChatRoomService
 from ai_meeting.config import AppConfig
 from ai_meeting.domain.errors import MeetingError
+from ai_meeting.launcher import LauncherManager
 from ai_meeting.storage.database import Database
 
 
-SERVER_VERSION = "3.3"
+SERVER_VERSION = "3.4"
 
 
 async def serve() -> None:
@@ -25,6 +26,7 @@ async def serve() -> None:
     lock = (root / "server.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     chat = ChatRoomService(db=Database(cfg.db_path), config=cfg)
+    launcher = LauncherManager(chat=chat, config=cfg)
     routes = {
         "ping": lambda: {"ok": True, "server_version": SERVER_VERSION},
         "join": chat.join_channel, "wait": chat.wait_next,
@@ -40,6 +42,14 @@ async def serve() -> None:
         "delete": chat.delete_channel, "create": chat.create_channel, "channels": chat.list_channels,
         "end": chat.dissolve_channel, "cancel": chat.cancel_thread,
         "blind": chat.open_blind_thread, "reveal": chat.reveal_blind_thread_by_member,
+        "workspace": chat.set_channel_workspace,
+        "cli-presets": lambda: {"ok": True, "presets": chat.list_cli_presets(), "tools": launcher.list_tools()},
+        "cli-models": launcher.list_models,
+        "save-preset": chat.save_cli_preset,
+        "delete-preset": chat.delete_cli_preset,
+        "spawn": launcher.spawn_seat,
+        "stop-turn": launcher.stop_turn,
+        "member-logs": launcher.read_logs,
     }
     stop = asyncio.Event()
     explicit_stop = False
@@ -87,6 +97,16 @@ async def serve() -> None:
                             return
                     elif inspect.isawaitable(result):
                         result = await result
+                    if op == "status" and args.get("desktop") and isinstance(result, dict):
+                        launcher.enrich_status(result)
+                    elif op == "remove" and isinstance(result, dict):
+                        removed_mid = result.get("member_id")
+                        if removed_mid:
+                            launcher.stop_member(removed_mid)
+                        elif result.get("channel_id") and result.get("seat"):
+                            launcher.stop_seat(result["channel_id"], result["seat"])
+                    elif op == "end" and args.get("force") and isinstance(result, dict):
+                        launcher.stop_channel(result.get("channel_id") or args.get("channel_id") or "lobby")
             except MeetingError as exc:
                 result = {"error": exc.message, "code": exc.code.value}
             except (TimeoutError, ConnectionError):
@@ -106,6 +126,7 @@ async def serve() -> None:
         if connections:
             await asyncio.wait(connections, timeout=1)
     finally:
+        await launcher.shutdown()
         socket_path.unlink(missing_ok=True)
         lock.close()
 
