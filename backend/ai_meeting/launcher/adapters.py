@@ -1841,16 +1841,6 @@ class CodexAdapter(BaseCliAdapter):
         codex_home = Path((os.getenv("CODEX_HOME") or "").strip() or (Path.home() / ".codex")).expanduser()
         models: list[dict[str, Any]] = []
 
-        cfg_path = codex_home / "config.toml"
-        if cfg_path.is_file():
-            try:
-                cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-                cfg_model = str(cfg.get("model") or "").strip()
-                if cfg_model:
-                    models.append({"id": cfg_model, "label": f"{cfg_model}（当前配置）"})
-            except Exception:
-                pass
-
         cache_path = codex_home / "models_cache.json"
         if cache_path.is_file():
             try:
@@ -1880,7 +1870,22 @@ class CodexAdapter(BaseCliAdapter):
             except Exception:
                 pass
 
-        return _dedupe_models(models)
+        deduped = _dedupe_models(models)
+        cfg_path = codex_home / "config.toml"
+        if cfg_path.is_file():
+            try:
+                cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+                cfg_model = str(cfg.get("model") or "").strip()
+                if cfg_model:
+                    matched_idx = next((i for i, m in enumerate(deduped) if m["id"] == cfg_model), None)
+                    if matched_idx is not None:
+                        deduped.insert(0, deduped.pop(matched_idx))
+                    else:
+                        deduped.insert(0, {"id": cfg_model, "label": cfg_model})
+            except Exception:
+                pass
+
+        return deduped
 
     async def _probe_app_server_models(self, binary: str) -> list[dict[str, str]]:
         proc: asyncio.subprocess.Process | None = None
@@ -2042,7 +2047,7 @@ class KiroAdapter(BaseCliAdapter):
             elif " " in line:
                 mid = line.split()[0].lstrip("*-• ").strip()
                 if mid and re.match(r"^[A-Za-z0-9._:/-]+$", mid):
-                    parsed.append({"id": mid, "label": line.lstrip("*-• ").strip(), "efforts": list(_DEFAULT_KIRO_EFFORTS)})
+                    parsed.append({"id": mid, "label": mid, "efforts": list(_DEFAULT_KIRO_EFFORTS)})
             elif re.match(r"^[A-Za-z0-9._:/-]+$", line):
                 parsed.append({"id": line, "label": line, "efforts": list(_DEFAULT_KIRO_EFFORTS)})
         return _dedupe_models([default_entry, *parsed])

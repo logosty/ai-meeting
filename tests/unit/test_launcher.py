@@ -693,6 +693,9 @@ async def test_codex_exec_resume_and_delegate_and_models(
     model_ids = [m["id"] for m in models["models"]]
     assert "default" in model_ids and "gpt-5.4" in model_ids and "gpt-5.3-codex" in model_ids
     assert "internal-hidden" not in model_ids
+    codex_54 = next(m for m in models["models"] if m["id"] == "gpt-5.4")
+    assert codex_54["label"] == "gpt-5.4"
+    assert "当前配置" not in codex_54["label"]
     codex_53 = next(m for m in models["models"] if m["id"] == "gpt-5.3-codex")
     assert codex_53["efforts"] == ["low", "medium", "high"]
     assert codex_53["default_effort"] == "medium"
@@ -1179,3 +1182,52 @@ def test_proxy_config_persistence_and_per_tool_bypass(
     off_cfg = restarted.set_proxy_config(mode="off")["proxy_config"]
     env_off = build_runtime_env(proxy_config=off_cfg, tool="agy")
     assert "HTTP_PROXY" not in env_off and "HTTPS_PROXY" not in env_off
+
+
+async def test_free_discussion_auto_sends_user_and_peer_ai_messages_and_supports_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证自由讨论模式下托管席位能自动发送对用户及同伴发言的回复，并支持 [SKIP] 静默跳过。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_fd",
+        """
+        import json, sys
+        turn = 0
+        for line in sys.stdin:
+            turn += 1
+            msg = json.loads(line)
+            prompt = msg["message"]["content"]
+            if "发起讨论" in prompt and "我是 A" not in prompt:
+                reply = "我是 A，已开场"
+            elif "我是 A，已开场" in prompt:
+                reply = "我是 B，接话补充"
+            else:
+                reply = "[SKIP]"
+            print(json.dumps({"event": "init", "conversation_id": "conv-fd", "init": {"model": "m", "cwd": "."}}), flush=True)
+            print(json.dumps({"event": "result", "result": {"conversation_id": "conv-fd", "status": "SUCCESS", "response": reply}}), flush=True)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    await chat.set_free_discussion(channel_id="lobby", enabled=True, limit=10)
+    a = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+    await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="B")
+
+    await chat.user_send(channel_id="lobby", text="发起讨论", mode="chat", target_seats=["A"])
+    await _wait_until(
+        lambda: any("我是 A，已开场" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+    )
+    await _wait_until(
+        lambda: any("我是 B，接话补充" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+    )
+    await _wait_until(
+        lambda: any("本轮选择静默跳过发送" in e["detail"] for e in launcher.read_logs(member_id=a["member_id"])["entries"])
+    )
+
+    msgs = chat.get_public_history(channel_id="lobby")["messages"]
+    assert not any("[SKIP]" in m["content"] for m in msgs)
+    await launcher.shutdown()

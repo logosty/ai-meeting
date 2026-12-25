@@ -1373,7 +1373,7 @@ class ChatRoomService:
         cleared_before = int(ch_row["cleared_before_seq"] or 0) if ch_row else 0
         max_seq = self._next_seq(conn, channel_id) - 1
         rows = conn.execute(
-            """SELECT seq, sender_seat, sender_type, content, thread_id, msg_type, meta_json
+            """SELECT seq, sender_seat, sender_type, target_seats_json, content, thread_id, msg_type, meta_json
                FROM chat_messages
                WHERE channel_id = ? AND seq > ? AND visibility = 'PUBLIC'
                  AND EXISTS (SELECT 1 FROM json_each(meta_json, '$.pending') WHERE value = ?)
@@ -1404,6 +1404,11 @@ class ChatRoomService:
                 channel_host = self._channel_host_seat(conn, channel_id)
                 fd_enabled, fd_limit = self._get_free_discussion_config(conn, channel_id)
                 hint = ""
+                try:
+                    raw_targets = json.loads(row["target_seats_json"] or "[]")
+                    target_seats = [str(t) for t in raw_targets] if isinstance(raw_targets, list) else []
+                except (json.JSONDecodeError, TypeError):
+                    target_seats = []
                 payload: dict[str, Any] = {
                     "ok": True,
                     "action": "MESSAGE",
@@ -1413,6 +1418,7 @@ class ChatRoomService:
                     "content": row["content"],
                     "thread_id": row["thread_id"],
                     "type": row["msg_type"],
+                    "target_seats": target_seats,
                     "host_seat": channel_host,
                     "redelivered": redelivered,
                     "free_discussion": fd_enabled,
@@ -3234,7 +3240,7 @@ class ChatRoomService:
             ).fetchone()
             cleared_before = int(ch_row["cleared_before_seq"] or 0) if ch_row else 0
             rows = conn.execute(
-                """SELECT seq, sender_seat, sender_type, content, thread_id, msg_type, meta_json
+                """SELECT seq, sender_seat, sender_type, target_seats_json, content, thread_id, msg_type, meta_json
                    FROM chat_messages
                    WHERE channel_id = ? AND seq > ? AND visibility = 'PUBLIC'
                      AND EXISTS (SELECT 1 FROM json_each(meta_json, '$.pending') WHERE value = ?)
@@ -3263,6 +3269,11 @@ class ChatRoomService:
                     self._ack_message(conn, channel_id, member, seq)
                     continue
                 self._msg_deliveries[(channel_id, member_id, seq)] = now_ts + self.message_retry_seconds
+                try:
+                    raw_targets = json.loads(row["target_seats_json"] or "[]")
+                    target_seats = [str(t) for t in raw_targets] if isinstance(raw_targets, list) else []
+                except (json.JSONDecodeError, TypeError):
+                    target_seats = []
                 payload: dict[str, Any] = {
                     "ok": True,
                     "action": "MESSAGE",
@@ -3272,6 +3283,7 @@ class ChatRoomService:
                     "content": row["content"],
                     "thread_id": row["thread_id"],
                     "type": row["msg_type"],
+                    "target_seats": target_seats,
                     "host_seat": channel_host,
                     "redelivered": False,
                     "free_discussion": fd_enabled,

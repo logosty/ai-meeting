@@ -161,6 +161,15 @@ struct PresetsEditor: View {
         }
     }
 
+    private var autoDisplayPreview: String {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let toolLabel = m.toolDisplayName(tool)
+        if trimmedName.isEmpty || trimmedName.caseInsensitiveCompare(toolLabel) == .orderedSame {
+            return toolLabel
+        }
+        return "\(toolLabel) (\(trimmedName))"
+    }
+
     private var modelPlaceholder: String {
         switch tool {
         case "codex": return "模型 ID（default 或如 gpt-5.4）"
@@ -241,7 +250,14 @@ struct PresetsEditor: View {
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                TextField("预设名称（如 Neon High / Codex）", text: $name).textFieldStyle(.roundedBorder)
+                TextField("预设名称（如 Neon High / Codex）", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: name) { _ in
+                        if !displayName.isEmpty && (displayName == lastAutoDisplayName || isAutoDisplayName(displayName)) {
+                            displayName = ""
+                            lastAutoDisplayName = ""
+                        }
+                    }
                 TextField(modelPlaceholder, text: $model).textFieldStyle(.roundedBorder)
                 if !models.isEmpty {
                     ScrollView(.vertical) {
@@ -302,7 +318,7 @@ struct PresetsEditor: View {
                         }
                     }
                 }
-                TextField("入席显示名（可选，如 \(m.toolDisplayName(tool))）", text: $displayName).textFieldStyle(.roundedBorder)
+                TextField("入席显示名（可选，留空默认：\(autoDisplayPreview)）", text: $displayName).textFieldStyle(.roundedBorder)
                 HStack(spacing: 8) {
                     TextField("默认工作区目录（可选）", text: $defaultCwd).textFieldStyle(.roundedBorder)
                     Button("选择") { pickDefaultCwd() }
@@ -424,8 +440,6 @@ struct PresetsEditor: View {
 
     private func applyModelOption(_ item: CliModelOption) {
         let suggestedName = shortModelName(from: item)
-        let prefix = m.toolDisplayName(tool)
-        let suggestedDisplay = item.id == "default" ? prefix : "\(prefix) (\(suggestedName))"
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let matchesKnownModel = models.contains {
             trimmedName == $0.label || trimmedName == shortModelName(from: $0)
@@ -450,10 +464,11 @@ struct PresetsEditor: View {
             lastAutoName = suggestedName
         }
 
+        // 不再向入席显示名填入原始长标签；若此前是自动填充值则清空，默认跟随预设名称。
         let trimmedDisplay = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedDisplay.isEmpty || trimmedDisplay == lastAutoDisplayName || isAutoDisplayName(trimmedDisplay) {
-            displayName = suggestedDisplay
-            lastAutoDisplayName = suggestedDisplay
+        if !trimmedDisplay.isEmpty && (trimmedDisplay == lastAutoDisplayName || isAutoDisplayName(trimmedDisplay)) {
+            displayName = ""
+            lastAutoDisplayName = ""
         }
     }
 

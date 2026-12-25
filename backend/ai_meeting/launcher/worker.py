@@ -223,7 +223,7 @@ class SeatWorker:
             base = (
                 f"你是 AI Meeting 频道 {self.channel_id} 的席位 {self.seat}（{self.display_name}），工作目录={self.cwd}。\n"
                 "回复规则（务必遵守以保持低延迟）：\n"
-                "1. 普通问答、聊天回复或独立任务结论：**直接输出正文即可，不要调用 am send 或 am reply**，托管器会自动为你发送到聊天室/交卷。\n"
+                "1. 普通问答、聊天回复或独立任务结论：**直接输出正文即可，不要调用 am send 或 am reply**，托管器会自动为你发送到聊天室/交卷（自由讨论中若无需补充发言，仅输出 [SKIP] 即可静默跳过）。\n"
                 "2. 每轮事件已附带最新在线席位与主持人信息，无需调用 am status（仅中途需要确认状态变化时才调用）。\n"
                 "3. 禁止调用 am join、am wait 或 am --help / am <子命令> --help。\n"
                 "4. 仅在以下场景调用终端命令（无需加 -s / -c）：\n"
@@ -253,17 +253,17 @@ class SeatWorker:
 
     @staticmethod
     def _should_auto_send_message(event: dict[str, Any], seat: str) -> bool:
-        if event.get("dissolve"):
+        if event.get("dissolve") or event.get("host_change"):
             return False
-        sender = str(event.get("from") or "")
-        if sender == "系统":
+        sender = str(event.get("from") or "").strip()
+        if sender.upper() == "SYSTEM" or sender == "系统":
             return False
-        targets = [str(t).upper() for t in (event.get("target_seats") or [])]
-        if seat.upper() in targets or sender == "我":
-            return True
-        if not event.get("free_discussion"):
-            return True
-        return False
+        # 能投递到当前席位待处理队列的非系统消息均应自动发出（含 USER、@seat、自由讨论广播）。
+        return True
+
+    @staticmethod
+    def _is_skip_reply(text: str) -> bool:
+        return (text or "").strip().upper() in {"[SKIP]", "SKIP", "[静默]"}
 
     async def _keepalive_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
@@ -566,22 +566,27 @@ class SeatWorker:
                         and turn.response.strip()
                         and batch_should_send
                     ):
-                        try:
-                            await self.chat.submit_reply(
-                                channel_id=self.channel_id,
-                                binding=self.binding,
-                                content=turn.response.strip(),
-                                ack_seq=state.pop("ack", None),
-                            )
-                            ack_seq = None
+                        if self._is_skip_reply(turn.response):
+                            state.pop("ack", None)
                             self._write_session(state)
-                            self._append_log("reply", "已自动代为发送回复")
-                        except MeetingError as exc:
-                            if "已退出聊天室" in exc.message:
-                                self._append_log("worker", "已主动退出聊天室，托管结束")
-                                break
-                            self.last_error = exc.message
-                            self._append_log("error", f"自动发送回复失败：{exc.message}")
+                            self._append_log("worker", "本轮选择静默跳过发送")
+                        else:
+                            try:
+                                await self.chat.submit_reply(
+                                    channel_id=self.channel_id,
+                                    binding=self.binding,
+                                    content=turn.response.strip(),
+                                    ack_seq=state.pop("ack", None),
+                                )
+                                ack_seq = None
+                                self._write_session(state)
+                                self._append_log("reply", "已自动代为发送回复")
+                            except MeetingError as exc:
+                                if "已退出聊天室" in exc.message:
+                                    self._append_log("worker", "已主动退出聊天室，托管结束")
+                                    break
+                                self.last_error = exc.message
+                                self._append_log("error", f"自动发送回复失败：{exc.message}")
                     else:
                         state.pop("ack", None)
                         self._write_session(state)
