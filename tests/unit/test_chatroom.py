@@ -409,3 +409,41 @@ async def test_discuss_leave_routing(tmp_path: Path) -> None:
     assert leave["action"] == "MESSAGE" and leave["must_leave"]
     end = await svc.user_send(text="下线", mode="discuss", target_seats=["D"])
     assert end["thread"] is None and end["notified"] == ["D"]
+
+
+@pytest.mark.asyncio
+async def test_purge_cleared_history_removes_hidden_messages_and_resets_cursor(tmp_path: Path) -> None:
+    """验证永久删除清屏前历史消息、清理归档且不破坏后续新消息投递。"""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    a = (await svc.join_channel(seat="A", display_name="Worker"))["binding"]
+
+    await svc.user_send(text="历史消息1", mode="chat")
+    await svc.user_send(text="历史消息2", mode="chat")
+    hist = svc.get_public_history(channel_id="lobby", limit=20)
+    seq2 = max(m["seq"] for m in hist["messages"])
+
+    svc.clear_channel(channel_id="lobby", through=seq2)
+    await svc.user_send(text="保留的新消息", mode="chat")
+
+    purged = svc.purge_cleared_history(channel_id="lobby")
+    assert purged["ok"] is True
+    assert purged["deleted"] >= 2
+    assert purged["cleared_before_seq"] == 0
+
+    after = svc.get_public_history(channel_id="lobby", limit=20)
+    contents = [m["content"] for m in after["messages"]]
+    assert "历史消息1" not in contents and "历史消息2" not in contents
+    assert "保留的新消息" in contents
+    assert after["cleared_before_seq"] == 0
+
+    # 场景 B：全部清屏后永久删除，再发新消息应仍能正常投递给在线席位。
+    latest_seq = max(m["seq"] for m in after["messages"])
+    svc.clear_channel(channel_id="lobby", through=latest_seq)
+    purged_all = svc.purge_cleared_history(channel_id="lobby")
+    assert purged_all["ok"] is True and purged_all["cleared_before_seq"] == 0
+    assert svc.get_public_history(channel_id="lobby", limit=20)["messages"] == []
+
+    await svc.user_send(text="删空后的新消息", mode="chat", target_seats=["A"])
+    got = await svc.wait_next(binding=a, wait_seconds=1)
+    assert got["action"] == "MESSAGE" and got["content"] == "删空后的新消息"

@@ -11,19 +11,20 @@ struct WorkspaceBar: View {
                 Text("工作区").font(.caption).foregroundColor(.secondary)
                 Text(displayLabel)
                     .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(m.workspacePath.isEmpty && !m.globalWorkspacePath.isEmpty ? .secondary : .primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .help(m.workspacePath.isEmpty ? "默认使用用户主目录，点击右侧选择频道工作区" : m.workspacePath)
+                    .help(displayHelp)
             }
             Spacer(minLength: 0)
             if !m.workspacePath.isEmpty {
                 Button { m.setWorkspace("") } label: {
                     Image(systemName: "xmark.circle").font(.system(size: 12)).foregroundColor(.secondary)
-                }.buttonStyle(.plain).help("清空频道工作区").disabled(!m.connected || m.busy)
+                }.buttonStyle(.plain).help(m.globalWorkspacePath.isEmpty ? "清空频道工作区" : "恢复继承默认工作区").disabled(!m.connected || m.busy)
             }
             Button { pickDirectory() } label: {
                 Image(systemName: "folder.badge.plus").font(.system(size: 13)).foregroundColor(ink)
-            }.buttonStyle(.plain).help("选择频道默认工作区").disabled(!m.connected || m.busy)
+            }.buttonStyle(.plain).help("为当前频道单独设置工作区").disabled(!m.connected || m.busy)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -31,8 +32,23 @@ struct WorkspaceBar: View {
     }
 
     private var displayLabel: String {
-        guard !m.workspacePath.isEmpty else { return "未设置（默认主目录）" }
-        return (m.workspacePath as NSString).lastPathComponent
+        if !m.workspacePath.isEmpty {
+            return (m.workspacePath as NSString).lastPathComponent
+        }
+        if !m.globalWorkspacePath.isEmpty {
+            return "默认 · \((m.globalWorkspacePath as NSString).lastPathComponent)"
+        }
+        return "未设置（默认主目录）"
+    }
+
+    private var displayHelp: String {
+        if !m.workspacePath.isEmpty {
+            return "当前频道工作区：\(m.workspacePath)"
+        }
+        if !m.globalWorkspacePath.isEmpty {
+            return "继承默认工作区：\(m.globalWorkspacePath)"
+        }
+        return "默认使用用户主目录，可在左下角设置默认工作区或点右侧为当前频道单独选择"
     }
 
     private func pickDirectory() {
@@ -41,8 +57,9 @@ struct WorkspaceBar: View {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "选择工作区"
-        if !m.workspacePath.isEmpty {
-            panel.directoryURL = URL(fileURLWithPath: m.workspacePath)
+        let current = m.workspacePath.isEmpty ? m.globalWorkspacePath : m.workspacePath
+        if !current.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: current)
         }
         if panel.runModal() == .OK, let url = panel.url {
             m.setWorkspace(url.path)

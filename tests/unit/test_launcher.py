@@ -257,3 +257,351 @@ async def test_leave_clears_chat_pending_so_next_member_does_not_get_old_message
     assert "你下线吧" not in prompts[0]
     assert "你是谁" in prompts[0]
     await launcher.shutdown()
+
+
+async def test_silent_host_change_roster_in_prompt_and_tool_done_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 host_change 静默确认、prompt 附带在线席位摘要以及工具 DONE 后切回思考状态。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    received = tmp_path / "received.jsonl"
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy",
+        f"""
+        import json, sys
+        for line in sys.stdin:
+            msg = json.loads(line)
+            with open({str(received)!r}, "a", encoding="utf-8") as f:
+                f.write(json.dumps({{"content": msg["message"]["content"]}}, ensure_ascii=False) + "\\n")
+            print(json.dumps({{"event": "init", "conversation_id": "conv-opt", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
+            print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-opt", "status": "SUCCESS", "response": "已收到"}}}}), flush=True)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    spawned = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+    await chat.join_channel(channel_id="lobby", seat="B", display_name="Trae CN")
+
+    # 变更主持人广播应被静默确认，不触发 CLI 调用。
+    await chat.set_channel_host(channel_id="lobby", seat="A")
+    await _wait_until(
+        lambda: any(
+            "静默确认主持人变更通知" in e["detail"]
+            for e in launcher.read_logs(member_id=spawned["member_id"])["entries"]
+        )
+    )
+    assert not received.exists()
+
+    # 发送普通消息，prompt 应包含当前在线席位与主持人摘要。
+    await chat.user_send(channel_id="lobby", text="你好", mode="chat", target_seats=["A"])
+    await _wait_until(lambda: received.exists())
+    prompts = [json.loads(line)["content"] for line in received.read_text(encoding="utf-8").splitlines()]
+    assert len(prompts) == 1
+    assert "当前在线席位：" in prompts[0]
+    assert "A:" in prompts[0] and "[主持]" in prompts[0]
+    assert "B: Trae CN" in prompts[0]
+
+    # 工具 ACTIVE -> DONE 后应立即切回“思考与回复中…”。
+    worker = launcher._workers[spawned["member_id"]]
+    await worker._on_adapter_event({"kind": "tool", "state": "ACTIVE", "tool": "run_command", "detail": "am status"})
+    assert "am status" in worker.phase
+    await worker._on_adapter_event({"kind": "tool", "state": "DONE", "tool": "run_command", "detail": "am status"})
+    assert worker.phase == "思考与回复中…"
+
+    await launcher.shutdown()
+
+
+async def test_workspace_switch_reloads_active_worker_and_global_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证全局默认工作区继承、频道覆写以及切换工作区后在线托管成员自动重建。"""
+    global_ws = tmp_path / "global_ws"
+    channel_ws = tmp_path / "channel_ws"
+    global_ws.mkdir()
+    channel_ws.mkdir()
+    seen = tmp_path / "ws_seen.jsonl"
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy",
+        f"""
+        import json, os, sys
+        pid = os.getpid()
+        cwd = os.getcwd()
+        for line in sys.stdin:
+            msg = json.loads(line)
+            with open({str(seen)!r}, "a", encoding="utf-8") as f:
+                f.write(json.dumps({{"pid": pid, "cwd": cwd}}) + "\\n")
+            print(json.dumps({{"event": "init", "conversation_id": f"conv-{{pid}}", "init": {{"model": "m", "cwd": cwd}}}}), flush=True)
+            print(json.dumps({{"event": "result", "result": {{"conversation_id": f"conv-{{pid}}", "status": "SUCCESS", "response": cwd}}}}), flush=True)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_global_workspace(workspace_path=str(global_ws))
+    st = chat.get_public_status("lobby", desktop=True)
+    assert st["global_workspace"] == str(global_ws.resolve())
+
+    # 未设置频道工作区时，入席应自动继承全局默认工作区。
+    spawned = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+    await chat.user_send(channel_id="lobby", text="你在哪", mode="qa", target_seats=["A"])
+    await _wait_until(lambda: seen.exists())
+
+    # 切换频道工作区后，已在线托管成员应自动重建到新目录（新 PID + 新 cwd）。
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(channel_ws))
+    reloaded = await launcher.sync_channel_workspace("lobby")
+    assert reloaded == 1
+    assert launcher._workers[spawned["member_id"]].cwd == str(channel_ws.resolve())
+
+    await chat.user_send(channel_id="lobby", text="现在在哪", mode="qa", target_seats=["A"])
+    await _wait_until(lambda: len(seen.read_text(encoding="utf-8").splitlines()) >= 2)
+
+    records = [json.loads(line) for line in seen.read_text(encoding="utf-8").splitlines()]
+    assert records[0]["cwd"] == str(global_ws.resolve())
+    assert records[1]["cwd"] == str(channel_ws.resolve())
+    assert records[0]["pid"] != records[1]["pid"]
+    assert any(
+        "工作区已切换至" in e["detail"]
+        for e in launcher.read_logs(member_id=spawned["member_id"])["entries"]
+    )
+    await launcher.shutdown()
+
+
+async def test_shutdown_leaves_managed_seats_and_bridge_service_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 shutdown 释放托管席位，以及 bridge 的 start-service / stop-service 行为。"""
+    import importlib.util
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy",
+        """
+        import sys
+        for _ in sys.stdin:
+            pass
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    spawned = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+    assert any(
+        m["member_id"] == spawned["member_id"]
+        for m in chat.get_public_status("lobby", desktop=True)["online_members"]
+    )
+
+    await launcher.shutdown()
+    assert not any(
+        m["member_id"] == spawned["member_id"]
+        for m in chat.get_public_status("lobby", desktop=True)["online_members"]
+    )
+
+    bridge_path = Path(__file__).resolve().parents[2] / "macos" / "bridge.py"
+    spec = importlib.util.spec_from_file_location("ai_meeting_bridge", bridge_path)
+    assert spec is not None and spec.loader is not None
+    bridge = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bridge)
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="am_t_") as td:
+        iso_root = Path(td)
+        iso_root.chmod(0o700)
+        monkeypatch.setenv("AI_MEETING_DATA_DIR", str(iso_root))
+        try:
+            started = bridge.dispatch(iso_root, "start-service", {})
+            assert started["ok"] is True and started["started"] is True
+            assert (iso_root / "am.sock").exists()
+
+            snap = bridge.dispatch(iso_root, "snapshot", {"channel_id": "lobby", "start": False})
+            assert snap["state"]["channel_id"] == "lobby"
+
+            stopped = bridge.dispatch(iso_root, "stop-service", {})
+            assert stopped["ok"] is True and stopped["stopped"] is True
+            assert not (iso_root / "am.sock").exists()
+
+            with pytest.raises(ValueError, match="本地服务已停止"):
+                bridge.dispatch(iso_root, "snapshot", {"channel_id": "lobby", "start": False})
+        finally:
+            bridge.dispatch(iso_root, "stop-service", {})
+
+
+async def test_midway_reminder_auto_completes_pending_task_without_lease_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证中途调整提醒拦截交卷后，托管 Worker 立即读提醒并在下一轮直接补交原任务。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    flag = tmp_path / "b_entered.flag"
+    proceed = tmp_path / "b_proceed.flag"
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy",
+        f"""
+        import json, pathlib, sys, time
+        turn = 0
+        for line in sys.stdin:
+            turn += 1
+            if turn == 1:
+                pathlib.Path({str(flag)!r}).write_text("1", encoding="utf-8")
+                while not pathlib.Path({str(proceed)!r}).exists():
+                    time.sleep(0.05)
+                print(json.dumps({{"event": "init", "conversation_id": "conv-b", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
+                print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-b", "status": "SUCCESS", "response": "旧分工结果"}}}}), flush=True)
+            else:
+                print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-b", "status": "SUCCESS", "response": "按新分工调整后的正式结论"}}}}), flush=True)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    host = await chat.join_channel(channel_id="lobby", seat="A", display_name="HostA")
+    spawned = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="B")
+
+    delegated = await chat.contact_seat(
+        channel_id="lobby", binding=host["binding"], to_seat="B", content="原任务：查 5h", delegate=True
+    )
+    await _wait_until(lambda: flag.exists())
+    # 在 B 执行期间发送中途调整提醒。
+    await chat.contact_seat(
+        channel_id="lobby", binding=host["binding"], to_seat="B", content="改查 T-5h~T-3.5h"
+    )
+    proceed.write_text("1", encoding="utf-8")
+
+    # 无需等待 5 分钟租约超时，B 应立刻完成原委派线程正式交卷（RESULT），且不额外发普通 CHAT。
+    await _wait_until(
+        lambda: any(
+            m["type"] == "RESULT" and m["thread_id"] == delegated["thread_id"]
+            for m in chat.get_public_history(channel_id="lobby", limit=20)["messages"]
+        ),
+        timeout=5.0,
+    )
+    msgs = chat.get_public_history(channel_id="lobby", limit=20)["messages"]
+    results = [m for m in msgs if m["type"] == "RESULT" and m["thread_id"] == delegated["thread_id"]]
+    assert len(results) == 1
+    assert "按新分工调整后的正式结论" in results[0]["content"]
+    assert not any(m["type"] == "CHAT" and m["seat"] == "B" and "按新分工调整后的正式结论" in m["content"] for m in msgs)
+
+    with chat.db.read() as conn:
+        row = conn.execute("SELECT status FROM chat_threads WHERE thread_id = ?", (delegated["thread_id"],)).fetchone()
+        assert row is not None and row["status"] == "DONE"
+    logs = launcher.read_logs(member_id=spawned["member_id"])["entries"]
+    assert any("已结合中途提醒自动代为交卷" in e["detail"] for e in logs)
+    await launcher.shutdown()
+
+
+async def test_host_contact_still_auto_sends_summary_and_strips_pre_tool_narration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证调 am contact 后主持总结不会被吞掉，且工具调用前过渡旁白会被剥离。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg, chat, launcher = _make_env(tmp_path)
+    db_path = cfg.db_path
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy",
+        f"""
+        import json, sqlite3, sys
+        for line in sys.stdin:
+            print(json.dumps({{"event": "init", "conversation_id": "conv-a", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
+            print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-a", "step_type": "agent_response", "text_delta": "正在查询并安排分工…"}}}}), flush=True)
+            cmd = "am contact B '帮忙查一下' --delegate"
+            print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-a", "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command", "tool_info": {{"parameters": {{"CommandLine": cmd}}}}}}}}), flush=True)
+            conn = sqlite3.connect({str(db_path)!r})
+            seq = conn.execute("SELECT COALESCE(MAX(seq),0)+1 FROM chat_messages WHERE channel_id='lobby'").fetchone()[0]
+            conn.execute(
+                "INSERT INTO chat_messages(channel_id, seq, sender_type, sender_seat, sender_name, msg_type, visibility, target_seats_json, content, meta_json, created_at) "
+                "VALUES ('lobby', ?, 'AI', 'A', 'Host', 'DELEGATE', 'PUBLIC', '[\\"B\\"]', '帮忙查一下', '{{}}', '2026-12-25T08:00:00+00:00')",
+                (seq,),
+            )
+            conn.commit()
+            conn.close()
+            print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-a", "state": "DONE", "step_type": "tool", "tool_name": "run_command", "tool_info": {{"parameters": {{"CommandLine": cmd}}}}}}}}), flush=True)
+            print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-a", "step_type": "agent_response", "text_delta": "已分工给 B，请稍候。"}}}}), flush=True)
+            print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-a", "status": "SUCCESS", "response": "正在查询并安排分工…已分工给 B，请稍候。"}}}}), flush=True)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    await chat.join_channel(channel_id="lobby", seat="B", display_name="WorkerB")
+    await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+    await chat.user_send(channel_id="lobby", text="安排分工", mode="chat", target_seats=["A"])
+
+    await _wait_until(
+        lambda: any(
+            m["type"] == "CHAT" and m["seat"] == "A"
+            for m in chat.get_public_history(channel_id="lobby", limit=20)["messages"]
+        )
+    )
+    a_chats = [
+        m["content"]
+        for m in chat.get_public_history(channel_id="lobby", limit=20)["messages"]
+        if m["type"] == "CHAT" and m["seat"] == "A"
+    ]
+    assert a_chats == ["已分工给 B，请稍候。"]
+    assert "正在查询" not in a_chats[0]
+    await launcher.shutdown()
+
+
+async def test_batch_ready_messages_delivered_in_single_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 A 忙碌期间同时到达的多条待处理消息会在下次唤醒时合并为单轮交付。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    turn1_entered = tmp_path / "t1.flag"
+    turn1_go = tmp_path / "t1_go.flag"
+    seen = tmp_path / "batch_seen.jsonl"
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy",
+        f"""
+        import json, pathlib, sys, time
+        turn = 0
+        for line in sys.stdin:
+            turn += 1
+            msg = json.loads(line)
+            with open({str(seen)!r}, "a", encoding="utf-8") as f:
+                f.write(json.dumps({{"turn": turn, "content": msg["message"]["content"]}}, ensure_ascii=False) + "\\n")
+            if turn == 1:
+                pathlib.Path({str(turn1_entered)!r}).write_text("1", encoding="utf-8")
+                while not pathlib.Path({str(turn1_go)!r}).exists():
+                    time.sleep(0.05)
+                print(json.dumps({{"event": "init", "conversation_id": "conv-batch", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
+                print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-batch", "status": "SUCCESS", "response": "第1轮完成"}}}}), flush=True)
+            else:
+                print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-batch", "status": "SUCCESS", "response": "已一次性汇总两条消息"}}}}), flush=True)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    b = await chat.join_channel(channel_id="lobby", seat="B", display_name="B")
+    c = await chat.join_channel(channel_id="lobby", seat="C", display_name="C")
+    await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+
+    await chat.user_send(channel_id="lobby", text="先处理这条", mode="chat", target_seats=["A"])
+    await _wait_until(lambda: turn1_entered.exists())
+
+    # A 忙碌期间 B 和 C 同时发来两条消息。
+    await chat.contact_seat(channel_id="lobby", binding=b["binding"], to_seat="A", content="B的报告")
+    await chat.contact_seat(channel_id="lobby", binding=c["binding"], to_seat="A", content="C的报告")
+    turn1_go.write_text("1", encoding="utf-8")
+
+    await _wait_until(
+        lambda: any(
+            "已一次性汇总两条消息" in m["content"]
+            for m in chat.get_public_history(channel_id="lobby", limit=20)["messages"]
+        )
+    )
+    records = [json.loads(line) for line in seen.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 2
+    assert "合并到达的 2 条待处理消息" in records[1]["content"]
+    assert "B的报告" in records[1]["content"] and "C的报告" in records[1]["content"]
+    await launcher.shutdown()

@@ -122,6 +122,7 @@ struct Snapshot: Decodable, Equatable {
         let active_threads: [Job]
         let free_discussion: Bool
         let workspace_path: String?
+        let global_workspace: String?
         let cli_presets: [CliPreset]?
         let launcher_tools: [String:LauncherTool]?
     }
@@ -139,11 +140,14 @@ struct Receipt: Decodable {
     let warning: String?
     let notified: [String]?
     let released: Int?
+    let deleted: Int?
     let join_prompt: String?
     let seat: String?
     let display_name: String?
     let stopped: Bool?
+    let started: Bool?
     let workspace_path: String?
+    let reloaded: Int?
 }
 
 struct LocalError: LocalizedError {
@@ -252,6 +256,7 @@ struct Draft {
     @Published var snapshot: Snapshot?
     @Published var draft = Draft()
     @Published var busy = false
+    @Published var serviceStopped = false
     @Published var panel: Panel?
     @Published var error: String?
     @Published var connectionError: String?
@@ -262,6 +267,7 @@ struct Draft {
     private var deletions: [String:Task<Void,Never>] = [:]
     var title: String { rooms.first { $0.id == room }?.name ?? "主聊天室" }
     var workspacePath: String { snapshot?.state.workspace_path ?? "" }
+    var globalWorkspacePath: String { snapshot?.state.global_workspace ?? "" }
     var cliPresets: [CliPreset] { snapshot?.state.cli_presets ?? [] }
     var launcherTools: [String:LauncherTool] { snapshot?.state.launcher_tools ?? [:] }
     var agyTool: LauncherTool? { launcherTools["agy"] }
@@ -293,6 +299,15 @@ struct Draft {
         perform("clear", ["through":seq]) { _ in
             self.search = ""
             self.toast(restore ? "已恢复频道历史" : "已清屏，历史消息仍保留")
+        }
+    }
+
+    func purgeHistory() {
+        guard connected, !busy, cleared else { return }
+        perform("purge-history") { receipt in
+            self.search = ""
+            let count = receipt.deleted ?? 0
+            self.toast(count > 0 ? "已永久删除 \(count) 条历史消息" : "已清理历史记录")
         }
     }
 
@@ -368,6 +383,8 @@ struct Draft {
     }
 
     func refresh(start: Bool = false) async {
+        if !start && serviceStopped { return }
+        if start { serviceStopped = false }
         if refreshing || (!start && connectionError != nil) { return }
         refreshing = true
         let id = room
@@ -385,8 +402,59 @@ struct Draft {
             if response.state.channel_id != id { select(response.state.channel_id); return }
             if snapshot != response { snapshot = response }
         } catch {
-            if room == id { connectionError = error.localizedDescription }
+            if room == id {
+                let text = error.localizedDescription
+                if text.contains("服务已停止") || text.contains("服务未运行") {
+                    snapshot = nil
+                }
+                connectionError = text
+            }
         }
+    }
+
+    func stopService() {
+        guard !busy else { return }
+        busy = true
+        Task {
+            do {
+                let data = try JSONSerialization.data(withJSONObject: ["stop-service", [:]])
+                _ = try await client.call(data, as: Receipt.self)
+                busy = false
+                serviceStopped = true
+                snapshot = nil
+                connectionError = "本地服务已停止"
+                toast("本地服务已停止")
+            } catch {
+                busy = false
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func startService() {
+        guard !busy else { return }
+        busy = true
+        serviceStopped = false
+        Task {
+            do {
+                let data = try JSONSerialization.data(withJSONObject: ["start-service", [:]])
+                _ = try await client.call(data, as: Receipt.self)
+                busy = false
+                connectionError = nil
+                await refresh(start: true)
+                toast("本地服务已启动")
+            } catch {
+                busy = false
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func stopServiceAndWait() async {
+        guard let data = try? JSONSerialization.data(withJSONObject: ["stop-service", [:]]) else { return }
+        _ = try? await client.call(data, as: Receipt.self)
+        serviceStopped = true
+        snapshot = nil
     }
 
     func spawn(presetId: String, seat: String = "") {
@@ -403,7 +471,26 @@ struct Draft {
     func setWorkspace(_ path: String) {
         perform("workspace", ["workspace_path": path]) { receipt in
             let value = receipt.workspace_path ?? path
-            self.toast(value.isEmpty ? "已清空频道工作区" : "已设置工作区：\((value as NSString).lastPathComponent)")
+            let count = receipt.reloaded ?? 0
+            let suffix = count > 0 ? "（已同步 \(count) 个托管成员）" : ""
+            if value.isEmpty {
+                self.toast("已恢复继承默认工作区" + suffix)
+            } else {
+                self.toast("已设置工作区：\((value as NSString).lastPathComponent)" + suffix)
+            }
+        }
+    }
+
+    func setGlobalWorkspace(_ path: String) {
+        perform("global-workspace", ["workspace_path": path]) { receipt in
+            let value = receipt.workspace_path ?? path
+            let count = receipt.reloaded ?? 0
+            let suffix = count > 0 ? "（已同步 \(count) 个托管成员）" : ""
+            if value.isEmpty {
+                self.toast("已清空默认工作区" + suffix)
+            } else {
+                self.toast("已设置默认工作区：\((value as NSString).lastPathComponent)" + suffix)
+            }
         }
     }
 
@@ -428,7 +515,7 @@ struct Draft {
         guard !busy else { return }
         busy = true
         var args = params
-        if !["create", "cancel", "ide-tags", "save-preset", "delete-preset", "cli-models", "stop-turn", "member-logs"].contains(op) {
+        if !["create", "cancel", "ide-tags", "save-preset", "delete-preset", "cli-models", "stop-turn", "member-logs", "global-workspace"].contains(op) {
             args["channel_id"] = room
         }
         Task {

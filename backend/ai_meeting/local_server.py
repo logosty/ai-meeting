@@ -15,7 +15,7 @@ from ai_meeting.launcher import LauncherManager
 from ai_meeting.storage.database import Database
 
 
-SERVER_VERSION = "3.4"
+SERVER_VERSION = "3.5"
 
 
 async def serve() -> None:
@@ -27,6 +27,16 @@ async def serve() -> None:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     chat = ChatRoomService(db=Database(cfg.db_path), config=cfg)
     launcher = LauncherManager(chat=chat, config=cfg)
+    async def update_channel_workspace(channel_id: str, workspace_path: str = ""):
+        res = chat.set_channel_workspace(channel_id=channel_id, workspace_path=workspace_path)
+        res["reloaded"] = await launcher.sync_channel_workspace(channel_id)
+        return res
+
+    async def update_global_workspace(workspace_path: str = ""):
+        res = chat.set_global_workspace(workspace_path=workspace_path)
+        res["reloaded"] = await launcher.sync_global_workspace()
+        return res
+
     routes = {
         "ping": lambda: {"ok": True, "server_version": SERVER_VERSION},
         "join": chat.join_channel, "wait": chat.wait_next,
@@ -38,11 +48,12 @@ async def serve() -> None:
         "post": chat.user_send, "host": chat.set_channel_host,
         "ide-tags": chat.set_ide_default_tags,
         "tags": chat.set_seat_tags, "discussion": chat.set_free_discussion,
-        "clear": chat.clear_channel, "seats": chat.set_seat_limit,
+        "clear": chat.clear_channel, "purge-history": chat.purge_cleared_history, "seats": chat.set_seat_limit,
         "delete": chat.delete_channel, "create": chat.create_channel, "channels": chat.list_channels,
         "end": chat.dissolve_channel, "cancel": chat.cancel_thread,
         "blind": chat.open_blind_thread, "reveal": chat.reveal_blind_thread_by_member,
-        "workspace": chat.set_channel_workspace,
+        "workspace": update_channel_workspace,
+        "global-workspace": update_global_workspace,
         "cli-presets": lambda: {"ok": True, "presets": chat.list_cli_presets(), "tools": launcher.list_tools()},
         "cli-models": launcher.list_models,
         "save-preset": chat.save_cli_preset,

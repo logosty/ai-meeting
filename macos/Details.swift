@@ -106,6 +106,16 @@ struct PanelView: View {
                     NSWorkspace.shared.activateFileViewerSelecting([LocalPaths.resources.appendingPathComponent("skills/ai-meeting-chat")])
                 }
                 Divider()
+                Label("后台服务",systemImage:"server.rack").font(.headline)
+                Text(m.connected ? "本地服务正在运行" : "本地服务已停止")
+                Text("停止服务会同时关闭所有托管 CLI 进程，聊天记录保留在本地数据库中。")
+                    .font(.callout).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
+                if m.connected {
+                    Button("停止本地服务", role: .destructive) { m.stopService() }
+                } else {
+                    Button("启动本地服务") { m.startService() }
+                }
+                Divider()
                 Text("关闭窗口后可从菜单栏重新打开。退出界面不会中断 AI 的心跳等待。").font(.callout).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
                 HStack {
                     Text("AI Meeting " + (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "")).foregroundColor(.secondary)

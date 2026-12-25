@@ -257,6 +257,8 @@ class AgyPersistentSession(BasePersistentSession):
 
             async def _read_turn() -> None:
                 assert proc.stdout is not None
+                final_chunks: list[str] = []
+                saw_tool = False
                 while True:
                     raw = await proc.stdout.readline()
                     if not raw:
@@ -293,6 +295,8 @@ class AgyPersistentSession(BasePersistentSession):
                         step_type = str(step.get("step_type") or "")
                         state = str(step.get("state") or "")
                         if step_type == "tool":
+                            saw_tool = True
+                            final_chunks.clear()
                             tool_name = str(step.get("tool_name") or "tool")
                             info = step.get("tool_info") or {}
                             params = info.get("parameters") or {}
@@ -318,6 +322,7 @@ class AgyPersistentSession(BasePersistentSession):
                             delta = str(step.get("text_delta") or "")
                             if delta:
                                 text_chunks.append(delta)
+                                final_chunks.append(delta)
                     elif event_type == "result":
                         res = payload.get("result") or {}
                         cid = str(res.get("conversation_id") or "")
@@ -325,7 +330,10 @@ class AgyPersistentSession(BasePersistentSession):
                             result.conversation_id = cid
                             self._session_id = cid
                         result.status = str(res.get("status") or "")
-                        result.response = str(res.get("response") or "")
+                        raw_response = str(res.get("response") or "")
+                        tail_response = "".join(final_chunks).strip()
+                        # 若本轮发生过工具调用且工具后有最终正文，仅保留工具完成后的结论，剔除过渡旁白。
+                        result.response = tail_response if (saw_tool and tail_response) else raw_response
                         if res.get("error"):
                             result.error = _truncate(str(res["error"]), 500)
                         if isinstance(res.get("usage"), dict):

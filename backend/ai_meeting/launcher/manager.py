@@ -37,7 +37,7 @@ class LauncherManager:
         models = await adapter.list_models()
         return {"ok": True, "tool": adapter.tool, "models": models}
 
-    def _resolve_cwd(self, *, channel_id: str, preset: dict[str, Any], explicit_cwd: str) -> str:
+    def _resolve_cwd(self, *, channel_id: str, preset: dict[str, Any], explicit_cwd: str = "") -> str:
         channel_ws = ""
         with self.chat.db.read() as conn:
             row = conn.execute(
@@ -46,7 +46,13 @@ class LauncherManager:
             ).fetchone()
             if row is not None:
                 channel_ws = str(row["workspace_path"] or "")
-        candidate = (explicit_cwd or "").strip() or channel_ws or str(preset.get("default_cwd") or "")
+        global_ws = self.chat.get_global_workspace()
+        candidate = (
+            (explicit_cwd or "").strip()
+            or channel_ws
+            or global_ws
+            or str(preset.get("default_cwd") or "")
+        )
         resolved = Path(candidate).expanduser().resolve() if candidate else Path.home().resolve()
         if not resolved.is_dir():
             raise MeetingError(
@@ -56,6 +62,26 @@ class LauncherManager:
                 http_status=400,
             )
         return str(resolved)
+
+    async def sync_channel_workspace(self, channel_id: str) -> int:
+        """同步指定频道在线托管成员的工作区目录并重建常驻 CLI 会话。"""
+        reloaded = 0
+        for worker in list(self._workers.values()):
+            if worker.channel_id != channel_id:
+                continue
+            new_cwd = self._resolve_cwd(channel_id=channel_id, preset=worker.preset)
+            if await worker.switch_workspace(new_cwd):
+                reloaded += 1
+        return reloaded
+
+    async def sync_global_workspace(self) -> int:
+        """同步所有继承全局默认工作区的在线托管成员。"""
+        reloaded = 0
+        for worker in list(self._workers.values()):
+            new_cwd = self._resolve_cwd(channel_id=worker.channel_id, preset=worker.preset)
+            if await worker.switch_workspace(new_cwd):
+                reloaded += 1
+        return reloaded
 
     async def spawn_seat(
         self,
@@ -157,7 +183,7 @@ class LauncherManager:
                 worker.stop()
                 self._workers.pop(mid, None)
 
-    async def shutdown(self) -> None:
+    async def shutdown(self, *, leave_seats: bool = True) -> None:
         workers = list(self._workers.values())
         self._workers.clear()
         tasks = []
@@ -167,6 +193,15 @@ class LauncherManager:
                 tasks.append(worker._task)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if leave_seats:
+            for worker in workers:
+                try:
+                    await self.chat.leave_channel(
+                        channel_id=worker.channel_id,
+                        binding=worker.binding,
+                    )
+                except MeetingError:
+                    pass
 
     def read_logs(self, *, member_id: str, limit: int = 80) -> dict[str, Any]:
         """读取指定托管成员的结构化执行日志末尾。"""

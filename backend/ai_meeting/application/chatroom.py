@@ -887,6 +887,53 @@ class ChatRoomService:
                 del self._msg_deliveries[key]
         return {"ok": True, "cleared_before_seq": cursor}
 
+    def purge_cleared_history(self, *, channel_id: str) -> dict[str, Any]:
+        """永久删除清屏前隐藏的非活跃历史消息与归档，并将清屏起点归零。"""
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT cleared_before_seq FROM chat_channels WHERE channel_id = ?", (channel_id,)
+            ).fetchone()
+            if row is None:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "频道不存在。", http_status=404)
+            cursor = int(row["cleared_before_seq"] or 0)
+            if cursor <= 0:
+                return {"ok": True, "deleted": 0, "cleared_before_seq": 0}
+            cur = conn.execute(
+                """DELETE FROM chat_messages
+                   WHERE channel_id = ? AND seq <= ?
+                     AND (thread_id IS NULL OR thread_id NOT IN (
+                         SELECT thread_id FROM chat_threads WHERE channel_id = ? AND status = 'ACTIVE'
+                     ))""",
+                (channel_id, cursor, channel_id),
+            )
+            deleted = int(cur.rowcount or 0)
+            conn.execute(
+                """DELETE FROM chat_threads
+                   WHERE channel_id = ? AND status != 'ACTIVE'
+                     AND thread_id NOT IN (
+                         SELECT DISTINCT thread_id FROM chat_messages
+                         WHERE channel_id = ? AND thread_id IS NOT NULL
+                     )""",
+                (channel_id, channel_id),
+            )
+            conn.execute(
+                "DELETE FROM chat_archives WHERE channel_id = ? AND up_to_seq <= ?",
+                (channel_id, cursor),
+            )
+            conn.execute("UPDATE chat_channels SET cleared_before_seq = 0 WHERE channel_id = ?", (channel_id,))
+            remaining_max_seq = self._next_seq(conn, channel_id) - 1
+            if remaining_max_seq < cursor:
+                conn.execute(
+                    "UPDATE chat_members SET last_delivered_seq = ? WHERE channel_id = ? AND last_delivered_seq > ?",
+                    (remaining_max_seq, channel_id, remaining_max_seq),
+                )
+        for key in [k for k in self._msg_deliveries if k[0] == channel_id and (k[2] <= cursor or k[2] > remaining_max_seq)]:
+            del self._msg_deliveries[key]
+        for key in [k for k in self._pending_floor if k[0] == channel_id]:
+            if self._pending_floor[key] > remaining_max_seq:
+                self._pending_floor[key] = remaining_max_seq
+        return {"ok": True, "deleted": deleted, "cleared_before_seq": 0}
+
     async def delete_channel(self, *, channel_id: str, created_at: str, latest_seq: int) -> dict[str, Any]:
         """删除指定的空闲频道及其关联记录。"""
         if channel_id == DEFAULT_CHANNEL_ID:
@@ -2951,6 +2998,7 @@ class ChatRoomService:
                     "ide_defaults": st["ide_defaults"],
                     "removed_seats": st["removed_seats"],
                     "workspace_path": st["channel"].get("workspace_path") or "",
+                    "global_workspace": self.get_global_workspace(),
                     "cli_presets": self.list_cli_presets(),
                 }
                 if desktop
@@ -3015,6 +3063,31 @@ class ChatRoomService:
                 (resolved, channel_id),
             )
         return {"ok": True, "channel_id": channel_id, "workspace_path": resolved}
+
+    def get_global_workspace(self) -> str:
+        """读取全局默认工作区目录。"""
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = 'default_workspace'"
+            ).fetchone()
+        return str(row["value"] or "") if row is not None else ""
+
+    def set_global_workspace(self, *, workspace_path: str = "") -> dict[str, Any]:
+        """设置或清空全局默认工作区目录。"""
+        resolved = self._validate_directory(workspace_path)
+        now = self.clock.now().isoformat()
+        with self.db.write() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings(key, value, updated_at)
+                VALUES ('default_workspace', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (resolved, now),
+            )
+        return {"ok": True, "workspace_path": resolved}
 
     @staticmethod
     def _preset_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -3123,11 +3196,12 @@ class ChatRoomService:
             )
 
     def latest_member_activity(self, channel_id: str, seat: str) -> tuple[int, int]:
-        """查询该席位最新消息序号及发起中的委派子线程数量。"""
+        """查询该席位最新公开聊天序号（不含 am contact 委派/定向提醒）及发起中的委派子线程数量。"""
         with self.db.read() as conn:
             msg_row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM chat_messages "
-                "WHERE channel_id = ? AND sender_type = 'AI' AND sender_seat = ?",
+                "WHERE channel_id = ? AND sender_type = 'AI' AND sender_seat = ? "
+                "AND msg_type = 'CHAT' AND COALESCE(target_seats_json, '[]') = '[]'",
                 (channel_id, seat),
             ).fetchone()
             del_row = conn.execute(
@@ -3136,6 +3210,84 @@ class ChatRoomService:
                 (channel_id, seat),
             ).fetchone()
         return int(msg_row["max_seq"]), int(del_row["cnt"])
+
+    def drain_ready_messages(
+        self,
+        *,
+        channel_id: str,
+        binding: str,
+        after_seq: int,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """取出本席位后续已就绪的普通待处理消息，静默确认 host_change，遇到 dissolve 立即停下。"""
+        items: list[dict[str, Any]] = []
+        now_ts = self._now_ts()
+        with self.db.write() as conn:
+            member = self._auth_member(conn, channel_id, binding)
+            seat = member["seat"]
+            member_id = member["member_id"]
+            ch_row = conn.execute(
+                "SELECT cleared_before_seq FROM chat_channels WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+            cleared_before = int(ch_row["cleared_before_seq"] or 0) if ch_row else 0
+            rows = conn.execute(
+                """SELECT seq, sender_seat, sender_type, content, thread_id, msg_type, meta_json
+                   FROM chat_messages
+                   WHERE channel_id = ? AND seq > ? AND visibility = 'PUBLIC'
+                     AND EXISTS (SELECT 1 FROM json_each(meta_json, '$.pending') WHERE value = ?)
+                     AND NOT (
+                         msg_type = 'CHAT' AND thread_id IS NULL AND seq <= ?
+                         AND COALESCE(json_extract(meta_json, '$.dissolve'), 0) != 1
+                     )
+                   ORDER BY seq ASC""",
+                (channel_id, int(after_seq), seat, cleared_before),
+            ).fetchall()
+            channel_host = self._channel_host_seat(conn, channel_id)
+            fd_enabled, fd_limit = self._get_free_discussion_config(conn, channel_id)
+            for row in rows:
+                if len(items) >= max(1, int(limit)):
+                    break
+                try:
+                    msg_meta = json.loads(row["meta_json"] or "{}")
+                    if not isinstance(msg_meta, dict):
+                        msg_meta = {}
+                except (json.JSONDecodeError, TypeError):
+                    msg_meta = {}
+                if msg_meta.get("dissolve"):
+                    break
+                seq = int(row["seq"])
+                if msg_meta.get("host_change"):
+                    self._ack_message(conn, channel_id, member, seq)
+                    continue
+                self._msg_deliveries[(channel_id, member_id, seq)] = now_ts + self.message_retry_seconds
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "action": "MESSAGE",
+                    "channel_id": channel_id,
+                    "from": row["sender_seat"] or row["sender_type"],
+                    "seq": seq,
+                    "content": row["content"],
+                    "thread_id": row["thread_id"],
+                    "type": row["msg_type"],
+                    "host_seat": channel_host,
+                    "redelivered": False,
+                    "free_discussion": fd_enabled,
+                }
+                if fd_enabled:
+                    _, fd_used = self._free_discussion_round_stats(conn, channel_id)
+                    payload["broadcast_left"] = max(0, fd_limit - fd_used)
+                items.append(payload)
+        return items
+
+    def ack_messages(self, *, channel_id: str, binding: str, seqs: list[int]) -> None:
+        """批量确认本席位已读的多条消息。"""
+        if not seqs:
+            return
+        with self.db.write() as conn:
+            member = self._auth_member(conn, channel_id, binding)
+            for seq in seqs:
+                self._ack_message(conn, channel_id, member, seq)
 
     def get_public_history(
         self,

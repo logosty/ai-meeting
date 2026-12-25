@@ -29,10 +29,25 @@ def ensure_server_version(root):
 
 
 def dispatch(root, op, args):
+    if op == "stop-service":
+        if (root / "am.sock").exists():
+            try:
+                request(root, "stop", {})
+            except ValueError:
+                pass
+        for _ in range(100):
+            if not (root / "am.sock").exists():
+                break
+            time.sleep(0.05)
+        return {"ok": True, "stopped": True}
+    if op == "start-service":
+        ensure_server_version(root)
+        request(root, "ping", {})
+        return {"ok": True, "started": True}
     if op == "snapshot":
         channel = args["channel_id"]
         if not args.get("start") and not (root / "am.sock").exists():
-            raise ValueError("服务已停止，请点击重新连接")
+            raise ValueError("本地服务已停止")
         if args.get("start"):
             ensure_server_version(root)
         try:
@@ -53,9 +68,9 @@ def dispatch(root, op, args):
             member.pop("idle_s", None)
         return dict(rooms=rooms, state=state, history=history)
     if op not in {
-        "create", "clear", "seats", "delete", "ide-tags", "host", "tags",
+        "create", "clear", "purge-history", "seats", "delete", "ide-tags", "host", "tags",
         "discussion", "end", "post", "cancel", "remove", "reinvite", "release",
-        "workspace", "cli-presets", "cli-models", "save-preset", "delete-preset",
+        "workspace", "global-workspace", "cli-presets", "cli-models", "save-preset", "delete-preset",
         "spawn", "stop-turn", "member-logs",
     }:
         raise ValueError("不支持的操作")

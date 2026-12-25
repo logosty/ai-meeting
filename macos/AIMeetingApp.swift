@@ -19,9 +19,10 @@ struct AIMeetingApp: App {
     }
 }
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let model = Meeting()
     private var item: NSStatusItem!
+    private var serviceMenuItem: NSMenuItem!
     private var window: NSWindow!
     private var polling: Task<Void,Never>?
 
@@ -44,12 +45,42 @@ struct AIMeetingApp: App {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill", accessibilityDescription: "AI Meeting")
         let menu = NSMenu()
-        for (title, selector) in [("打开 AI Meeting", #selector(show)), ("设置…", #selector(preferences)), ("退出 AI Meeting", #selector(quit))] {
-            let action = menu.addItem(withTitle: title, action: selector, keyEquivalent: "")
-            action.target = self
-        }
+        menu.delegate = self
+        let openItem = menu.addItem(withTitle: "打开 AI Meeting", action: #selector(show), keyEquivalent: "")
+        openItem.target = self
+        serviceMenuItem = menu.addItem(withTitle: "停止本地服务", action: #selector(toggleService), keyEquivalent: "")
+        serviceMenuItem.target = self
+        let prefsItem = menu.addItem(withTitle: "设置…", action: #selector(preferences), keyEquivalent: "")
+        prefsItem.target = self
+        menu.addItem(NSMenuItem.separator())
+        let quitItem = menu.addItem(withTitle: "退出 AI Meeting", action: #selector(quit), keyEquivalent: "")
+        quitItem.target = self
+        let quitStopItem = menu.addItem(withTitle: "退出并停止服务", action: #selector(quitAndStopService), keyEquivalent: "")
+        quitStopItem.target = self
         item.menu = menu
         show()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        serviceMenuItem.title = model.connected ? "停止本地服务" : "启动本地服务"
+        serviceMenuItem.isEnabled = !model.busy
+    }
+
+    @objc func toggleService() {
+        if model.connected {
+            model.stopService()
+        } else {
+            model.startService()
+        }
+    }
+
+    @objc func quitAndStopService() {
+        polling?.cancel()
+        polling = nil
+        Task {
+            await model.stopServiceAndWait()
+            NSApp.terminate(nil)
+        }
     }
 
     @objc func show() {
@@ -63,7 +94,7 @@ struct AIMeetingApp: App {
                     try? await Task.sleep(nanoseconds: 1_800_000_000)
                     guard !Task.isCancelled else { return }
                     ticks += 1
-                    if self?.window.isVisible == true && self?.window.isMiniaturized == false {
+                    if self?.window.isVisible == true && self?.window.isMiniaturized == false && self?.model.serviceStopped != true {
                         let shouldRetry = self?.model.connectionError != nil && ticks % 2 == 0
                         await self?.model.refresh(start: shouldRetry)
                     }
@@ -109,10 +140,14 @@ struct Workspace: View {
                 Divider()
                 if let problem = m.connectionError {
                     HStack {
-                        Label(problem, systemImage: "exclamationmark.triangle")
+                        Label(problem, systemImage: m.serviceStopped ? "pause.circle" : "exclamationmark.triangle")
                         Spacer()
-                        Button("重新连接") { Task { await m.refresh(start:true) } }
-                    }.padding(12).background(Color.orange.opacity(0.1))
+                        if m.serviceStopped {
+                            Button("启动服务") { m.startService() }.disabled(m.busy)
+                        } else {
+                            Button("重新连接") { Task { await m.refresh(start:true) } }
+                        }
+                    }.padding(12).background(m.serviceStopped ? Color.primary.opacity(0.06) : Color.orange.opacity(0.1))
                 }
                 if searching {
                     HStack {
@@ -122,10 +157,18 @@ struct Workspace: View {
                     }.padding(14).background(line.opacity(0.5))
                 }
                 if m.cleared {
-                    HStack {
+                    HStack(spacing: 14) {
                         Label("已隐藏清屏前的消息",systemImage:"clock.arrow.circlepath")
                         Spacer()
-                        Button("恢复历史") { m.clearScreen(restore:true) }.buttonStyle(.plain).foregroundColor(ink)
+                        Button("删除历史") { m.purgeHistory() }
+                            .buttonStyle(.plain)
+                            .foregroundColor(.red)
+                            .disabled(m.busy || !m.connected)
+                            .help("永久删除清屏前的历史消息，不可恢复")
+                        Button("恢复历史") { m.clearScreen(restore:true) }
+                            .buttonStyle(.plain)
+                            .foregroundColor(ink)
+                            .disabled(m.busy || !m.connected)
                     }.font(.callout).padding(.horizontal,21).padding(.vertical,9).background(ink.opacity(0.06))
                 }
                 Timeline().id(m.room)
@@ -175,12 +218,47 @@ struct Workspace: View {
             Button { m.panel = .presets } label: {
                 Label("CLI 模型预设",systemImage:"bolt").font(.system(size:13,weight:.medium))
                     .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
-            }.buttonStyle(.plain).padding(.horizontal,21).padding(.bottom,12).disabled(!m.connected)
+            }.buttonStyle(.plain).padding(.horizontal,21).padding(.bottom,10).disabled(!m.connected)
+            HStack(spacing:6) {
+                Button { pickGlobalWorkspace() } label: {
+                    HStack(spacing:6) {
+                        Label("默认工作区",systemImage:"folder").font(.system(size:13,weight:.medium))
+                        Spacer(minLength:4)
+                        if !m.globalWorkspacePath.isEmpty {
+                            Text((m.globalWorkspacePath as NSString).lastPathComponent)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(m.globalWorkspacePath.isEmpty ? "设置所有频道继承的默认工作区" : "当前默认工作区：\(m.globalWorkspacePath)")
+                .disabled(!m.connected || m.busy)
+                if !m.globalWorkspacePath.isEmpty {
+                    Button { m.setGlobalWorkspace("") } label: {
+                        Image(systemName:"xmark.circle").font(.system(size:11)).foregroundColor(.secondary)
+                    }.buttonStyle(.plain).help("清空默认工作区").disabled(!m.connected || m.busy)
+                }
+            }.padding(.horizontal,21).padding(.bottom,12)
             Divider().padding(.horizontal,14)
             HStack(spacing:8) {
-                Circle().fill(m.connected ? mint : Color.orange).frame(width:8,height:8)
-                Text(m.connected ? "本地服务在线" : (m.connectionError == nil ? "正在连接" : "连接已断开")).font(.system(size:12)).foregroundColor(.secondary)
-                Spacer()
+                Circle().fill(m.connected ? mint : (m.serviceStopped ? Color.gray : Color.orange)).frame(width:8,height:8)
+                Text(m.connected ? "本地服务在线" : (m.serviceStopped ? "本地服务已停止" : (m.connectionError == nil ? "正在连接" : "连接已断开")))
+                    .font(.system(size:12)).foregroundColor(.secondary).lineLimit(1)
+                Spacer(minLength:4)
+                if m.connected {
+                    Button { m.stopService() } label: {
+                        Image(systemName:"stop.circle").font(.system(size:15)).foregroundColor(.secondary)
+                    }.buttonStyle(.plain).help("停止本地服务（同时关闭所有托管 CLI）").disabled(m.busy)
+                } else {
+                    Button { m.startService() } label: {
+                        Image(systemName:"play.circle.fill").font(.system(size:15)).foregroundColor(mint)
+                    }.buttonStyle(.plain).help("启动本地服务").disabled(m.busy)
+                }
                 Button { m.panel = .preferences } label: { Image(systemName:"gearshape").font(.system(size:16)) }
                     .buttonStyle(.plain).help("设置 ⌘,")
             }.padding(20)
@@ -249,6 +327,20 @@ struct Workspace: View {
                     Text("「强制清场」会立即下线所有未离席成员（包括心跳超时的残留席位），保留聊天记录。")
                 }
         }.font(.system(size:16)).buttonStyle(.plain).padding(.horizontal,22).frame(height:82)
+    }
+
+    private func pickGlobalWorkspace() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "设为默认工作区"
+        if !m.globalWorkspacePath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: m.globalWorkspacePath)
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            m.setGlobalWorkspace(url.path)
+        }
     }
 }
 

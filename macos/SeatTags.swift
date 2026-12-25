@@ -102,30 +102,32 @@ struct MembersSection: View {
                         }
                     }
                 }
-                HStack(spacing:10) {
+                HStack(spacing:8) {
                     Button { m.draft.target = person.seat } label: {
-                        Label("提及", systemImage:"at").font(.caption)
-                    }.buttonStyle(.plain).foregroundColor(.secondary).help("指定为接收人").disabled(!person.active)
+                        HStack(spacing:3) { Image(systemName:"at"); Text("提及").lineLimit(1) }
+                    }.buttonStyle(.plain).foregroundColor(.secondary).fixedSize().help("指定为接收人").disabled(!person.active)
                     Button { m.perform("host",["seat":person.is_host ? "" : person.seat]) } label: {
-                        Label(person.is_host ? "取消" : "主持", systemImage:person.is_host ? "crown.fill" : "crown")
-                            .font(.caption)
-                            .foregroundColor(person.is_host ? Color.orange : Color.secondary)
-                    }.buttonStyle(.plain).help(person.is_host ? "取消主持" : "设为主持人").disabled(m.busy)
+                        HStack(spacing:3) {
+                            Image(systemName:person.is_host ? "crown.fill" : "crown")
+                            Text(person.is_host ? "取消" : "主持").lineLimit(1)
+                        }.foregroundColor(person.is_host ? Color.orange : Color.secondary)
+                    }.buttonStyle(.plain).fixedSize().help(person.is_host ? "取消主持" : "设为主持人").disabled(m.busy)
                     if person.managed != nil, let mid = person.member_id {
                         Button { m.panel = .logs(mid, "\(person.seat) · \(person.display_name)") } label: {
-                            Label("日志", systemImage:"doc.plaintext").font(.caption)
-                        }.buttonStyle(.plain).foregroundColor(.secondary).help("查看托管执行日志")
+                            HStack(spacing:3) { Image(systemName:"doc.plaintext"); Text("日志").lineLimit(1) }
+                        }.buttonStyle(.plain).foregroundColor(.secondary).fixedSize().help("查看托管执行日志")
                         if person.isRunningTurn {
                             Button { m.stopTurn(person) } label: {
-                                Label("停止", systemImage:"stop.circle").font(.caption).foregroundColor(.orange)
-                            }.buttonStyle(.plain).help("停止本轮执行（保持在线）").disabled(m.busy)
+                                HStack(spacing:3) { Image(systemName:"stop.circle"); Text("停止").lineLimit(1) }
+                                    .foregroundColor(.orange)
+                            }.buttonStyle(.plain).fixedSize().help("停止本轮执行（保持在线）").disabled(m.busy)
                         }
                     }
                     Spacer(minLength:0)
                     Button { removing = person } label: {
-                        Image(systemName:"person.fill.xmark").font(.caption).foregroundColor(.secondary)
-                    }.buttonStyle(.plain).help("移出 \(person.seat) 席并禁止自动重连").disabled(m.busy)
-                }
+                        Image(systemName:"person.fill.xmark").foregroundColor(.secondary)
+                    }.buttonStyle(.plain).fixedSize().help("移出 \(person.seat) 席并禁止自动重连").disabled(m.busy)
+                }.font(.system(size:11))
                 Button { m.panel = .tags(person.seat) } label: {
                     if person.tags.isEmpty { Label("添加标签",systemImage:"plus").font(.caption).foregroundColor(ink) }
                     else { TagList(tags:person.tags,manual:m.seatTags[person.seat] ?? []) }
