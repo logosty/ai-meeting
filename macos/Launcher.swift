@@ -71,28 +71,51 @@ struct PresetsEditor: View {
     @EnvironmentObject var m: Meeting
     @Environment(\.dismiss) private var dismiss
     @State private var selectedId = ""
+    @State private var tool = "agy"
     @State private var name = ""
     @State private var model = ""
     @State private var displayName = ""
     @State private var defaultCwd = ""
     @State private var sortOrder = 100
-    @State private var models: [CliModelOption] = []
+    @State private var modelsByTool: [String: [CliModelOption]] = [:]
     @State private var loadingModels = false
     @State private var lastAutoName = ""
     @State private var lastAutoDisplayName = ""
 
-    private static let builtInPresetNames: Set<String> = ["Neon High", "Carbon High", "Hydrogen"]
+    private static let builtInPresetNames: Set<String> = [
+        "Neon High", "Carbon High", "Hydrogen", "Codex", "Kiro", "TRAE"
+    ]
+
+    private var models: [CliModelOption] { modelsByTool[tool] ?? [] }
+    private var currentToolInfo: LauncherTool? { m.toolInfo(tool) }
+    private var currentToolAvailable: Bool { m.isToolAvailable(tool) }
+
+    private var modelPlaceholder: String {
+        switch tool {
+        case "codex": return "模型 ID（default 或如 gpt-5.4）"
+        case "kiro": return "模型 ID（default 遵循 Kiro 配置）"
+        case "trae": return "模型 ID（default 遵循 TRAE 配置）"
+        default: return "模型 ID（如 gemini-4-neon-high）"
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
+            VStack(alignment: .leading, spacing: 6) {
                 Text("CLI 模型预设").font(.system(size: 19, weight: .semibold))
-                Spacer()
-                if let tool = m.agyTool {
-                    HStack(spacing: 5) {
-                        Circle().fill(tool.available ? mint : .orange).frame(width: 7, height: 7)
-                        Text(tool.available ? "agy 可用" : "未检测到 agy").font(.caption).foregroundColor(.secondary)
-                    }.help(tool.path)
+                HStack(spacing: 12) {
+                    ForEach(Meeting.toolOrder, id: \.self) { key in
+                        let info = m.toolInfo(key)
+                        let available = info?.available == true
+                        let label = m.toolDisplayName(key)
+                        HStack(spacing: 5) {
+                            Circle().fill(available ? mint : .orange).frame(width: 7, height: 7)
+                            Text(available ? "\(label) 可用" : "\(label) 未装")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .help(available ? (info?.path ?? label) : (info?.hint ?? "未检测到 \(key)"))
+                    }
                 }
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -112,11 +135,27 @@ struct PresetsEditor: View {
             }
             Divider()
             VStack(alignment: .leading, spacing: 10) {
-                TextField("预设名称（如 Neon High）", text: $name).textFieldStyle(.roundedBorder)
+                Picker("CLI 工具", selection: $tool) {
+                    ForEach(Meeting.toolOrder, id: \.self) { key in
+                        Text(m.toolDisplayName(key)).tag(key)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: tool) { newTool in
+                    handleToolChanged(newTool)
+                }
+                if !currentToolAvailable, let hint = currentToolInfo?.hint, !hint.isEmpty {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                TextField("预设名称（如 Neon High / Codex）", text: $name).textFieldStyle(.roundedBorder)
                 HStack(spacing: 8) {
-                    TextField("模型 ID（如 gemini-4-neon-high）", text: $model).textFieldStyle(.roundedBorder)
+                    TextField(modelPlaceholder, text: $model).textFieldStyle(.roundedBorder)
                     Button(loadingModels ? "读取中…" : "刷新模型") { refreshModels() }
-                        .disabled(loadingModels || !m.agyAvailable)
+                        .disabled(loadingModels || (tool != "codex" && !currentToolAvailable))
                 }
                 if !models.isEmpty {
                     ScrollView(.vertical) {
@@ -151,7 +190,7 @@ struct PresetsEditor: View {
                     .frame(maxHeight: 160)
                     .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
                 }
-                TextField("入席显示名（可选，如 Antigravity (Neon)）", text: $displayName).textFieldStyle(.roundedBorder)
+                TextField("入席显示名（可选，如 \(m.toolDisplayName(tool))）", text: $displayName).textFieldStyle(.roundedBorder)
                 HStack(spacing: 8) {
                     TextField("默认工作区目录（可选）", text: $defaultCwd).textFieldStyle(.roundedBorder)
                     Button("选择") { pickDefaultCwd() }
@@ -175,7 +214,7 @@ struct PresetsEditor: View {
         }
         .onAppear {
             if let first = m.cliPresets.first { load(first) }
-            if m.agyAvailable && models.isEmpty && !loadingModels { refreshModels() }
+            if (tool == "codex" || currentToolAvailable) && models.isEmpty && !loadingModels { refreshModels() }
         }
     }
 
@@ -214,6 +253,7 @@ struct PresetsEditor: View {
 
     private func load(_ preset: CliPreset) {
         selectedId = preset.preset_id
+        tool = preset.tool
         name = preset.name
         model = preset.model
         displayName = preset.display_name
@@ -227,13 +267,22 @@ struct PresetsEditor: View {
     private func resetForNew() {
         selectedId = ""
         name = ""
-        model = ""
+        model = tool == "agy" ? "" : "default"
         displayName = ""
         defaultCwd = ""
         sortOrder = 100
         lastAutoName = ""
         lastAutoDisplayName = ""
         m.error = nil
+    }
+
+    private func handleToolChanged(_ newTool: String) {
+        if selectedId.isEmpty && model.trimmingCharacters(in: .whitespaces).isEmpty && newTool != "agy" {
+            model = "default"
+        }
+        if (newTool == "codex" || m.isToolAvailable(newTool)) && (modelsByTool[newTool]?.isEmpty ?? true) && !loadingModels {
+            refreshModels(for: newTool)
+        }
     }
 
     private func shortModelName(from item: CliModelOption) -> String {
@@ -248,12 +297,19 @@ struct PresetsEditor: View {
 
     private func isAutoDisplayName(_ value: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || (trimmed.hasPrefix("Antigravity (") && trimmed.hasSuffix(")"))
+        if trimmed.isEmpty { return true }
+        for label in Meeting.toolLabels.values {
+            if trimmed == label || (trimmed.hasPrefix("\(label) (") && trimmed.hasSuffix(")")) {
+                return true
+            }
+        }
+        return false
     }
 
     private func applyModelOption(_ item: CliModelOption) {
         let suggestedName = shortModelName(from: item)
-        let suggestedDisplay = "Antigravity (\(suggestedName))"
+        let prefix = m.toolDisplayName(tool)
+        let suggestedDisplay = item.id == "default" ? prefix : "\(prefix) (\(suggestedName))"
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let matchesKnownModel = models.contains {
             trimmedName == $0.label || trimmedName == shortModelName(from: $0)
@@ -282,7 +338,7 @@ struct PresetsEditor: View {
         let params: [String: Any] = [
             "preset_id": selectedId,
             "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
-            "tool": "agy",
+            "tool": tool,
             "model": model.trimmingCharacters(in: .whitespacesAndNewlines),
             "display_name": displayName.trimmingCharacters(in: .whitespacesAndNewlines),
             "default_cwd": defaultCwd.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -303,12 +359,16 @@ struct PresetsEditor: View {
         }
     }
 
-    private func refreshModels() {
+    private func refreshModels(for targetTool: String? = nil) {
+        let requestedTool = targetTool ?? tool
         loadingModels = true
         Task {
             do {
-                models = try await m.fetchModels(tool: "agy")
-                if models.isEmpty { m.toast("未获取到模型列表，请确认 agy 登录状态") }
+                let fetched = try await m.fetchModels(tool: requestedTool)
+                modelsByTool[requestedTool] = fetched
+                if fetched.isEmpty {
+                    m.toast("未获取到模型列表，请确认 \(m.toolDisplayName(requestedTool)) 安装与登录状态")
+                }
             } catch {
                 m.error = error.localizedDescription
             }

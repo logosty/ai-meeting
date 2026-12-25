@@ -88,9 +88,9 @@ struct MembersSection: View {
                         HStack(spacing:5) {
                             Text(person.display_name).font(.system(size:13,weight:.medium)).lineLimit(1)
                                 .help(person.display_name)
-                            if person.managed != nil {
+                            if let managed = person.managed {
                                 Image(systemName:"terminal").font(.system(size:10)).foregroundColor(ink)
-                                    .help("本机 CLI 托管：" + (person.managed?.model ?? ""))
+                                    .help("本机 CLI 托管：\(m.toolDisplayName(managed.tool)) · \(managed.model)")
                             }
                             Spacer(minLength:0)
                         }
@@ -176,23 +176,28 @@ struct MembersSection: View {
                         .help("预设 \(seat) 席标签").foregroundColor(.secondary)
                     if !m.cliPresets.isEmpty {
                         Menu {
-                            if m.agyAvailable {
-                                ForEach(m.cliPresets) { preset in
-                                    Button(preset.name) {
-                                        m.spawn(presetId: preset.preset_id, seat: seat)
+                            if m.anyToolAvailable {
+                                ForEach(m.presetsByTool, id: \.tool) { group in
+                                    Section(group.available ? group.label : "\(group.label)（未安装）") {
+                                        ForEach(group.presets) { preset in
+                                            Button(preset.name) {
+                                                m.spawn(presetId: preset.preset_id, seat: seat)
+                                            }
+                                            .disabled(!group.available)
+                                        }
                                     }
                                 }
                             } else {
-                                Text("未检测到 agy 命令")
+                                Text("未检测到可用的 CLI 工具")
                             }
                         } label: {
                             Image(systemName:"bolt.fill")
-                                .foregroundColor(m.agyAvailable ? ink : .secondary)
+                                .foregroundColor(m.anyToolAvailable ? ink : .secondary)
                         }
                         .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
                         .fixedSize()
-                        .disabled(!m.agyAvailable)
+                        .disabled(!m.anyToolAvailable || m.availablePresets.isEmpty)
                         .help("选择 CLI 模型唤起入驻 \(seat) 席")
                     }
                     Button("邀请") { m.invite(seat) }.help("复制 \(seat) 席邀请指令").foregroundColor(ink)

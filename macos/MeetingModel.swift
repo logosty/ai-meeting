@@ -23,6 +23,7 @@ struct CliPreset: Decodable, Equatable, Identifiable {
 struct LauncherTool: Decodable, Equatable {
     let tool, path: String
     let available: Bool
+    let label, binary, hint: String?
 }
 
 struct CliModelOption: Decodable, Equatable, Identifiable {
@@ -268,8 +269,40 @@ struct Draft {
     var title: String { rooms.first { $0.id == room }?.name ?? "主聊天室" }
     var workspacePath: String { snapshot?.state.workspace_path ?? "" }
     var globalWorkspacePath: String { snapshot?.state.global_workspace ?? "" }
+    static let toolOrder = ["agy", "codex", "kiro", "trae"]
+    static let toolLabels: [String:String] = [
+        "agy": "Antigravity",
+        "codex": "Codex",
+        "kiro": "Kiro",
+        "trae": "TRAE",
+    ]
     var cliPresets: [CliPreset] { snapshot?.state.cli_presets ?? [] }
     var launcherTools: [String:LauncherTool] { snapshot?.state.launcher_tools ?? [:] }
+    func toolInfo(_ tool: String) -> LauncherTool? { launcherTools[tool] }
+    func isToolAvailable(_ tool: String) -> Bool { launcherTools[tool]?.available == true }
+    func toolDisplayName(_ tool: String) -> String {
+        if let label = launcherTools[tool]?.label, !label.isEmpty { return label }
+        return Self.toolLabels[tool] ?? tool.uppercased()
+    }
+    var orderedTools: [String] {
+        var result = Self.toolOrder.filter { tool in
+            launcherTools[tool] != nil || cliPresets.contains { $0.tool == tool }
+        }
+        if result.isEmpty { result = Self.toolOrder }
+        for key in launcherTools.keys.sorted() where !result.contains(key) {
+            result.append(key)
+        }
+        return result
+    }
+    var availablePresets: [CliPreset] { cliPresets.filter { isToolAvailable($0.tool) } }
+    var anyToolAvailable: Bool { orderedTools.contains { isToolAvailable($0) } }
+    var presetsByTool: [(tool: String, label: String, available: Bool, presets: [CliPreset])] {
+        orderedTools.compactMap { key in
+            let list = cliPresets.filter { $0.tool == key }
+            guard !list.isEmpty else { return nil }
+            return (tool: key, label: toolDisplayName(key), available: isToolAvailable(key), presets: list)
+        }
+    }
     var agyTool: LauncherTool? { launcherTools["agy"] }
     var agyAvailable: Bool { agyTool?.available == true }
     var members: [Member] { snapshot?.state.online_members ?? [] }

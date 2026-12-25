@@ -3143,7 +3143,9 @@ class ChatRoomService:
             raise MeetingError(ErrorCode.INVALID_PAYLOAD, "预设名称不能为空。", http_status=400)
         if len(clean_name) > 40:
             raise MeetingError(ErrorCode.INVALID_PAYLOAD, "预设名称最多 40 个字符。", http_status=400)
-        if clean_tool != "agy":
+        from ai_meeting.launcher.adapters import SUPPORTED_CLI_TOOLS
+
+        if clean_tool not in SUPPORTED_CLI_TOOLS:
             raise MeetingError(ErrorCode.INVALID_PAYLOAD, f"暂不支持工具类型：{clean_tool}", http_status=400)
         if not clean_model:
             raise MeetingError(ErrorCode.INVALID_PAYLOAD, "模型 ID 不能为空。", http_status=400)

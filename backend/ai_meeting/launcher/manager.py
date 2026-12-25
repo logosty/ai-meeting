@@ -12,7 +12,14 @@ from ai_meeting.application.chatroom import ChatRoomService
 from ai_meeting.config import AppConfig
 from ai_meeting.domain.enums import ErrorCode
 from ai_meeting.domain.errors import MeetingError
-from ai_meeting.launcher.adapters import AgyAdapter, BaseCliAdapter
+from ai_meeting.launcher.adapters import (
+    TOOL_DISPLAY_NAMES,
+    AgyAdapter,
+    BaseCliAdapter,
+    CodexAdapter,
+    KiroAdapter,
+    TraeAdapter,
+)
 from ai_meeting.launcher.worker import SeatWorker
 
 
@@ -22,7 +29,12 @@ class LauncherManager:
     def __init__(self, *, chat: ChatRoomService, config: AppConfig) -> None:
         self.chat = chat
         self.config = config
-        self.adapters: dict[str, BaseCliAdapter] = {"agy": AgyAdapter()}
+        self.adapters: dict[str, BaseCliAdapter] = {
+            "agy": AgyAdapter(),
+            "codex": CodexAdapter(),
+            "kiro": KiroAdapter(),
+            "trae": TraeAdapter(),
+        }
         self._workers: dict[str, SeatWorker] = {}
 
     def list_tools(self) -> dict[str, dict[str, Any]]:
@@ -104,14 +116,22 @@ class LauncherManager:
             )
         probe = adapter.probe()
         if not probe["available"]:
+            binary_name = probe.get("binary") or preset["tool"]
+            hint = str(probe.get("hint") or "").strip()
+            message = f"未检测到 {binary_name} 命令，请先安装并确认在 PATH 中。"
+            if hint:
+                message = f"未检测到 {binary_name} 命令。{hint}"
             raise MeetingError(
                 ErrorCode.INVALID_PAYLOAD,
-                f"未检测到 {preset['tool']} 命令，请先安装并确认在 PATH 中。",
+                message,
                 http_status=400,
             )
 
         resolved_cwd = self._resolve_cwd(channel_id=channel_id, preset=preset, explicit_cwd=cwd)
-        display_name = (preset.get("display_name") or "").strip() or f"Antigravity ({preset['name']})"
+        tool_label = TOOL_DISPLAY_NAMES.get(preset["tool"], preset["tool"].upper())
+        preset_name = str(preset.get("name") or "").strip()
+        default_display = tool_label if (not preset_name or preset_name.lower() == tool_label.lower()) else f"{tool_label} ({preset_name})"
+        display_name = (preset.get("display_name") or "").strip() or default_display
 
         norm_seat = (seat or "").strip().upper()
         joined = await self.chat.join_channel(

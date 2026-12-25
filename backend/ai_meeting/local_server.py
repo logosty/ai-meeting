@@ -15,7 +15,7 @@ from ai_meeting.launcher import LauncherManager
 from ai_meeting.storage.database import Database
 
 
-SERVER_VERSION = "3.5"
+SERVER_VERSION = "3.6"
 
 
 async def serve() -> None:

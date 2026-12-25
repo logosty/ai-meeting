@@ -278,14 +278,19 @@ struct Workspace: View {
                 }.font(.system(size:12)).foregroundColor(.secondary)
             }.frame(maxWidth:.infinity,alignment:.leading)
             Menu {
-                if m.agyAvailable {
-                    ForEach(m.cliPresets) { preset in
-                        Button(preset.name) {
-                            m.spawn(presetId: preset.preset_id)
+                if m.anyToolAvailable {
+                    ForEach(m.presetsByTool, id: \.tool) { group in
+                        Section(group.available ? group.label : "\(group.label)（未安装）") {
+                            ForEach(group.presets) { preset in
+                                Button(preset.name) {
+                                    m.spawn(presetId: preset.preset_id)
+                                }
+                                .disabled(!group.available)
+                            }
                         }
                     }
                 } else {
-                    Text("未检测到 agy 命令")
+                    Text("未检测到可用的 CLI 工具")
                 }
             } label: {
                 ActionLabel(icon:"bolt.fill",title:"唤起 AI")
@@ -293,8 +298,8 @@ struct Workspace: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .help(m.agyAvailable ? "选择 CLI 模型直接唤起并自动分配空席" : "未检测到 agy 命令")
-            .disabled(!m.connected || m.busy || m.vacant.isEmpty || !m.agyAvailable || m.cliPresets.isEmpty)
+            .help(m.anyToolAvailable ? "选择 CLI 模型直接唤起并自动分配空席" : "未检测到可用的 CLI 工具（agy / codex / kiro-cli / traecli）")
+            .disabled(!m.connected || m.busy || m.vacant.isEmpty || !m.anyToolAvailable || m.availablePresets.isEmpty)
             Button { m.invite() } label: { ActionLabel(icon:"person.badge.plus",title:"邀请 AI") }
                 .fixedSize().help("直接复制邀请指令，自动分配席位").disabled(!m.connected || m.vacant.isEmpty)
             Button { searching.toggle(); m.search = "" } label: { Image(systemName:"magnifyingglass") }.help("搜索消息")

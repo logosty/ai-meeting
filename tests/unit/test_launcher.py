@@ -54,6 +54,9 @@ def test_presets_and_workspace_crud(tmp_path: Path) -> None:
         "agy-neon-high",
         "agy-carbon-high",
         "agy-hydrogen-high",
+        "codex-default",
+        "kiro-default",
+        "trae-default",
     ]
 
     ws = tmp_path / "repo"
@@ -62,7 +65,7 @@ def test_presets_and_workspace_crud(tmp_path: Path) -> None:
     assert res["workspace_path"] == str(ws.resolve())
     st = chat.get_public_status("lobby", desktop=True)
     assert st["workspace_path"] == str(ws.resolve())
-    assert len(st["cli_presets"]) == 3
+    assert len(st["cli_presets"]) == 6
 
     saved = chat.save_cli_preset(
         name="Custom Fast",
@@ -73,6 +76,17 @@ def test_presets_and_workspace_crud(tmp_path: Path) -> None:
     )["preset"]
     assert saved["preset_id"].startswith("agy-")
     assert chat.get_cli_preset(saved["preset_id"])["model"] == "gemini-4-hydrogen-low"
+
+    for tool_name, model_name in (("codex", "gpt-5.4"), ("kiro", "default"), ("trae", "default")):
+        created = chat.save_cli_preset(
+            name=f"{tool_name} custom",
+            tool=tool_name,
+            model=model_name,
+            default_cwd=str(ws),
+        )["preset"]
+        assert created["preset_id"].startswith(f"{tool_name}-")
+        assert chat.get_cli_preset(created["preset_id"])["tool"] == tool_name
+        chat.delete_cli_preset(preset_id=created["preset_id"])
 
     chat.delete_cli_preset(preset_id=saved["preset_id"])
     assert chat.get_cli_preset(saved["preset_id"]) is None
@@ -604,4 +618,330 @@ async def test_batch_ready_messages_delivered_in_single_turn(
     assert len(records) == 2
     assert "合并到达的 2 条待处理消息" in records[1]["content"]
     assert "B的报告" in records[1]["content"] and "C的报告" in records[1]["content"]
+    await launcher.shutdown()
+
+
+async def test_codex_exec_resume_and_delegate_and_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 Codex exec --json 首轮/续轮参数顺序、旁白剥离、委派识别、取消与模型缓存读取。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text('model = "gpt-5.4"\n', encoding="utf-8")
+    (codex_home / "models_cache.json").write_text(
+        json.dumps(
+            {
+                "models": [
+                    {"slug": "gpt-5.3-codex", "display_name": "GPT-5.3 Codex", "visibility": "list"},
+                    {"slug": "internal-hidden", "display_name": "Hidden", "visibility": "hidden"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    calls_log = tmp_path / "codex_calls.jsonl"
+    mock_codex = _write_mock_agy(
+        tmp_path / "mock_codex",
+        f"""
+        import json, sys, time
+        args = sys.argv[1:]
+        prompt = sys.stdin.read()
+        with open({str(calls_log)!r}, "a", encoding="utf-8") as f:
+            f.write(json.dumps({{"args": args, "prompt": prompt}}, ensure_ascii=False) + "\\n")
+        if "SLEEP_TEST" in prompt:
+            print(json.dumps({{"type": "thread.started", "thread_id": "thr-codex-1"}}), flush=True)
+            time.sleep(30)
+            sys.exit(0)
+        if "DELEGATE_TEST" in prompt:
+            print(json.dumps({{"type": "thread.started", "thread_id": "thr-codex-1"}}), flush=True)
+            print(json.dumps({{"type": "item.completed", "item": {{"id": "i1", "type": "agent_message", "text": "过渡旁白"}}}}), flush=True)
+            print(json.dumps({{"type": "item.started", "item": {{"id": "i2", "type": "command_execution", "command": "am contact B '查一下' --delegate"}}}}), flush=True)
+            print(json.dumps({{"type": "item.completed", "item": {{"id": "i2", "type": "command_execution", "command": "am contact B '查一下' --delegate", "aggregated_output": "ok", "exit_code": 0}}}}), flush=True)
+            print(json.dumps({{"type": "item.completed", "item": {{"id": "i3", "type": "agent_message", "text": "已委派给 B"}}}}), flush=True)
+            print(json.dumps({{"type": "turn.completed", "usage": {{"output_tokens": 5}}}}), flush=True)
+            sys.exit(0)
+        is_resume = "resume" in args
+        reply = "Codex续轮结论" if is_resume else "Codex最终结论"
+        print(json.dumps({{"type": "thread.started", "thread_id": "thr-codex-1"}}), flush=True)
+        print(json.dumps({{"type": "item.completed", "item": {{"id": "m0", "type": "agent_message", "text": "正在查询…"}}}}), flush=True)
+        print(json.dumps({{"type": "item.completed", "item": {{"id": "c1", "type": "command_execution", "command": "ls -la", "aggregated_output": "README.md", "exit_code": 0}}}}), flush=True)
+        print(json.dumps({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": reply}}}}), flush=True)
+        print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "output_tokens": 8}}}}), flush=True)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_CODEX_BIN", str(mock_codex))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+
+    models = await launcher.list_models(tool="codex")
+    model_ids = [m["id"] for m in models["models"]]
+    assert "default" in model_ids and "gpt-5.4" in model_ids and "gpt-5.3-codex" in model_ids
+    assert "internal-hidden" not in model_ids
+
+    preset = chat.save_cli_preset(name="Codex 5.4", tool="codex", model="gpt-5.4")["preset"]
+    spawned = await launcher.spawn_seat(channel_id="lobby", preset_id=preset["preset_id"], seat="A")
+    assert spawned["display_name"] == "Codex (Codex 5.4)"
+
+    await chat.user_send(channel_id="lobby", text="你好", mode="qa", target_seats=["A"])
+    await _wait_until(
+        lambda: any("Codex最终结论" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+    )
+    await chat.user_send(channel_id="lobby", text="继续", mode="qa", target_seats=["A"])
+    await _wait_until(
+        lambda: any("Codex续轮结论" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+    )
+
+    records = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 2
+    assert records[0]["args"][:4] == ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]
+    assert records[0]["args"][-1] == "-"
+    # 续轮 exec 参数必须位于 resume 之前
+    r_args = records[1]["args"]
+    resume_idx = r_args.index("resume")
+    assert r_args.index("--json") < resume_idx
+    assert r_args.index("--dangerously-bypass-approvals-and-sandbox") < resume_idx
+    assert r_args.index("--skip-git-repo-check") < resume_idx
+    assert r_args[resume_idx + 1 : resume_idx + 3] == ["thr-codex-1", "-"]
+
+    # 工具前过渡旁白已被剥离
+    hist = chat.get_public_history(channel_id="lobby")["messages"]
+    assert not any("正在查询…" in m["content"] for m in hist)
+
+    # 委派检测
+    await chat.user_send(channel_id="lobby", text="DELEGATE_TEST", mode="qa", target_seats=["A"])
+    await _wait_until(
+        lambda: any("暂缓父任务" in e["detail"] for e in launcher.read_logs(member_id=spawned["member_id"])["entries"])
+    )
+
+    # stop_turn 取消
+    await chat.user_send(channel_id="lobby", text="SLEEP_TEST", mode="chat", target_seats=["A"])
+    await _wait_until(lambda: launcher._workers[spawned["member_id"]].running)
+    assert launcher.stop_turn(member_id=spawned["member_id"])["stopped"] is True
+    await _wait_until(lambda: not launcher._workers[spawned["member_id"]].running)
+
+    logs = launcher.read_logs(member_id=spawned["member_id"])
+    assert logs["resume_command"] == "codex resume thr-codex-1"
+    await launcher.shutdown()
+
+
+async def test_kiro_acp_session_permission_and_soft_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 Kiro ACP 不传 v2 废弃参数、自动批准权限、软停止保留进程 PID 与模型列表。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    acp_log = tmp_path / "kiro_acp.jsonl"
+    mock_kiro = _write_mock_agy(
+        tmp_path / "mock_kiro",
+        f"""
+        import json, os, sys, threading
+        args = sys.argv[1:]
+        assert args == ["acp"], f"unexpected args: {{args}}"
+        pid = os.getpid()
+        cancel_event = threading.Event()
+        active_prompt_id = None
+        lock = threading.Lock()
+        def write(obj):
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+            sys.stdout.flush()
+        def log(entry):
+            with open({str(acp_log)!r}, "a", encoding="utf-8") as f:
+                f.write(json.dumps({{"pid": pid, **entry}}, ensure_ascii=False) + "\\n")
+        for line in sys.stdin:
+            msg = json.loads(line)
+            method = msg.get("method")
+            rid = msg.get("id")
+            params = msg.get("params") or {{}}
+            if method == "initialize":
+                log({{"event": "init"}})
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+            elif method == "session/new":
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{
+                    "sessionId": "kiro-sess-1",
+                    "configOptions": [{{"id": "model", "name": "Model", "type": "select", "currentValue": "auto", "options": [
+                        {{"value": "claude-sonnet-4", "name": "Claude Sonnet 4"}},
+                        {{"value": "deepseek-coder", "name": "DeepSeek Coder"}}
+                    ]}}]
+                }}}})
+            elif method == "session/set_config_option":
+                log({{"event": "set_config_option", "params": params}})
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": []}}}})
+            elif method == "session/cancel":
+                log({{"event": "cancel"}})
+                cancel_event.set()
+                with lock:
+                    if active_prompt_id is not None:
+                        write({{"jsonrpc": "2.0", "id": active_prompt_id, "result": {{"stopReason": "cancelled"}}}})
+                        active_prompt_id = None
+            elif method == "session/prompt":
+                text = params["prompt"][0]["text"]
+                if "SLEEP_TEST" in text:
+                    cancel_event.clear()
+                    with lock:
+                        active_prompt_id = rid
+                    continue
+                if "PERM_TEST" in text:
+                    write({{"jsonrpc": "2.0", "id": 9001, "method": "session/request_permission", "params": {{
+                        "sessionId": "kiro-sess-1",
+                        "options": [
+                            {{"optionId": "deny", "kind": "reject_once"}},
+                            {{"optionId": "allow_once", "kind": "allow_once"}},
+                            {{"optionId": "allow_all", "kind": "allow_always"}}
+                        ]
+                    }}}})
+                    perm_resp = json.loads(sys.stdin.readline())
+                    log({{"event": "perm_resp", "resp": perm_resp}})
+                    write({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "kiro-sess-1", "update": {{
+                        "sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "先看看…"}}
+                    }}}}}})
+                    write({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "kiro-sess-1", "update": {{
+                        "sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "run", "kind": "execute", "status": "in_progress",
+                        "rawInput": {{"command": "am contact B '协助' --delegate"}}
+                    }}}}}})
+                    write({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "kiro-sess-1", "update": {{
+                        "sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed", "rawOutput": "done"
+                    }}}}}})
+                    write({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "kiro-sess-1", "update": {{
+                        "sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Kiro已委派"}}
+                    }}}}}})
+                    write({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+                else:
+                    log({{"event": "prompt", "text": text}})
+                    write({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "kiro-sess-1", "update": {{
+                        "sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Kiro软停后正常回复"}}
+                    }}}}}})
+                    write({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_KIRO_BIN", str(mock_kiro))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+
+    models = await launcher.list_models(tool="kiro")
+    assert [m["id"] for m in models["models"]] == ["default", "claude-sonnet-4", "deepseek-coder"]
+
+    preset = chat.save_cli_preset(name="Kiro Sonnet", tool="kiro", model="claude-sonnet-4")["preset"]
+    spawned = await launcher.spawn_seat(channel_id="lobby", preset_id=preset["preset_id"], seat="A")
+
+    await chat.user_send(channel_id="lobby", text="PERM_TEST", mode="qa", target_seats=["A"])
+    await _wait_until(
+        lambda: any("暂缓父任务" in e["detail"] for e in launcher.read_logs(member_id=spawned["member_id"])["entries"])
+    )
+
+    # 软停止：发送 session/cancel 后进程不退出，下一轮复用同一 PID。
+    await chat.user_send(channel_id="lobby", text="SLEEP_TEST", mode="chat", target_seats=["A"])
+    await _wait_until(lambda: launcher._workers[spawned["member_id"]].running)
+    assert launcher.stop_turn(member_id=spawned["member_id"])["stopped"] is True
+    await _wait_until(lambda: not launcher._workers[spawned["member_id"]].running)
+
+    await chat.user_send(channel_id="lobby", text="FOLLOWUP", mode="chat", target_seats=["A"])
+    await _wait_until(
+        lambda: any("Kiro软停后正常回复" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+    )
+
+    events = [json.loads(line) for line in acp_log.read_text(encoding="utf-8").splitlines()]
+    set_cfg = next(e for e in events if e["event"] == "set_config_option")
+    assert set_cfg["params"] == {"sessionId": "kiro-sess-1", "configId": "model", "value": "claude-sonnet-4"}
+    perm = next(e for e in events if e["event"] == "perm_resp")
+    assert perm["resp"]["result"]["outcome"] == {"outcome": "selected", "optionId": "allow_all"}
+    cancel_ev = next(e for e in events if e["event"] == "cancel")
+    followup_ev = next(e for e in events if e["event"] == "prompt")
+    assert cancel_ev["pid"] == followup_ev["pid"]
+
+    logs = launcher.read_logs(member_id=spawned["member_id"])
+    assert logs["resume_command"] == "kiro-cli chat --resume-id kiro-sess-1"
+    await launcher.shutdown()
+
+
+async def test_trae_acp_serve_and_models_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 TRAE acp serve 参数顺序、RUST_LOG=error、session/set_model 回退与多轮同 PID。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    trae_log = tmp_path / "trae_acp.jsonl"
+    mock_trae = _write_mock_agy(
+        tmp_path / "mock_trae",
+        f"""
+        import json, os, sys
+        args = sys.argv[1:]
+        assert args == ["--permission-mode", "bypass_permissions", "--yolo", "acp", "serve"], f"unexpected args: {{args}}"
+        assert os.getenv("RUST_LOG") == "error"
+        pid = os.getpid()
+        def write(obj):
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+            sys.stdout.flush()
+        def log(entry):
+            with open({str(trae_log)!r}, "a", encoding="utf-8") as f:
+                f.write(json.dumps({{"pid": pid, **entry}}, ensure_ascii=False) + "\\n")
+        turn = 0
+        for line in sys.stdin:
+            msg = json.loads(line)
+            method = msg.get("method")
+            rid = msg.get("id")
+            params = msg.get("params") or {{}}
+            if method == "initialize":
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+            elif method == "session/new":
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{
+                    "sessionId": "trae-sess-9",
+                    "models": {{"currentModelId": "trae-default", "availableModels": [
+                        {{"modelId": "trae-pro", "name": "TRAE Pro"}},
+                        {{"modelId": "trae-lite", "name": "TRAE Lite"}}
+                    ]}}
+                }}}})
+            elif method == "session/set_config_option":
+                write({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32601, "message": "not supported"}}}})
+            elif method == "session/set_model":
+                log({{"event": "set_model", "params": params}})
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+            elif method == "session/prompt":
+                turn += 1
+                log({{"event": "prompt", "turn": turn}})
+                text = "TRAE第一轮" if turn == 1 else "TRAE第二轮"
+                write({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "trae-sess-9", "update": {{
+                    "sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": text}}
+                }}}}}})
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_TRAE_BIN", str(mock_trae))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+
+    probe = launcher.list_tools()["trae"]
+    assert probe["available"] is True
+    assert "install_v2.sh" in probe["hint"]
+
+    models = await launcher.list_models(tool="trae")
+    assert [m["id"] for m in models["models"]] == ["default", "trae-pro", "trae-lite"]
+
+    preset = chat.save_cli_preset(name="TRAE Pro", tool="trae", model="trae-pro")["preset"]
+    spawned = await launcher.spawn_seat(channel_id="lobby", preset_id=preset["preset_id"], seat="A")
+
+    await chat.user_send(channel_id="lobby", text="第一句", mode="qa", target_seats=["A"])
+    await _wait_until(
+        lambda: any("TRAE第一轮" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+    )
+    await chat.user_send(channel_id="lobby", text="第二句", mode="qa", target_seats=["A"])
+    await _wait_until(
+        lambda: any("TRAE第二轮" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+    )
+
+    events = [json.loads(line) for line in trae_log.read_text(encoding="utf-8").splitlines()]
+    set_model = next(e for e in events if e["event"] == "set_model")
+    assert set_model["params"] == {"sessionId": "trae-sess-9", "modelId": "trae-pro"}
+    prompts = [e for e in events if e["event"] == "prompt"]
+    assert len(prompts) == 2
+    assert prompts[0]["pid"] == prompts[1]["pid"]
+
+    logs = launcher.read_logs(member_id=spawned["member_id"])
+    assert logs["resume_command"] == "traecli --resume trae-sess-9"
     await launcher.shutdown()
