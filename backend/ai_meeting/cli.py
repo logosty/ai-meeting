@@ -64,7 +64,7 @@ def request(root, op, args, *, raise_transient=False):
     for attempt in range(3):
         try:
             with connect(root, op != "stop") as client:
-                client.settimeout(90 if op == "wait" else 15)
+                client.settimeout(90 if op == "wait" else (45 if op == "cli-models" else 15))
                 client.sendall(data)
                 with client.makefile("rb") as stream:
                     line = stream.readline()

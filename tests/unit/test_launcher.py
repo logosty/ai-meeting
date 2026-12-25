@@ -126,6 +126,8 @@ async def test_spawn_persistent_stream_and_auto_reply(tmp_path: Path, monkeypatc
         args = sys.argv[1:]
         if args == ["models"]:
             print("gemini-4-hydrogen-low\\tGemini Hydrogen (Low)")
+            print("gemini-4-hydrogen-high\\tGemini Hydrogen (High)")
+            print("gemini-pro-orchestrator\\tOrchestrator (Carbon)")
             sys.exit(0)
         assert "--input-format" in args and "stream-json" in args
         pid = os.getpid()
@@ -148,7 +150,10 @@ async def test_spawn_persistent_stream_and_auto_reply(tmp_path: Path, monkeypatc
     _, chat, launcher = _make_env(tmp_path)
     chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
     models = await launcher.list_models(tool="agy")
-    assert models["models"] == [{"id": "gemini-4-hydrogen-low", "label": "Gemini Hydrogen (Low)"}]
+    assert models["models"] == [
+        {"id": "gemini-4-hydrogen", "label": "Gemini Hydrogen", "efforts": ["low", "high"]},
+        {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)"},
+    ]
 
     # 外部手动入席成员与托管席位共存。
     manual = await chat.join_channel(channel_id="lobby", seat="A", display_name="Trae CN")
@@ -634,7 +639,13 @@ async def test_codex_exec_resume_and_delegate_and_models(
         json.dumps(
             {
                 "models": [
-                    {"slug": "gpt-5.3-codex", "display_name": "GPT-5.3 Codex", "visibility": "list"},
+                    {
+                        "slug": "gpt-5.3-codex",
+                        "display_name": "GPT-5.3 Codex",
+                        "visibility": "list",
+                        "default_reasoning_level": "medium",
+                        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}],
+                    },
                     {"slug": "internal-hidden", "display_name": "Hidden", "visibility": "hidden"},
                 ]
             }
@@ -682,8 +693,11 @@ async def test_codex_exec_resume_and_delegate_and_models(
     model_ids = [m["id"] for m in models["models"]]
     assert "default" in model_ids and "gpt-5.4" in model_ids and "gpt-5.3-codex" in model_ids
     assert "internal-hidden" not in model_ids
+    codex_53 = next(m for m in models["models"] if m["id"] == "gpt-5.3-codex")
+    assert codex_53["efforts"] == ["low", "medium", "high"]
+    assert codex_53["default_effort"] == "medium"
 
-    preset = chat.save_cli_preset(name="Codex 5.4", tool="codex", model="gpt-5.4")["preset"]
+    preset = chat.save_cli_preset(name="Codex 5.4", tool="codex", model="gpt-5.4", effort="high")["preset"]
     spawned = await launcher.spawn_seat(channel_id="lobby", preset_id=preset["preset_id"], seat="A")
     assert spawned["display_name"] == "Codex (Codex 5.4)"
 
@@ -706,6 +720,8 @@ async def test_codex_exec_resume_and_delegate_and_models(
     assert r_args.index("--json") < resume_idx
     assert r_args.index("--dangerously-bypass-approvals-and-sandbox") < resume_idx
     assert r_args.index("--skip-git-repo-check") < resume_idx
+    assert r_args.index("--effort") < resume_idx
+    assert r_args[r_args.index("--effort") + 1] == "high"
     assert r_args[resume_idx + 1 : resume_idx + 3] == ["thr-codex-1", "-"]
 
     # 工具前过渡旁白已被剥离
@@ -763,14 +779,27 @@ async def test_kiro_acp_session_permission_and_soft_cancel(
             elif method == "session/new":
                 write({{"jsonrpc": "2.0", "id": rid, "result": {{
                     "sessionId": "kiro-sess-1",
-                    "configOptions": [{{"id": "model", "name": "Model", "type": "select", "currentValue": "auto", "options": [
-                        {{"value": "claude-sonnet-4", "name": "Claude Sonnet 4"}},
-                        {{"value": "deepseek-coder", "name": "DeepSeek Coder"}}
-                    ]}}]
+                    "configOptions": [
+                        {{"id": "model", "name": "Model", "type": "select", "currentValue": "auto", "options": [
+                            {{"value": "claude-sonnet-4", "name": "Claude Sonnet 4"}},
+                            {{"value": "deepseek-coder", "name": "DeepSeek Coder"}}
+                        ]}},
+                        {{"id": "effortLevel", "category": "thought_level", "type": "select", "currentValue": "medium", "options": [
+                            {{"value": "low", "name": "Low"}},
+                            {{"value": "medium", "name": "Medium"}},
+                            {{"value": "high", "name": "High"}}
+                        ]}}
+                    ]
                 }}}})
             elif method == "session/set_config_option":
                 log({{"event": "set_config_option", "params": params}})
-                write({{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": []}}}})
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": [
+                    {{"id": "effortLevel", "category": "thought_level", "type": "select", "currentValue": "medium", "options": [
+                        {{"value": "low", "name": "Low"}},
+                        {{"value": "medium", "name": "Medium"}},
+                        {{"value": "high", "name": "High"}}
+                    ]}}
+                ]}}}})
             elif method == "session/cancel":
                 log({{"event": "cancel"}})
                 cancel_event.set()
@@ -825,8 +854,9 @@ async def test_kiro_acp_session_permission_and_soft_cancel(
 
     models = await launcher.list_models(tool="kiro")
     assert [m["id"] for m in models["models"]] == ["default", "claude-sonnet-4", "deepseek-coder"]
+    assert models["models"][1]["efforts"] == ["low", "medium", "high"]
 
-    preset = chat.save_cli_preset(name="Kiro Sonnet", tool="kiro", model="claude-sonnet-4")["preset"]
+    preset = chat.save_cli_preset(name="Kiro Sonnet", tool="kiro", model="claude-sonnet-4", effort="high")["preset"]
     spawned = await launcher.spawn_seat(channel_id="lobby", preset_id=preset["preset_id"], seat="A")
 
     await chat.user_send(channel_id="lobby", text="PERM_TEST", mode="qa", target_seats=["A"])
@@ -846,8 +876,9 @@ async def test_kiro_acp_session_permission_and_soft_cancel(
     )
 
     events = [json.loads(line) for line in acp_log.read_text(encoding="utf-8").splitlines()]
-    set_cfg = next(e for e in events if e["event"] == "set_config_option")
-    assert set_cfg["params"] == {"sessionId": "kiro-sess-1", "configId": "model", "value": "claude-sonnet-4"}
+    set_cfgs = [e["params"] for e in events if e["event"] == "set_config_option"]
+    assert {"sessionId": "kiro-sess-1", "configId": "model", "value": "claude-sonnet-4"} in set_cfgs
+    assert {"sessionId": "kiro-sess-1", "configId": "effortLevel", "value": "high"} in set_cfgs
     perm = next(e for e in events if e["event"] == "perm_resp")
     assert perm["resp"]["result"]["outcome"] == {"outcome": "selected", "optionId": "allow_all"}
     cancel_ev = next(e for e in events if e["event"] == "cancel")
@@ -945,3 +976,206 @@ async def test_trae_acp_serve_and_models_and_resume(
     logs = launcher.read_logs(member_id=spawned["member_id"])
     assert logs["resume_command"] == "traecli --resume trae-sess-9"
     await launcher.shutdown()
+
+
+def test_build_runtime_env_inherits_reachable_system_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证未显式配置代理时，会动态继承可达的 macOS 系统代理环境变量。"""
+    import socket
+    from ai_meeting.launcher.adapters import build_runtime_env, extract_acp_models
+
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "AI_MEETING_DISABLE_SYSTEM_PROXY"):
+        monkeypatch.delenv(key, raising=False)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        monkeypatch.setattr(
+            "urllib.request.getproxies",
+            lambda: {"http": f"http://127.0.0.1:{port}", "https": f"http://127.0.0.1:{port}", "no": "corp.example.test"},
+        )
+        env = build_runtime_env()
+        assert env["HTTP_PROXY"] == f"http://127.0.0.1:{port}"
+        assert env["HTTPS_PROXY"] == f"http://127.0.0.1:{port}"
+        assert env["NODE_USE_ENV_PROXY"] == "1"
+        no_proxy_set = {item.strip() for item in env["NO_PROXY"].split(",") if item.strip()}
+        assert {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            ".local",
+            "corp.example.test",
+        }.issubset(no_proxy_set)
+        assert len(no_proxy_set) >= 8
+
+    # 验证 TRAE configOptions.model + models.availableModels 去重并推导 efforts
+    models, current, config_id = extract_acp_models(
+        {
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "Auto",
+                    "options": [
+                        {"value": "Auto", "name": "Auto"},
+                        {"value": "DeepSeek-V4.1-Flash-1214", "name": "DeepSeek-V4.1-Flash-1214"},
+                        {"value": "Seed-2.2-Turbo", "name": "Seed-2.2-Turbo"},
+                    ],
+                }
+            ],
+            "models": {
+                "currentModelId": "auto",
+                "availableModels": [
+                    {"modelId": "deepseek-v4.1-flash-1214/low", "name": "DS low"},
+                    {"modelId": "deepseek-v4.1-flash-1214/high", "name": "DS high"},
+                    {"modelId": "deepseek-v4.1-flash-1214/max/xhigh", "name": "DS xhigh"},
+                    {"modelId": "doubao-seed-2.2-turbo/low", "name": "Seed low"},
+                    {"modelId": "doubao-seed-2.2-turbo/high", "name": "Seed high"},
+                ],
+            },
+        }
+    )
+    assert config_id == "model" and current == "Auto"
+    assert [m["id"] for m in models] == ["Auto", "DeepSeek-V4.1-Flash-1214", "Seed-2.2-Turbo"]
+    assert models[1]["efforts"] == ["low", "high", "xhigh"]
+    assert models[2]["efforts"] == ["low", "high"]
+
+
+async def test_agy_strips_legacy_effort_suffix_when_explicit_effort_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证旧 agy 预设模型带 -medium 后缀但显式指定 effort 时会自动剥离旧后缀。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    args_log = tmp_path / "agy_args.json"
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_agy_effort",
+        f"""
+        import json, pathlib, sys
+        pathlib.Path({str(args_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+        for line in sys.stdin:
+            print(json.dumps({{"event": "init", "conversation_id": "conv-eff", "init": {{"model": "gemini-4-neon", "cwd": "."}}}}), flush=True)
+            print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-eff", "status": "SUCCESS", "response": "ok"}}}}), flush=True)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    preset = chat.save_cli_preset(name="Neon Custom", tool="agy", model="gemini-4-neon-medium", effort="low")["preset"]
+    await launcher.spawn_seat(channel_id="lobby", preset_id=preset["preset_id"], seat="A")
+    await chat.user_send(channel_id="lobby", text="hi", mode="qa", target_seats=["A"])
+    await _wait_until(lambda: args_log.exists())
+    argv = json.loads(args_log.read_text(encoding="utf-8"))
+    assert argv[argv.index("--model") + 1] == "gemini-4-neon"
+    assert argv[argv.index("--effort") + 1] == "low"
+    await launcher.shutdown()
+
+
+async def test_models_cache_background_prefetch_and_manual_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证启动后台静默全量预热、SQLite 持久化缓存命中以及手动全量刷新。"""
+    cfg, chat, launcher = _make_env(tmp_path)
+    counts = {"agy": 0, "codex": 0}
+
+    def _make_fake_adapter(tool_name: str, ver: list[int]):
+        class _FakeAdapter:
+            tool = tool_name
+
+            def probe(self):
+                return {"tool": tool_name, "label": tool_name, "binary": tool_name, "available": True, "path": f"/bin/{tool_name}", "hint": ""}
+
+            async def list_models(self):
+                counts[tool_name] += 1
+                return [{"id": f"{tool_name}-m{ver[0]}", "label": f"{tool_name} M{ver[0]}"}]
+
+        return _FakeAdapter()
+
+    ver = [1]
+    launcher.adapters = {
+        "agy": _make_fake_adapter("agy", ver),
+        "codex": _make_fake_adapter("codex", ver),
+    }
+
+    launcher.start_background_tasks()
+    await _wait_until(lambda: launcher._models_updated_at > 0 and set(launcher._models_cache.keys()) == {"agy", "codex"})
+    assert counts == {"agy": 1, "codex": 1}
+
+    # 后续常规读取直接命中缓存，不重复调用底层 list_models。
+    cached = await launcher.list_models(tool="agy")
+    assert cached["models"] == [{"id": "agy-m1", "label": "agy M1"}]
+    assert counts == {"agy": 1, "codex": 1}
+
+    st = launcher.enrich_status(chat.get_public_status("lobby", desktop=True))
+    assert st["cli_models_updated_at"] > 0
+    assert st["cli_models_cache"]["codex"] == [{"id": "codex-m1", "label": "codex M1"}]
+
+    # 模拟服务重启，新 LauncherManager 能从 SQLite 恢复缓存。
+    restarted = LauncherManager(chat=chat, config=cfg)
+    assert restarted._models_cache["agy"] == [{"id": "agy-m1", "label": "agy M1"}]
+    assert restarted._models_updated_at > 0
+
+    # 手动全量刷新会重新拉取并覆盖缓存。
+    ver[0] = 2
+    refreshed = await launcher.list_models(tool="", refresh=True)
+    assert counts == {"agy": 2, "codex": 2}
+    assert refreshed["models_by_tool"]["agy"] == [{"id": "agy-m2", "label": "agy M2"}]
+    assert refreshed["models_by_tool"]["codex"] == [{"id": "codex-m2", "label": "codex M2"}]
+
+    await launcher.shutdown()
+
+
+def test_proxy_config_persistence_and_per_tool_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证代理配置持久化、按工具粒度注入、通配符 NO_PROXY 归一化、关闭模式与校验。"""
+    from ai_meeting.launcher.adapters import build_runtime_env
+
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy", "AI_MEETING_DISABLE_SYSTEM_PROXY"):
+        monkeypatch.delenv(key, raising=False)
+
+    cfg, chat, launcher = _make_env(tmp_path)
+    # 自定义模式下 URL 不能为空
+    with pytest.raises(MeetingError):
+        launcher.set_proxy_config(mode="custom", url="")
+
+    saved = launcher.set_proxy_config(
+        mode="custom",
+        url="http://127.0.0.1:7890",
+        no_proxy="*.internal.example, git.corp.test\n*.local.test",
+        tools=["agy", "codex", "kiro"],
+    )["proxy_config"]
+    assert saved["mode"] == "custom"
+    assert saved["no_proxy"] == ".internal.example, git.corp.test, .local.test"
+    assert saved["tools"] == ["agy", "codex", "kiro"]
+
+    # 选中的工具注入代理并合并 NO_PROXY
+    env_kiro = build_runtime_env(proxy_config=saved, tool="kiro")
+    assert env_kiro["HTTP_PROXY"] == "http://127.0.0.1:7890"
+    assert env_kiro["HTTPS_PROXY"] == "http://127.0.0.1:7890"
+    assert ".internal.example" in env_kiro["NO_PROXY"]
+    assert "git.corp.test" in env_kiro["NO_PROXY"]
+    assert ".local.test" in env_kiro["NO_PROXY"]
+
+    # 未选中的工具（trae）不注入代理
+    env_trae = build_runtime_env(proxy_config=saved, tool="trae")
+    assert "HTTP_PROXY" not in env_trae and "HTTPS_PROXY" not in env_trae
+
+    # 模拟服务重启，配置从 SQLite 恢复并同步到适配器
+    restarted = LauncherManager(chat=chat, config=cfg)
+    assert restarted.get_proxy_config() == saved
+    assert restarted.adapters["kiro"].proxy_config == saved
+
+    # enrich_status 附带配置与系统代理探测字段
+    st = restarted.enrich_status(chat.get_public_status("lobby", desktop=True))
+    assert st["cli_proxy_config"] == saved
+    assert "detected_system_proxy" in st
+
+    # 关闭模式不注入代理
+    off_cfg = restarted.set_proxy_config(mode="off")["proxy_config"]
+    env_off = build_runtime_env(proxy_config=off_cfg, tool="agy")
+    assert "HTTP_PROXY" not in env_off and "HTTPS_PROXY" not in env_off

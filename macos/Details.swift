@@ -68,10 +68,15 @@ struct PanelView: View {
     @State private var text = ""
     @State private var link = LocalPaths.current
     @State private var confirm = false
+    @State private var proxyMode = "system"
+    @State private var proxyURL = ""
+    @State private var proxyNoProxy = ""
+    @State private var proxyTools: Set<String> = Set(Meeting.toolOrder)
     private var width: CGFloat {
         switch panel {
         case .tags, .defaults, .presets: return 560
         case .logs: return 620
+        case .preferences: return 520
         default: return 440
         }
     }
@@ -106,6 +111,56 @@ struct PanelView: View {
                     NSWorkspace.shared.activateFileViewerSelecting([LocalPaths.resources.appendingPathComponent("skills/ai-meeting-chat")])
                 }
                 Divider()
+                Label("CLI 代理", systemImage: "network").font(.headline)
+                Picker("代理模式", selection: $proxyMode) {
+                    Text("跟随系统").tag("system")
+                    Text("自定义").tag("custom")
+                    Text("关闭").tag("off")
+                }
+                .pickerStyle(.segmented)
+                if proxyMode == "system" {
+                    Text(m.detectedSystemProxy.isEmpty ? "当前未检测到可达的系统代理" : "已检测到系统代理：\(m.detectedSystemProxy)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else if proxyMode == "custom" {
+                    TextField("代理地址，如 http://127.0.0.1:7890", text: $proxyURL)
+                        .textFieldStyle(.roundedBorder)
+                }
+                if proxyMode != "off" {
+                    HStack(spacing: 6) {
+                        Text("生效工具").font(.caption).foregroundColor(.secondary).fixedSize()
+                        ForEach(Meeting.toolOrder, id: \.self) { key in
+                            let enabled = proxyTools.contains(key)
+                            Button {
+                                if enabled { proxyTools.remove(key) } else { proxyTools.insert(key) }
+                            } label: {
+                                Text(m.toolDisplayName(key))
+                                    .font(.caption)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .foregroundColor(enabled ? ink : .secondary)
+                                    .background(
+                                        (enabled ? ink : Color.primary).opacity(enabled ? 0.14 : 0.055),
+                                        in: RoundedRectangle(cornerRadius: 6)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField("绕过代理域名（NO_PROXY，逗号分隔）", text: $proxyNoProxy)
+                            .textFieldStyle(.roundedBorder)
+                        Text("仅保存在本机数据库，自动合并 localhost、内网网段与系统代理例外列表。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                HStack {
+                    Button("保存代理设置") { saveProxy() }
+                        .disabled(!m.connected || (proxyMode == "custom" && proxyURL.trimmingCharacters(in: .whitespaces).isEmpty))
+                    Spacer()
+                }
+                Divider()
                 Label("后台服务",systemImage:"server.rack").font(.headline)
                 Text(m.connected ? "本地服务正在运行" : "本地服务已停止")
                 Text("停止服务会同时关闭所有托管 CLI 进程，聊天记录保留在本地数据库中。")
@@ -125,6 +180,15 @@ struct PanelView: View {
             }
             if let error = m.error { Text(error).foregroundColor(.red) }
         }.padding(26).frame(width:width).disabled(m.busy)
+        .onAppear {
+            if case .preferences = panel {
+                let cfg = m.cliProxyConfig
+                proxyMode = cfg.mode
+                proxyURL = cfg.url
+                proxyNoProxy = cfg.no_proxy
+                proxyTools = Set(cfg.tools)
+            }
+        }
         .onDisappear { m.error = nil }
         .alert("替换现有 am 链接？",isPresented:$confirm) {
             Button("取消",role:.cancel) {}
@@ -149,5 +213,16 @@ struct PanelView: View {
     func install() {
         do { try LocalPaths.install(); link = LocalPaths.current }
         catch { m.error = error.localizedDescription }
+    }
+    func saveProxy() {
+        let params: [String: Any] = [
+            "mode": proxyMode,
+            "url": proxyURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            "no_proxy": proxyNoProxy.trimmingCharacters(in: .whitespacesAndNewlines),
+            "tools": Meeting.toolOrder.filter { proxyTools.contains($0) },
+        ]
+        m.perform("proxy-config", params) { _ in
+            m.toast("已保存 CLI 代理设置（新拉起会话与刷新生效）")
+        }
     }
 }

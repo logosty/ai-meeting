@@ -76,7 +76,9 @@ class SeatWorker:
 
     def start(self) -> asyncio.Task[None]:
         self._write_session({"binding": self.binding, "seat": self.seat, "tasks": {}})
-        self._append_log("worker", f"已托管入席 {self.seat} 席 · {self.display_name}（{self.preset['model']}）")
+        effort = str(self.preset.get("effort") or "").strip()
+        model_desc = f"{self.preset['model']} · {effort}" if effort else str(self.preset["model"])
+        self._append_log("worker", f"已托管入席 {self.seat} 席 · {self.display_name}（{model_desc}）")
         self._task = asyncio.create_task(self.run(), name=f"seat-worker-{self.member_id}")
         return self._task
 
@@ -86,6 +88,7 @@ class SeatWorker:
             "preset_name": self.preset.get("name", ""),
             "tool": self.adapter.tool,
             "model": self.preset.get("model", ""),
+            "effort": self.preset.get("effort", ""),
             "cwd": self.cwd,
             "running": self.running,
             "phase": self.phase,

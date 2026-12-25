@@ -8,7 +8,10 @@ import os
 import re
 import shutil
 import signal
+import socket
 import tomllib
+import urllib.parse
+import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,13 +37,83 @@ DEFAULT_EXTRA_PATHS = (
     "/usr/local/bin",
 )
 
-_CODEX_FALLBACK_MODELS: list[dict[str, str]] = [
-    {"id": "default", "label": "默认模型（遵循 Codex 配置）"},
-    {"id": "gpt-5.4", "label": "GPT-5.4"},
-    {"id": "gpt-5.3-codex", "label": "GPT-5.3 Codex"},
-    {"id": "gpt-5.2-codex", "label": "GPT-5.2 Codex"},
-    {"id": "gpt-5-codex", "label": "GPT-5 Codex"},
-    {"id": "gpt-5.1-codex-mini", "label": "GPT-5.1 Codex Mini"},
+_DEFAULT_NO_PROXY = (
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    ".local",
+)
+
+PROXY_MODES = ("system", "custom", "off")
+
+
+def default_proxy_config() -> dict[str, Any]:
+    """返回默认的本机 CLI 代理配置（跟随系统代理，全部工具生效）。"""
+    return {
+        "mode": "system",
+        "url": "",
+        "no_proxy": "",
+        "tools": list(SUPPORTED_CLI_TOOLS),
+    }
+
+
+def _split_no_proxy_tokens(raw: str) -> list[str]:
+    output: list[str] = []
+    for part in re.split(r"[,;\s]+", (raw or "").strip()):
+        cleaned = part.strip()
+        if cleaned.startswith("*."):
+            cleaned = cleaned[1:]
+        if cleaned and cleaned not in output:
+            output.append(cleaned)
+    return output
+
+
+def normalize_proxy_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """归一化本机 CLI 代理配置字典。"""
+    if not isinstance(raw, dict):
+        return default_proxy_config()
+    mode = str(raw.get("mode") or "system").strip().lower()
+    if mode not in PROXY_MODES:
+        mode = "system"
+    url = str(raw.get("url") or "").strip()
+    no_proxy = ", ".join(_split_no_proxy_tokens(str(raw.get("no_proxy") or "")))
+    raw_tools = raw.get("tools")
+    if isinstance(raw_tools, list):
+        tools = [str(t).strip().lower() for t in raw_tools if str(t).strip().lower() in SUPPORTED_CLI_TOOLS]
+    else:
+        tools = list(SUPPORTED_CLI_TOOLS)
+    return {
+        "mode": mode,
+        "url": url,
+        "no_proxy": no_proxy,
+        "tools": list(dict.fromkeys(tools)),
+    }
+
+
+def detect_system_proxy_url() -> str:
+    """探测当前 macOS 系统 HTTP/HTTPS 代理 URL，不可达或未配置时返回空串。"""
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:
+        return ""
+    http_proxy = (proxies.get("http") or proxies.get("https") or "").strip()
+    if not http_proxy:
+        return ""
+    if "://" not in http_proxy:
+        http_proxy = f"http://{http_proxy}"
+    return http_proxy if _is_proxy_reachable(http_proxy) else ""
+
+_EFFORT_CONFIG_IDS = {"effortlevel", "reasoning_effort", "thought_level", "effort"}
+_EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+_DEFAULT_CODEX_EFFORTS = ["low", "medium", "high", "xhigh"]
+_DEFAULT_KIRO_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+_DEFAULT_TRAE_EFFORTS = ["low", "medium", "high", "xhigh"]
+
+_CODEX_FALLBACK_MODELS: list[dict[str, Any]] = [
+    {"id": "default", "label": "默认模型（遵循 Codex 配置）", "efforts": list(_DEFAULT_CODEX_EFFORTS)},
 ]
 
 _TRAE_INSTALL_HINT = (
@@ -76,8 +149,94 @@ def _discover_extra_paths() -> list[str]:
     return paths
 
 
-def build_runtime_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """构建补齐常用工具路径的子进程环境变量，兼容 GUI App 启动环境。"""
+def _is_proxy_reachable(proxy_url: str, timeout: float = 0.2) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(proxy_url)
+        host = parsed.hostname
+        port = parsed.port
+        if not host or not port:
+            return False
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _build_proxy_env(
+    *,
+    proxy_config: dict[str, Any] | None = None,
+    tool: str = "",
+) -> dict[str, str]:
+    """按本机代理配置与工具粒度构建子进程代理环境变量。"""
+    if (os.getenv("AI_MEETING_DISABLE_SYSTEM_PROXY") or "").strip() == "1":
+        return {}
+    cfg = normalize_proxy_config(proxy_config)
+    mode = cfg["mode"]
+    if mode == "off":
+        return {}
+    clean_tool = (tool or "").strip().lower()
+    if clean_tool and clean_tool not in cfg["tools"]:
+        return {}
+
+    no_proxy_items: list[str] = list(_DEFAULT_NO_PROXY)
+    for token in _split_no_proxy_tokens(os.getenv("NO_PROXY") or os.getenv("no_proxy") or ""):
+        if token not in no_proxy_items:
+            no_proxy_items.append(token)
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:
+        proxies = {}
+    for token in _split_no_proxy_tokens(proxies.get("no") or ""):
+        if token not in no_proxy_items:
+            no_proxy_items.append(token)
+    try:
+        import _scproxy
+
+        settings = _scproxy._get_proxy_settings()
+        for entry in settings.get("exceptions") or ():
+            for token in _split_no_proxy_tokens(str(entry or "")):
+                if token not in no_proxy_items:
+                    no_proxy_items.append(token)
+    except Exception:
+        pass
+    for token in _split_no_proxy_tokens(cfg["no_proxy"]):
+        if token not in no_proxy_items:
+            no_proxy_items.append(token)
+    no_proxy_val = ",".join(no_proxy_items)
+
+    if mode == "custom":
+        proxy_url = cfg["url"].strip()
+        if not proxy_url:
+            return {}
+        if "://" not in proxy_url:
+            proxy_url = f"http://{proxy_url}"
+    else:
+        if any(os.getenv(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")):
+            return {"NO_PROXY": no_proxy_val, "no_proxy": no_proxy_val} if cfg["no_proxy"] else {}
+        proxy_url = detect_system_proxy_url()
+        if not proxy_url:
+            return {}
+
+    return {
+        "HTTP_PROXY": proxy_url,
+        "HTTPS_PROXY": proxy_url,
+        "ALL_PROXY": proxy_url,
+        "NO_PROXY": no_proxy_val,
+        "http_proxy": proxy_url,
+        "https_proxy": proxy_url,
+        "all_proxy": proxy_url,
+        "no_proxy": no_proxy_val,
+        "NODE_USE_ENV_PROXY": "1",
+    }
+
+
+def build_runtime_env(
+    extra: dict[str, str] | None = None,
+    *,
+    proxy_config: dict[str, Any] | None = None,
+    tool: str = "",
+) -> dict[str, str]:
+    """构建补齐常用工具路径与代理配置的子进程环境变量，兼容 GUI App 启动环境。"""
     env = dict(os.environ)
     raw_path = env.get("PATH", "")
     parts = [p for p in raw_path.split(os.pathsep) if p]
@@ -85,6 +244,13 @@ def build_runtime_env(extra: dict[str, str] | None = None) -> dict[str, str]:
         if candidate not in parts:
             parts.insert(0, candidate)
     env["PATH"] = os.pathsep.join(parts)
+    proxy_env = _build_proxy_env(proxy_config=proxy_config, tool=tool)
+    cfg_mode = normalize_proxy_config(proxy_config)["mode"]
+    for key, val in proxy_env.items():
+        if cfg_mode == "custom" or key in ("NO_PROXY", "no_proxy"):
+            env[key] = val
+        else:
+            env.setdefault(key, val)
     if extra:
         env.update(extra)
     return env
@@ -189,26 +355,111 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
     await proc.wait()
 
 
-def _dedupe_models(models: list[dict[str, str]]) -> list[dict[str, str]]:
-    seen: set[str] = set()
-    output: list[dict[str, str]] = []
+def _dedupe_models(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: dict[str, dict[str, Any]] = {}
+    output: list[dict[str, Any]] = []
     for item in models:
         mid = str(item.get("id") or "").strip()
         label = str(item.get("label") or mid).strip()
-        if not mid or mid in seen:
+        if not mid:
             continue
-        seen.add(mid)
-        output.append({"id": mid, "label": label})
+        if mid in seen:
+            existing = seen[mid]
+            if not existing.get("efforts") and item.get("efforts"):
+                existing["efforts"] = list(item["efforts"])
+            if not existing.get("default_effort") and item.get("default_effort"):
+                existing["default_effort"] = str(item["default_effort"])
+            continue
+        cleaned: dict[str, Any] = {"id": mid, "label": label}
+        efforts = item.get("efforts")
+        if isinstance(efforts, list) and efforts:
+            cleaned["efforts"] = [str(e) for e in efforts if str(e).strip()]
+        default_effort = str(item.get("default_effort") or "").strip()
+        if default_effort:
+            cleaned["default_effort"] = default_effort
+        seen[mid] = cleaned
+        output.append(cleaned)
     return output
 
 
-def extract_acp_models(session_result: dict[str, Any]) -> tuple[list[dict[str, str]], str, str]:
-    """从 ACP session/new 返回中提取可用模型列表、当前模型与配置项 ID。"""
-    models: list[dict[str, str]] = []
+def _extract_effort_option(config_options: Any) -> tuple[str, str, list[str]]:
+    """从 ACP configOptions 中提取思考强度（thought_level）配置项 ID、当前值与可选值列表。"""
+    if not isinstance(config_options, list):
+        return "", "", []
+    for opt in config_options:
+        if not isinstance(opt, dict):
+            continue
+        oid = str(opt.get("id") or opt.get("configId") or "").strip()
+        category = str(opt.get("category") or "").strip().lower()
+        if category == "thought_level" or oid.lower() in _EFFORT_CONFIG_IDS:
+            current = str(opt.get("currentValue") or opt.get("value") or "").strip()
+            vals: list[str] = []
+            for entry in opt.get("options") or []:
+                if isinstance(entry, dict):
+                    val = str(entry.get("value") or entry.get("id") or "").strip()
+                    if val and val not in vals:
+                        vals.append(val)
+                elif isinstance(entry, str) and entry.strip() and entry.strip() not in vals:
+                    vals.append(entry.strip())
+            return oid, current, vals
+    return "", "", []
+
+
+def _norm_model_key(name: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+    for prefix in ("doubao",):
+        if s.startswith(prefix) and len(s) > len(prefix):
+            s = s[len(prefix):]
+    return s
+
+
+def _sort_efforts(values: set[str]) -> list[str]:
+    order = {k: i for i, k in enumerate(_EFFORT_ORDER)}
+    return sorted(values, key=lambda x: (order.get(x.lower(), 99), x))
+
+
+def _derive_efforts_from_available_models(
+    primary_models: list[dict[str, Any]],
+    available_models: list[dict[str, Any]],
+) -> None:
+    """利用 models.availableModels 中的 base/.../<effort> 条目为干净主列表补齐精准 efforts。"""
+    if not primary_models or not available_models:
+        return
+    efforts_by_key: dict[str, set[str]] = {}
+    effort_tokens = set(_EFFORT_ORDER)
+    for entry in available_models:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = str(entry.get("modelId") or entry.get("id") or entry.get("value") or "").strip()
+        if "/" not in raw_id:
+            continue
+        parts = [p.strip() for p in raw_id.split("/") if p.strip()]
+        if len(parts) < 2:
+            continue
+        tail = parts[-1].lower()
+        if tail not in effort_tokens:
+            continue
+        base_key = _norm_model_key(parts[0])
+        if base_key:
+            efforts_by_key.setdefault(base_key, set()).add(tail)
+    for item in primary_models:
+        if item.get("efforts"):
+            continue
+        key = _norm_model_key(item["id"])
+        found = efforts_by_key.get(key)
+        if found:
+            item["efforts"] = _sort_efforts(found)
+
+
+def extract_acp_models(session_result: dict[str, Any]) -> tuple[list[dict[str, Any]], str, str]:
+    """从 ACP session/new 返回中提取干净模型列表、当前模型与配置项 ID（附带思考强度）。"""
+    models: list[dict[str, Any]] = []
     current = ""
     config_id = ""
 
     config_options = session_result.get("configOptions")
+    _, effort_default, global_efforts = _extract_effort_option(config_options)
+
     if isinstance(config_options, list):
         for opt in config_options:
             if not isinstance(opt, dict):
@@ -246,15 +497,30 @@ def extract_acp_models(session_result: dict[str, Any]) -> tuple[list[dict[str, s
                         models.append({"id": mid, "label": label})
 
     models_block = session_result.get("models")
-    if isinstance(models_block, dict):
+    raw_available = (
+        (models_block.get("availableModels") or models_block.get("options") or [])
+        if isinstance(models_block, dict)
+        else []
+    )
+    # 优先保留 configOptions 中的干净主列表；仅在其为空时才回退到 models.availableModels。
+    if not models and isinstance(models_block, dict):
         if not current:
             current = str(models_block.get("currentModelId") or models_block.get("current") or "")
-        for entry in models_block.get("availableModels") or models_block.get("options") or []:
+        for entry in raw_available:
             if isinstance(entry, dict):
                 mid = str(entry.get("modelId") or entry.get("id") or entry.get("value") or "")
                 label = str(entry.get("name") or entry.get("label") or mid)
                 if mid:
                     models.append({"id": mid, "label": label})
+    elif models and isinstance(raw_available, list):
+        _derive_efforts_from_available_models(models, raw_available)
+
+    if global_efforts:
+        for item in models:
+            if not item.get("efforts"):
+                item["efforts"] = list(global_efforts)
+                if effort_default:
+                    item["default_effort"] = effort_default
 
     return _dedupe_models(models), current.strip(), config_id
 
@@ -264,15 +530,17 @@ async def probe_acp_models(
     *,
     cwd: str = "",
     env: dict[str, str] | None = None,
+    proxy_config: dict[str, Any] | None = None,
+    tool: str = "",
     timeout: float = 10.0,
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """临时启动 ACP 进程执行 initialize + session/new 探测可用模型列表。"""
     proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=cwd or str(Path.home()),
-            env=build_runtime_env(env),
+            env=build_runtime_env(env, proxy_config=proxy_config, tool=tool),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -387,6 +655,7 @@ class BaseCliAdapter(ABC):
     """CLI 工具适配器基类。"""
 
     tool: str
+    proxy_config: dict[str, Any] | None = None
 
     @abstractmethod
     def probe(self) -> dict[str, Any]:
@@ -413,6 +682,26 @@ class BaseCliAdapter(ABC):
         """返回供用户在终端手动接管的 resume 命令。"""
 
 
+_AGY_EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max")
+
+
+def _split_agy_model_effort(model_id: str, label: str = "") -> tuple[str, str, str]:
+    """将 agy 带强度后缀的模型 ID/名称拆分为基础模型 ID、基础名称与强度。"""
+    mid = (model_id or "").strip()
+    lbl = (label or mid).strip()
+    lower_mid = mid.lower()
+    for suffix in _AGY_EFFORT_SUFFIXES:
+        token = f"-{suffix}"
+        if lower_mid.endswith(token) and len(mid) > len(token):
+            base_id = mid[: -len(token)]
+            label_match = re.match(rf"^(.*?)\s*\({re.escape(suffix)}\)\s*$", lbl, flags=re.IGNORECASE)
+            base_label = label_match.group(1).strip() if label_match else (lbl if not label else base_id)
+            if not label_match and lbl.lower().endswith(f" {suffix}"):
+                base_label = lbl[: -(len(suffix) + 1)].strip()
+            return base_id, base_label or base_id, suffix
+    return mid, lbl, ""
+
+
 class AgyPersistentSession(BasePersistentSession):
     """基于 agy --input-format stream-json 的常驻低延迟会话。"""
 
@@ -425,6 +714,7 @@ class AgyPersistentSession(BasePersistentSession):
         effort: str = "",
         session_id: str = "",
         env: dict[str, str] | None = None,
+        proxy_config: dict[str, Any] | None = None,
     ) -> None:
         self._binary = binary
         self._cwd = cwd
@@ -432,6 +722,7 @@ class AgyPersistentSession(BasePersistentSession):
         self._effort = effort
         self._session_id = session_id
         self._env = env
+        self._proxy_config = proxy_config
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr_lines: list[str] = []
         self._stderr_task: asyncio.Task[None] | None = None
@@ -440,6 +731,12 @@ class AgyPersistentSession(BasePersistentSession):
     async def start(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
             return
+        model_arg = self._model
+        effort_arg = self._effort if _is_explicit_model(self._effort) else ""
+        if effort_arg:
+            base_id, _, existing_suffix = _split_agy_model_effort(model_arg)
+            if existing_suffix:
+                model_arg = base_id
         cmd = [
             self._binary,
             "--input-format",
@@ -447,13 +744,13 @@ class AgyPersistentSession(BasePersistentSession):
             "--output-format",
             "stream-json",
             "--model",
-            self._model,
+            model_arg,
             "--dangerously-skip-permissions",
             "--print-timeout",
             "0",
         ]
-        if self._effort:
-            cmd.extend(["--effort", self._effort])
+        if effort_arg:
+            cmd.extend(["--effort", effort_arg])
         if self._session_id:
             cmd.extend(["--resume", self._session_id])
 
@@ -461,7 +758,7 @@ class AgyPersistentSession(BasePersistentSession):
         self._proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=self._cwd,
-            env=build_runtime_env(self._env),
+            env=build_runtime_env(self._env, proxy_config=self._proxy_config, tool="agy"),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -683,15 +980,21 @@ class AcpPersistentSession(BasePersistentSession):
         cwd: str,
         model: str,
         tool_label: str,
+        effort: str = "",
         session_id: str = "",
         env: dict[str, str] | None = None,
+        proxy_config: dict[str, Any] | None = None,
+        tool: str = "",
     ) -> None:
         self._cmd = list(cmd)
         self._cwd = cwd
         self._model = (model or "").strip()
+        self._effort = (effort or "").strip()
         self._tool_label = tool_label
         self._session_id = (session_id or "").strip()
         self._env = env
+        self._proxy_config = proxy_config
+        self._tool = tool
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr_lines: list[str] = []
         self._stderr_task: asyncio.Task[None] | None = None
@@ -777,31 +1080,55 @@ class AcpPersistentSession(BasePersistentSession):
         return await asyncio.wait_for(_wait_response(), timeout=timeout)
 
     async def _configure_model(self, session_result: dict[str, Any]) -> None:
-        if not _is_explicit_model(self._model) or not self._session_id:
+        if not self._session_id:
             return
-        _, current, config_id = extract_acp_models(session_result)
-        if current and current == self._model:
-            return
-        # 优先使用 ACP 标准 session/set_config_option，失败再兼容回退 session/set_model。
-        cfg_id = config_id or "model"
-        try:
-            resp = await self._request(
-                "session/set_config_option",
-                {"sessionId": self._session_id, "configId": cfg_id, "value": self._model},
-                timeout=15.0,
-            )
-            if "error" not in resp:
-                return
-        except Exception:
-            pass
-        try:
-            await self._request(
-                "session/set_model",
-                {"sessionId": self._session_id, "modelId": self._model},
-                timeout=15.0,
-            )
-        except Exception:
-            pass
+        latest_config_options = session_result.get("configOptions")
+        if _is_explicit_model(self._model):
+            _, current, config_id = extract_acp_models(session_result)
+            if not (current and current == self._model):
+                # 优先使用 ACP 标准 session/set_config_option，失败再兼容回退 session/set_model。
+                cfg_id = config_id or "model"
+                switched = False
+                try:
+                    resp = await self._request(
+                        "session/set_config_option",
+                        {"sessionId": self._session_id, "configId": cfg_id, "value": self._model},
+                        timeout=15.0,
+                    )
+                    if "error" not in resp:
+                        switched = True
+                        res_obj = resp.get("result")
+                        if isinstance(res_obj, dict) and isinstance(res_obj.get("configOptions"), list):
+                            latest_config_options = res_obj["configOptions"]
+                except Exception:
+                    pass
+                if not switched:
+                    try:
+                        await self._request(
+                            "session/set_model",
+                            {"sessionId": self._session_id, "modelId": self._model},
+                            timeout=15.0,
+                        )
+                    except Exception:
+                        pass
+
+        # 模型切换后，按最新返回的 configOptions 下发思考强度（如 Kiro effortLevel / TRAE reasoning_effort）。
+        if _is_explicit_model(self._effort):
+            effort_cfg_id, effort_current, effort_options = _extract_effort_option(latest_config_options)
+            if effort_cfg_id and effort_current != self._effort:
+                if not effort_options or self._effort in effort_options:
+                    try:
+                        await self._request(
+                            "session/set_config_option",
+                            {
+                                "sessionId": self._session_id,
+                                "configId": effort_cfg_id,
+                                "value": self._effort,
+                            },
+                            timeout=15.0,
+                        )
+                    except Exception:
+                        pass
 
     async def start(self) -> None:
         if self._proc is not None and self._proc.returncode is None and self._initialized:
@@ -813,7 +1140,7 @@ class AcpPersistentSession(BasePersistentSession):
         self._proc = await asyncio.create_subprocess_exec(
             *self._cmd,
             cwd=self._cwd,
-            env=build_runtime_env(self._env),
+            env=build_runtime_env(self._env, proxy_config=self._proxy_config, tool=self._tool),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -1120,6 +1447,7 @@ class CodexPersistentSession(BasePersistentSession):
         effort: str = "",
         session_id: str = "",
         env: dict[str, str] | None = None,
+        proxy_config: dict[str, Any] | None = None,
     ) -> None:
         self._binary = binary
         self._cwd = cwd
@@ -1127,6 +1455,7 @@ class CodexPersistentSession(BasePersistentSession):
         self._effort = (effort or "").strip()
         self._session_id = (session_id or "").strip()
         self._env = env
+        self._proxy_config = proxy_config
         self._proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
 
@@ -1141,8 +1470,8 @@ class CodexPersistentSession(BasePersistentSession):
         ]
         if _is_explicit_model(self._model):
             cmd.extend(["-m", self._model])
-        if self._effort:
-            cmd.extend(["-c", f"model_reasoning_effort={self._effort}"])
+        if _is_explicit_model(self._effort):
+            cmd.extend(["--effort", self._effort])
         if self._session_id:
             cmd.extend(["resume", self._session_id, "-"])
         else:
@@ -1176,7 +1505,7 @@ class CodexPersistentSession(BasePersistentSession):
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=self._cwd,
-                env=build_runtime_env(self._env),
+                env=build_runtime_env(self._env, proxy_config=self._proxy_config, tool="codex"),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -1411,7 +1740,7 @@ class AgyAdapter(BaseCliAdapter):
         sid = (session_id or "").strip()
         return f"agy --resume {sid}" if sid else ""
 
-    async def list_models(self) -> list[dict[str, str]]:
+    async def list_models(self) -> list[dict[str, Any]]:
         binary = self._binary()
         if not binary:
             return []
@@ -1420,7 +1749,7 @@ class AgyAdapter(BaseCliAdapter):
             "models",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=build_runtime_env(),
+            env=build_runtime_env(proxy_config=self.proxy_config, tool=self.tool),
         )
         try:
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
@@ -1430,7 +1759,8 @@ class AgyAdapter(BaseCliAdapter):
             return []
         if proc.returncode != 0:
             return []
-        models: list[dict[str, str]] = []
+        grouped: dict[str, dict[str, Any]] = {}
+        ordered_ids: list[str] = []
         for raw_line in stdout.decode("utf-8", errors="replace").splitlines():
             line = raw_line.strip()
             if not line or "\t" not in line:
@@ -1438,8 +1768,25 @@ class AgyAdapter(BaseCliAdapter):
             model_id, label = line.split("\t", 1)
             model_id = model_id.strip()
             label = label.strip()
-            if model_id:
-                models.append({"id": model_id, "label": label or model_id})
+            if not model_id:
+                continue
+            base_id, base_label, effort = _split_agy_model_effort(model_id, label)
+            if effort and base_label == base_id and not re.search(rf"\({re.escape(effort)}\)\s*$", label, flags=re.IGNORECASE):
+                # 若标签没有括号强度后缀，避免误拆分不带强度语义的模型。
+                base_id, base_label, effort = model_id, label or model_id, ""
+            if base_id not in grouped:
+                grouped[base_id] = {"id": base_id, "label": base_label or base_id}
+                ordered_ids.append(base_id)
+            if effort:
+                efforts_set = grouped[base_id].setdefault("_efforts", set())
+                efforts_set.add(effort)
+        models: list[dict[str, Any]] = []
+        for bid in ordered_ids:
+            entry = grouped[bid]
+            efforts_set = entry.pop("_efforts", None)
+            if efforts_set:
+                entry["efforts"] = _sort_efforts(efforts_set)
+            models.append(entry)
         return models
 
     async def open_session(
@@ -1461,6 +1808,7 @@ class AgyAdapter(BaseCliAdapter):
             effort=effort,
             session_id=session_id,
             env=env,
+            proxy_config=self.proxy_config,
         )
         await session.start()
         return session
@@ -1489,9 +1837,9 @@ class CodexAdapter(BaseCliAdapter):
         sid = (session_id or "").strip()
         return f"codex resume {sid}" if sid else ""
 
-    def _read_local_model_cache(self) -> list[dict[str, str]]:
+    def _read_local_model_cache(self) -> list[dict[str, Any]]:
         codex_home = Path((os.getenv("CODEX_HOME") or "").strip() or (Path.home() / ".codex")).expanduser()
-        models: list[dict[str, str]] = []
+        models: list[dict[str, Any]] = []
 
         cfg_path = codex_home / "config.toml"
         if cfg_path.is_file():
@@ -1516,8 +1864,19 @@ class CodexAdapter(BaseCliAdapter):
                             continue
                         mid = str(entry.get("slug") or entry.get("id") or entry.get("model") or "").strip()
                         label = str(entry.get("display_name") or entry.get("name") or mid).strip()
+                        efforts: list[str] = []
+                        for lvl in entry.get("supported_reasoning_levels") or []:
+                            val = str(lvl.get("effort") if isinstance(lvl, dict) else lvl).strip()
+                            if val and val not in efforts:
+                                efforts.append(val)
+                        default_effort = str(entry.get("default_reasoning_level") or "").strip()
                         if mid:
-                            models.append({"id": mid, "label": label})
+                            item: dict[str, Any] = {"id": mid, "label": label}
+                            if efforts:
+                                item["efforts"] = efforts
+                            if default_effort:
+                                item["default_effort"] = default_effort
+                            models.append(item)
             except Exception:
                 pass
 
@@ -1532,7 +1891,7 @@ class CodexAdapter(BaseCliAdapter):
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=build_runtime_env(),
+                env=build_runtime_env(proxy_config=self.proxy_config, tool=self.tool),
                 limit=_ACP_STREAM_LIMIT,
                 start_new_session=True,
             )
@@ -1585,15 +1944,16 @@ class CodexAdapter(BaseCliAdapter):
                         pass
                 await _terminate_process_group(proc)
 
-    async def list_models(self) -> list[dict[str, str]]:
+    async def list_models(self) -> list[dict[str, Any]]:
+        default_entry = {"id": "default", "label": "默认模型（遵循 Codex 配置）", "efforts": list(_DEFAULT_CODEX_EFFORTS)}
         cached = self._read_local_model_cache()
         if cached:
-            return _dedupe_models([{"id": "default", "label": "默认模型（遵循 Codex 配置）"}, *cached])
+            return _dedupe_models([default_entry, *cached])
         binary = self._binary()
         if binary:
             probed = await self._probe_app_server_models(binary)
             if probed:
-                return _dedupe_models([{"id": "default", "label": "默认模型（遵循 Codex 配置）"}, *probed])
+                return _dedupe_models([default_entry, *probed])
         return list(_CODEX_FALLBACK_MODELS)
 
     async def open_session(
@@ -1615,6 +1975,7 @@ class CodexAdapter(BaseCliAdapter):
             effort=effort,
             session_id=session_id,
             env=env,
+            proxy_config=self.proxy_config,
         )
 
 
@@ -1641,13 +2002,19 @@ class KiroAdapter(BaseCliAdapter):
         sid = (session_id or "").strip()
         return f"kiro-cli chat --resume-id {sid}" if sid else ""
 
-    async def list_models(self) -> list[dict[str, str]]:
+    async def list_models(self) -> list[dict[str, Any]]:
         binary = self._binary()
         if not binary:
             return []
-        models = await probe_acp_models([binary, "acp"], timeout=10.0)
+        default_entry = {"id": "default", "label": "默认模型（遵循 Kiro 配置）", "efforts": list(_DEFAULT_KIRO_EFFORTS)}
+        models = await probe_acp_models(
+            [binary, "acp"],
+            proxy_config=self.proxy_config,
+            tool=self.tool,
+            timeout=15.0,
+        )
         if models:
-            return _dedupe_models([{"id": "default", "label": "默认模型（遵循 Kiro 配置）"}, *models])
+            return _dedupe_models([default_entry, *models])
 
         # 回退到 kiro-cli chat --list-models 文本解析
         try:
@@ -1657,28 +2024,28 @@ class KiroAdapter(BaseCliAdapter):
                 "--list-models",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=build_runtime_env(),
+                env=build_runtime_env(proxy_config=self.proxy_config, tool=self.tool),
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
         except Exception:
-            return [{"id": "default", "label": "默认模型（遵循 Kiro 配置）"}]
+            return [default_entry]
         if proc.returncode != 0:
-            return [{"id": "default", "label": "默认模型（遵循 Kiro 配置）"}]
-        parsed: list[dict[str, str]] = []
+            return [default_entry]
+        parsed: list[dict[str, Any]] = []
         for raw_line in stdout.decode("utf-8", errors="replace").splitlines():
             line = raw_line.strip()
             if not line or line.startswith(("-", "=", "Available", "Models", "Model")):
                 continue
             if "\t" in line:
                 mid, label = line.split("\t", 1)
-                parsed.append({"id": mid.strip(), "label": label.strip() or mid.strip()})
+                parsed.append({"id": mid.strip(), "label": label.strip() or mid.strip(), "efforts": list(_DEFAULT_KIRO_EFFORTS)})
             elif " " in line:
                 mid = line.split()[0].lstrip("*-• ").strip()
                 if mid and re.match(r"^[A-Za-z0-9._:/-]+$", mid):
-                    parsed.append({"id": mid, "label": line.lstrip("*-• ").strip()})
+                    parsed.append({"id": mid, "label": line.lstrip("*-• ").strip(), "efforts": list(_DEFAULT_KIRO_EFFORTS)})
             elif re.match(r"^[A-Za-z0-9._:/-]+$", line):
-                parsed.append({"id": line, "label": line})
-        return _dedupe_models([{"id": "default", "label": "默认模型（遵循 Kiro 配置）"}, *parsed])
+                parsed.append({"id": line, "label": line, "efforts": list(_DEFAULT_KIRO_EFFORTS)})
+        return _dedupe_models([default_entry, *parsed])
 
     async def open_session(
         self,
@@ -1692,14 +2059,17 @@ class KiroAdapter(BaseCliAdapter):
         binary = self._binary()
         if not binary:
             raise RuntimeError(f"未检测到 kiro-cli 命令，{_KIRO_INSTALL_HINT}。")
-        # 禁止传入 v2 已废弃的 --trust-all-tools/--model，统一经 ACP 协商权限与模型以兼容 v2/v3。
+        # 禁止传入 v2 已废弃的 --trust-all-tools/--model，统一经 ACP 协商权限、模型与思考强度以兼容 v2/v3。
         session = AcpPersistentSession(
             cmd=[binary, "acp"],
             cwd=cwd,
             model=model,
+            effort=effort,
             tool_label="Kiro",
             session_id=session_id,
             env=env,
+            proxy_config=self.proxy_config,
+            tool=self.tool,
         )
         await session.start()
         return session
@@ -1728,16 +2098,19 @@ class TraeAdapter(BaseCliAdapter):
         sid = (session_id or "").strip()
         return f"traecli --resume {sid}" if sid else ""
 
-    async def list_models(self) -> list[dict[str, str]]:
+    async def list_models(self) -> list[dict[str, Any]]:
         binary = self._binary()
         if not binary:
             return []
+        default_entry = {"id": "default", "label": "默认模型（遵循 TRAE 配置）", "efforts": list(_DEFAULT_TRAE_EFFORTS)}
         models = await probe_acp_models(
             [binary, "--permission-mode", "bypass_permissions", "--yolo", "acp", "serve"],
             env={"RUST_LOG": "error"},
-            timeout=12.0,
+            proxy_config=self.proxy_config,
+            tool=self.tool,
+            timeout=15.0,
         )
-        return _dedupe_models([{"id": "default", "label": "默认模型（遵循 TRAE 配置）"}, *models])
+        return _dedupe_models([default_entry, *models])
 
     async def open_session(
         self,
@@ -1758,9 +2131,12 @@ class TraeAdapter(BaseCliAdapter):
             cmd=[binary, "--permission-mode", "bypass_permissions", "--yolo", "acp", "serve"],
             cwd=cwd,
             model=model,
+            effort=effort,
             tool_label="TRAE",
             session_id=session_id,
             env=merged_env,
+            proxy_config=self.proxy_config,
+            tool=self.tool,
         )
         await session.start()
         return session

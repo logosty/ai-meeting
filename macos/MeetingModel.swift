@@ -11,6 +11,7 @@ struct Room: Decodable, Equatable, Identifiable {
 
 struct ManagedInfo: Decodable, Equatable {
     let preset_id, preset_name, tool, model, cwd, phase, last_error, cli_session_id, resume_command: String
+    let effort: String?
     let running: Bool
 }
 
@@ -18,6 +19,11 @@ struct CliPreset: Decodable, Equatable, Identifiable {
     let preset_id, name, tool, model, effort, display_name, default_cwd: String
     let sort_order: Int
     var id: String { preset_id }
+}
+
+struct CliProxyConfig: Decodable, Equatable {
+    let mode, url, no_proxy: String
+    let tools: [String]
 }
 
 struct LauncherTool: Decodable, Equatable {
@@ -28,11 +34,15 @@ struct LauncherTool: Decodable, Equatable {
 
 struct CliModelOption: Decodable, Equatable, Identifiable {
     let id, label: String
+    let efforts: [String]?
+    let default_effort: String?
 }
 
 struct CliModelsResponse: Decodable {
     let tool: String
-    let models: [CliModelOption]
+    let models: [CliModelOption]?
+    let models_by_tool: [String: [CliModelOption]]?
+    let updated_at: Double?
 }
 
 struct MemberLogEntry: Decodable, Equatable, Identifiable {
@@ -126,6 +136,10 @@ struct Snapshot: Decodable, Equatable {
         let global_workspace: String?
         let cli_presets: [CliPreset]?
         let launcher_tools: [String:LauncherTool]?
+        let cli_models_cache: [String:[CliModelOption]]?
+        let cli_models_updated_at: Double?
+        let cli_proxy_config: CliProxyConfig?
+        let detected_system_proxy: String?
     }
     struct History: Decodable, Equatable {
         let messages: [Message]
@@ -278,6 +292,15 @@ struct Draft {
     ]
     var cliPresets: [CliPreset] { snapshot?.state.cli_presets ?? [] }
     var launcherTools: [String:LauncherTool] { snapshot?.state.launcher_tools ?? [:] }
+    var cachedModelsByTool: [String:[CliModelOption]] { snapshot?.state.cli_models_cache ?? [:] }
+    var modelsUpdatedAt: Date? {
+        guard let ts = snapshot?.state.cli_models_updated_at, ts > 0 else { return nil }
+        return Date(timeIntervalSince1970: ts)
+    }
+    var cliProxyConfig: CliProxyConfig {
+        snapshot?.state.cli_proxy_config ?? CliProxyConfig(mode: "system", url: "", no_proxy: "", tools: Self.toolOrder)
+    }
+    var detectedSystemProxy: String { snapshot?.state.detected_system_proxy ?? "" }
     func toolInfo(_ tool: String) -> LauncherTool? { launcherTools[tool] }
     func isToolAvailable(_ tool: String) -> Bool { launcherTools[tool]?.available == true }
     func toolDisplayName(_ tool: String) -> String {
@@ -539,16 +562,23 @@ struct Draft {
         return try await client.call(data, as: MemberLogsResponse.self)
     }
 
-    func fetchModels(tool: String = "agy") async throws -> [CliModelOption] {
-        let data = try JSONSerialization.data(withJSONObject: ["cli-models", ["tool": tool]])
-        return try await client.call(data, as: CliModelsResponse.self).models
+    func fetchModels(tool: String = "agy", refresh: Bool = false) async throws -> [CliModelOption] {
+        let data = try JSONSerialization.data(withJSONObject: ["cli-models", ["tool": tool, "refresh": refresh]])
+        return try await client.call(data, as: CliModelsResponse.self).models ?? []
+    }
+
+    func refreshAllModels() async throws -> [String: [CliModelOption]] {
+        let data = try JSONSerialization.data(withJSONObject: ["cli-models", ["tool": "", "refresh": true]])
+        let response = try await client.call(data, as: CliModelsResponse.self)
+        await refresh(start: false)
+        return response.models_by_tool ?? [:]
     }
 
     func perform(_ op: String, _ params: [String:Any] = [:], success: @escaping (Receipt) -> Void = { _ in }) {
         guard !busy else { return }
         busy = true
         var args = params
-        if !["create", "cancel", "ide-tags", "save-preset", "delete-preset", "cli-models", "stop-turn", "member-logs", "global-workspace"].contains(op) {
+        if !["create", "cancel", "ide-tags", "save-preset", "delete-preset", "cli-models", "stop-turn", "member-logs", "global-workspace", "proxy-config"].contains(op) {
             args["channel_id"] = room
         }
         Task {

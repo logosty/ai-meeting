@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -13,14 +15,22 @@ from ai_meeting.config import AppConfig
 from ai_meeting.domain.enums import ErrorCode
 from ai_meeting.domain.errors import MeetingError
 from ai_meeting.launcher.adapters import (
+    PROXY_MODES,
     TOOL_DISPLAY_NAMES,
     AgyAdapter,
     BaseCliAdapter,
     CodexAdapter,
     KiroAdapter,
     TraeAdapter,
+    default_proxy_config,
+    detect_system_proxy_url,
+    normalize_proxy_config,
 )
 from ai_meeting.launcher.worker import SeatWorker
+
+MODEL_CACHE_TTL_SECONDS = 5 * 3600
+MODEL_CACHE_SETTING_KEY = "cli_models_cache"
+PROXY_CONFIG_SETTING_KEY = "cli_proxy_config"
 
 
 class LauncherManager:
@@ -36,18 +46,223 @@ class LauncherManager:
             "trae": TraeAdapter(),
         }
         self._workers: dict[str, SeatWorker] = {}
+        self._models_cache: dict[str, list[dict[str, Any]]] = {}
+        self._models_updated_at: float = 0.0
+        self._models_lock = asyncio.Lock()
+        self._models_bg_task: asyncio.Task[None] | None = None
+        self._proxy_config: dict[str, Any] = default_proxy_config()
+        self._load_models_cache()
+        self._load_proxy_config()
+
+    def _apply_proxy_config_to_adapters(self) -> None:
+        for adapter in self.adapters.values():
+            adapter.proxy_config = dict(self._proxy_config)
+
+    def _load_proxy_config(self) -> None:
+        try:
+            with self.chat.db.read() as conn:
+                row = conn.execute(
+                    "SELECT value FROM app_settings WHERE key = ?",
+                    (PROXY_CONFIG_SETTING_KEY,),
+                ).fetchone()
+            if row is not None and row["value"]:
+                self._proxy_config = normalize_proxy_config(json.loads(str(row["value"])))
+        except Exception:
+            self._proxy_config = default_proxy_config()
+        self._apply_proxy_config_to_adapters()
+
+    def get_proxy_config(self) -> dict[str, Any]:
+        """返回当前本机 CLI 代理配置。"""
+        return dict(self._proxy_config)
+
+    def set_proxy_config(
+        self,
+        *,
+        mode: str = "system",
+        url: str = "",
+        no_proxy: str = "",
+        tools: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """校验并持久化本机 CLI 代理配置，立即同步到全部适配器。"""
+        clean_mode = (mode or "system").strip().lower()
+        if clean_mode not in PROXY_MODES:
+            raise MeetingError(
+                ErrorCode.INVALID_PAYLOAD,
+                f"不支持的代理模式：{mode}",
+                http_status=400,
+            )
+        clean_url = (url or "").strip()
+        if clean_mode == "custom" and not clean_url:
+            raise MeetingError(
+                ErrorCode.INVALID_PAYLOAD,
+                "自定义代理模式下必须填写代理地址。",
+                http_status=400,
+            )
+        normalized = normalize_proxy_config(
+            {
+                "mode": clean_mode,
+                "url": clean_url,
+                "no_proxy": no_proxy,
+                "tools": tools if tools is not None else self._proxy_config.get("tools"),
+            }
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        with self.chat.db.write() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings(key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (PROXY_CONFIG_SETTING_KEY, json.dumps(normalized, ensure_ascii=False), now),
+            )
+        self._proxy_config = normalized
+        self._apply_proxy_config_to_adapters()
+        return {"ok": True, "proxy_config": dict(normalized)}
+
+    def _load_models_cache(self) -> None:
+        try:
+            with self.chat.db.read() as conn:
+                row = conn.execute(
+                    "SELECT value FROM app_settings WHERE key = ?",
+                    (MODEL_CACHE_SETTING_KEY,),
+                ).fetchone()
+            if row is None or not row["value"]:
+                return
+            payload = json.loads(str(row["value"]))
+            if not isinstance(payload, dict):
+                return
+            tools = payload.get("tools")
+            if isinstance(tools, dict):
+                self._models_cache = {
+                    str(k): list(v)
+                    for k, v in tools.items()
+                    if isinstance(v, list)
+                }
+            updated_at = payload.get("updated_at")
+            if isinstance(updated_at, (int, float)):
+                self._models_updated_at = float(updated_at)
+        except Exception:
+            pass
+
+    def _save_models_cache(self) -> None:
+        try:
+            payload = json.dumps(
+                {"updated_at": self._models_updated_at, "tools": self._models_cache},
+                ensure_ascii=False,
+            )
+            now = datetime.now(timezone.utc).isoformat()
+            with self.chat.db.write() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO app_settings(key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (MODEL_CACHE_SETTING_KEY, payload, now),
+                )
+        except Exception:
+            pass
+
+    async def refresh_all_models(self) -> dict[str, Any]:
+        """并行刷新全部已安装 CLI 工具的模型列表并持久化缓存。"""
+        async with self._models_lock:
+            targets = [
+                (name, adapter)
+                for name, adapter in self.adapters.items()
+                if adapter.probe().get("available")
+            ]
+
+            async def _fetch(name: str, adapter: BaseCliAdapter) -> tuple[str, list[dict[str, Any]] | None]:
+                try:
+                    return name, await adapter.list_models()
+                except Exception:
+                    return name, None
+
+            results = await asyncio.gather(*(_fetch(name, adapter) for name, adapter in targets)) if targets else []
+            for name, models in results:
+                if models is None:
+                    continue
+                if models or name not in self._models_cache:
+                    self._models_cache[name] = models
+            self._models_updated_at = time.time()
+            self._save_models_cache()
+            return {
+                "ok": True,
+                "tool": "all",
+                "models_by_tool": {k: list(v) for k, v in self._models_cache.items()},
+                "updated_at": self._models_updated_at,
+            }
+
+    async def _models_refresh_loop(self) -> None:
+        try:
+            await self.refresh_all_models()
+            while True:
+                await asyncio.sleep(MODEL_CACHE_TTL_SECONDS)
+                await self.refresh_all_models()
+        except asyncio.CancelledError:
+            pass
+
+    def start_background_tasks(self) -> None:
+        """启动后台静默模型预热及 5 小时定期刷新任务。"""
+        if self._models_bg_task is None or self._models_bg_task.done():
+            self._models_bg_task = asyncio.create_task(
+                self._models_refresh_loop(),
+                name="cli-models-refresh-loop",
+            )
 
     def list_tools(self) -> dict[str, dict[str, Any]]:
         """探测所有已注册 CLI 工具的可用性。"""
         return {name: adapter.probe() for name, adapter in self.adapters.items()}
 
-    async def list_models(self, *, tool: str = "agy") -> dict[str, Any]:
-        """获取指定 CLI 工具的可用模型列表。"""
-        adapter = self.adapters.get((tool or "agy").strip().lower())
+    async def list_models(self, *, tool: str = "", refresh: bool = False) -> dict[str, Any]:
+        """获取模型列表：默认优先命中持久化缓存，refresh=True 时触发实时刷新。"""
+        clean_tool = (tool or "").strip().lower()
+        if not clean_tool or clean_tool == "all":
+            if refresh:
+                return await self.refresh_all_models()
+            return {
+                "ok": True,
+                "tool": "all",
+                "models_by_tool": {k: list(v) for k, v in self._models_cache.items()},
+                "updated_at": self._models_updated_at,
+            }
+
+        adapter = self.adapters.get(clean_tool)
         if adapter is None:
             raise MeetingError(ErrorCode.INVALID_PAYLOAD, f"暂不支持工具类型：{tool}", http_status=400)
-        models = await adapter.list_models()
-        return {"ok": True, "tool": adapter.tool, "models": models}
+
+        cache_fresh = (
+            clean_tool in self._models_cache
+            and self._models_updated_at > 0
+            and (time.time() - self._models_updated_at) < MODEL_CACHE_TTL_SECONDS
+        )
+        if not refresh and cache_fresh:
+            return {
+                "ok": True,
+                "tool": adapter.tool,
+                "models": list(self._models_cache[clean_tool]),
+                "models_by_tool": {k: list(v) for k, v in self._models_cache.items()},
+                "updated_at": self._models_updated_at,
+            }
+
+        async with self._models_lock:
+            models = await adapter.list_models()
+            if models or clean_tool not in self._models_cache:
+                self._models_cache[clean_tool] = models
+            self._models_updated_at = time.time()
+            self._save_models_cache()
+            return {
+                "ok": True,
+                "tool": adapter.tool,
+                "models": list(self._models_cache.get(clean_tool, [])),
+                "models_by_tool": {k: list(v) for k, v in self._models_cache.items()},
+                "updated_at": self._models_updated_at,
+            }
 
     def _resolve_cwd(self, *, channel_id: str, preset: dict[str, Any], explicit_cwd: str = "") -> str:
         channel_ws = ""
@@ -204,6 +419,13 @@ class LauncherManager:
                 self._workers.pop(mid, None)
 
     async def shutdown(self, *, leave_seats: bool = True) -> None:
+        if self._models_bg_task is not None and not self._models_bg_task.done():
+            self._models_bg_task.cancel()
+            try:
+                await self._models_bg_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._models_bg_task = None
         workers = list(self._workers.values())
         self._workers.clear()
         tasks = []
@@ -252,8 +474,12 @@ class LauncherManager:
         }
 
     def enrich_status(self, status: dict[str, Any]) -> dict[str, Any]:
-        """为管理窗口状态视图补充 CLI 工具探测和托管成员运行态。"""
+        """为管理窗口状态视图补充 CLI 工具探测、模型缓存、代理配置和托管成员运行态。"""
         status["launcher_tools"] = self.list_tools()
+        status["cli_models_cache"] = {k: list(v) for k, v in self._models_cache.items()}
+        status["cli_models_updated_at"] = self._models_updated_at
+        status["cli_proxy_config"] = dict(self._proxy_config)
+        status["detected_system_proxy"] = detect_system_proxy_url()
         for member in status.get("online_members", []):
             mid = member.get("member_id")
             if not mid:

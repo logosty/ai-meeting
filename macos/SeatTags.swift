@@ -89,8 +89,9 @@ struct MembersSection: View {
                             Text(person.display_name).font(.system(size:13,weight:.medium)).lineLimit(1)
                                 .help(person.display_name)
                             if let managed = person.managed {
+                                let effortSuffix = (managed.effort ?? "").isEmpty ? "" : " (\(managed.effort!))"
                                 Image(systemName:"terminal").font(.system(size:10)).foregroundColor(ink)
-                                    .help("本机 CLI 托管：\(m.toolDisplayName(managed.tool)) · \(managed.model)")
+                                    .help("本机 CLI 托管：\(m.toolDisplayName(managed.tool)) · \(managed.model)\(effortSuffix)")
                             }
                             Spacer(minLength:0)
                         }

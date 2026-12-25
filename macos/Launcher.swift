@@ -74,10 +74,12 @@ struct PresetsEditor: View {
     @State private var tool = "agy"
     @State private var name = ""
     @State private var model = ""
+    @State private var effort = ""
     @State private var displayName = ""
     @State private var defaultCwd = ""
     @State private var sortOrder = 100
-    @State private var modelsByTool: [String: [CliModelOption]] = [:]
+    @State private var overrideModels: [String: [CliModelOption]] = [:]
+    @State private var refreshedAt: Date?
     @State private var loadingModels = false
     @State private var lastAutoName = ""
     @State private var lastAutoDisplayName = ""
@@ -86,23 +88,111 @@ struct PresetsEditor: View {
         "Neon High", "Carbon High", "Hydrogen", "Codex", "Kiro", "TRAE"
     ]
 
-    private var models: [CliModelOption] { modelsByTool[tool] ?? [] }
+    private var models: [CliModelOption] { overrideModels[tool] ?? m.cachedModelsByTool[tool] ?? [] }
     private var currentToolInfo: LauncherTool? { m.toolInfo(tool) }
     private var currentToolAvailable: Bool { m.isToolAvailable(tool) }
+    private var effectiveUpdatedAt: Date? {
+        if let refreshedAt, let base = m.modelsUpdatedAt {
+            return max(refreshedAt, base)
+        }
+        return refreshedAt ?? m.modelsUpdatedAt
+    }
+
+    private var cacheTimeLabel: String {
+        guard let updated = effectiveUpdatedAt else { return "尚未缓存" }
+        let formatter = DateFormatter()
+        formatter.dateFormat = Calendar.current.isDateInToday(updated) ? "HH:mm" : "MM-dd HH:mm"
+        return "缓存于 \(formatter.string(from: updated))"
+    }
+
+    private var refreshHelp: String {
+        if let updated = effectiveUpdatedAt {
+            let formatted = updated.formatted(date: .omitted, time: .shortened)
+            return "立即全量刷新全部已安装 CLI 模型（启动及每 5 小时后台静默刷新 · 上次刷新 \(formatted)）"
+        }
+        return "立即全量刷新全部已安装 CLI 模型（启动及每 5 小时后台静默刷新）"
+    }
+
+    private static let agyEffortSuffixes = ["low", "medium", "high", "xhigh", "max"]
+
+    private static func splitAgyModelEffort(_ rawModel: String) -> (base: String, effort: String) {
+        let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        for suffix in agyEffortSuffixes {
+            let token = "-\(suffix)"
+            if lower.hasSuffix(token), trimmed.count > token.count {
+                let endIdx = trimmed.index(trimmed.endIndex, offsetBy: -token.count)
+                return (String(trimmed[..<endIdx]), suffix)
+            }
+        }
+        return (trimmed, "")
+    }
+
+    private var availableEfforts: [String] {
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if tool == "trae" && trimmedModel.caseInsensitiveCompare("auto") == .orderedSame {
+            return []
+        }
+        if let matched = models.first(where: { $0.id == trimmedModel }) {
+            return matched.efforts ?? []
+        }
+        switch tool {
+        case "agy":
+            return trimmedModel.lowercased().contains("orchestrator") ? [] : ["low", "medium", "high", "xhigh"]
+        case "kiro": return ["low", "medium", "high", "xhigh", "max"]
+        case "codex": return ["low", "medium", "high", "xhigh"]
+        case "trae": return ["low", "medium", "high", "xhigh"]
+        default: return []
+        }
+    }
+
+    private func effortLabel(_ value: String) -> String {
+        switch value.lowercased() {
+        case "": return "默认"
+        case "minimal": return "Minimal"
+        case "low": return "Low"
+        case "medium": return "Medium"
+        case "high": return "High"
+        case "xhigh": return "XHigh"
+        case "max": return "Max"
+        case "ultra": return "Ultra"
+        case "persistent": return "Persistent"
+        default: return value
+        }
+    }
 
     private var modelPlaceholder: String {
         switch tool {
         case "codex": return "模型 ID（default 或如 gpt-5.4）"
         case "kiro": return "模型 ID（default 遵循 Kiro 配置）"
         case "trae": return "模型 ID（default 遵循 TRAE 配置）"
-        default: return "模型 ID（如 gemini-4-neon-high）"
+        default: return "模型 ID（如 gemini-4-neon）"
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("CLI 模型预设").font(.system(size: 19, weight: .semibold))
+                HStack(alignment: .center) {
+                    Text("CLI 模型预设").font(.system(size: 19, weight: .semibold))
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Text(cacheTimeLabel)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .monospacedDigit()
+                        Button {
+                            refreshAllModels()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.clockwise").font(.system(size: 11))
+                                Text(loadingModels ? "刷新中…" : "全量刷新").font(.caption)
+                            }
+                        }
+                        .disabled(loadingModels || !m.anyToolAvailable)
+                        .help(refreshHelp)
+                    }
+                }
                 HStack(spacing: 12) {
                     ForEach(Meeting.toolOrder, id: \.self) { key in
                         let info = m.toolInfo(key)
@@ -152,11 +242,7 @@ struct PresetsEditor: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 TextField("预设名称（如 Neon High / Codex）", text: $name).textFieldStyle(.roundedBorder)
-                HStack(spacing: 8) {
-                    TextField(modelPlaceholder, text: $model).textFieldStyle(.roundedBorder)
-                    Button(loadingModels ? "读取中…" : "刷新模型") { refreshModels() }
-                        .disabled(loadingModels || (tool != "codex" && !currentToolAvailable))
-                }
+                TextField(modelPlaceholder, text: $model).textFieldStyle(.roundedBorder)
                 if !models.isEmpty {
                     ScrollView(.vertical) {
                         LazyVGrid(
@@ -190,6 +276,32 @@ struct PresetsEditor: View {
                     .frame(maxHeight: 160)
                     .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
                 }
+                if !availableEfforts.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("思考强度").font(.caption).foregroundColor(.secondary).fixedSize()
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 5) {
+                                ForEach([""] + availableEfforts, id: \.self) { level in
+                                    let active = effort == level
+                                    Button {
+                                        effort = level
+                                    } label: {
+                                        Text(effortLabel(level))
+                                            .font(.caption)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                            .foregroundColor(active ? ink : .primary)
+                                            .background(
+                                                (active ? ink : Color.primary).opacity(active ? 0.14 : 0.055),
+                                                in: RoundedRectangle(cornerRadius: 6)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
                 TextField("入席显示名（可选，如 \(m.toolDisplayName(tool))）", text: $displayName).textFieldStyle(.roundedBorder)
                 HStack(spacing: 8) {
                     TextField("默认工作区目录（可选）", text: $defaultCwd).textFieldStyle(.roundedBorder)
@@ -214,7 +326,6 @@ struct PresetsEditor: View {
         }
         .onAppear {
             if let first = m.cliPresets.first { load(first) }
-            if (tool == "codex" || currentToolAvailable) && models.isEmpty && !loadingModels { refreshModels() }
         }
     }
 
@@ -255,7 +366,14 @@ struct PresetsEditor: View {
         selectedId = preset.preset_id
         tool = preset.tool
         name = preset.name
-        model = preset.model
+        if preset.tool == "agy" && preset.effort.isEmpty {
+            let split = Self.splitAgyModelEffort(preset.model)
+            model = split.base
+            effort = split.effort
+        } else {
+            model = preset.model
+            effort = preset.effort
+        }
         displayName = preset.display_name
         defaultCwd = preset.default_cwd
         sortOrder = preset.sort_order
@@ -268,6 +386,7 @@ struct PresetsEditor: View {
         selectedId = ""
         name = ""
         model = tool == "agy" ? "" : "default"
+        effort = ""
         displayName = ""
         defaultCwd = ""
         sortOrder = 100
@@ -279,9 +398,6 @@ struct PresetsEditor: View {
     private func handleToolChanged(_ newTool: String) {
         if selectedId.isEmpty && model.trimmingCharacters(in: .whitespaces).isEmpty && newTool != "agy" {
             model = "default"
-        }
-        if (newTool == "codex" || m.isToolAvailable(newTool)) && (modelsByTool[newTool]?.isEmpty ?? true) && !loadingModels {
-            refreshModels(for: newTool)
         }
     }
 
@@ -322,6 +438,13 @@ struct PresetsEditor: View {
             || matchesCurrentModelSlug
 
         model = item.id
+        if let supported = item.efforts, !supported.isEmpty {
+            if !effort.isEmpty && !supported.contains(effort) {
+                effort = ""
+            }
+        } else if !effort.isEmpty {
+            effort = ""
+        }
         if shouldRename {
             name = suggestedName
             lastAutoName = suggestedName
@@ -340,6 +463,7 @@ struct PresetsEditor: View {
             "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
             "tool": tool,
             "model": model.trimmingCharacters(in: .whitespacesAndNewlines),
+            "effort": effort.trimmingCharacters(in: .whitespacesAndNewlines),
             "display_name": displayName.trimmingCharacters(in: .whitespacesAndNewlines),
             "default_cwd": defaultCwd.trimmingCharacters(in: .whitespacesAndNewlines),
             "sort_order": sortOrder,
@@ -359,15 +483,17 @@ struct PresetsEditor: View {
         }
     }
 
-    private func refreshModels(for targetTool: String? = nil) {
-        let requestedTool = targetTool ?? tool
+    private func refreshAllModels() {
         loadingModels = true
         Task {
             do {
-                let fetched = try await m.fetchModels(tool: requestedTool)
-                modelsByTool[requestedTool] = fetched
-                if fetched.isEmpty {
-                    m.toast("未获取到模型列表，请确认 \(m.toolDisplayName(requestedTool)) 安装与登录状态")
+                let fetched = try await m.refreshAllModels()
+                overrideModels = fetched
+                refreshedAt = Date()
+                if fetched.values.allSatisfy({ $0.isEmpty }) {
+                    m.toast("未获取到模型列表，请确认各 CLI 登录状态")
+                } else {
+                    m.toast("已全量刷新模型列表")
                 }
             } catch {
                 m.error = error.localizedDescription

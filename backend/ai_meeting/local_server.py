@@ -15,7 +15,7 @@ from ai_meeting.launcher import LauncherManager
 from ai_meeting.storage.database import Database
 
 
-SERVER_VERSION = "3.6"
+SERVER_VERSION = "3.9"
 
 
 async def serve() -> None:
@@ -27,6 +27,7 @@ async def serve() -> None:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     chat = ChatRoomService(db=Database(cfg.db_path), config=cfg)
     launcher = LauncherManager(chat=chat, config=cfg)
+    launcher.start_background_tasks()
     async def update_channel_workspace(channel_id: str, workspace_path: str = ""):
         res = chat.set_channel_workspace(channel_id=channel_id, workspace_path=workspace_path)
         res["reloaded"] = await launcher.sync_channel_workspace(channel_id)
@@ -61,6 +62,7 @@ async def serve() -> None:
         "spawn": launcher.spawn_seat,
         "stop-turn": launcher.stop_turn,
         "member-logs": launcher.read_logs,
+        "proxy-config": launcher.set_proxy_config,
     }
     stop = asyncio.Event()
     explicit_stop = False
