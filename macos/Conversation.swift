@@ -88,6 +88,7 @@ struct Timeline: View {
 
     @EnvironmentObject var m: Meeting
     @State private var follow = true
+    @State private var lockBottom = false
     @State private var pendingScroll = false
     var visible: [Message] {
         m.search.isEmpty ? m.messages : m.messages.filter {
@@ -123,22 +124,60 @@ struct Timeline: View {
                         }
                         .coordinateSpace(name: "timeline")
                         .onPreferenceChange(BottomAnchorKey.self) { bottomY in
-                            // 按实际视口判断底部是否可见，仅在可见性变化时更新状态
+                            // 按实际视口判断底部是否可见（增加容差避免长消息布局微抖误判）
                             guard !pendingScroll else { return }
-                            let visible = bottomY <= viewport.size.height
+                            let visible = bottomY <= viewport.size.height + 24
                             if visible != follow { follow = visible }
                         }
                         .onAppear { scrollToBottom(proxy) }
                         .onChange(of:m.messages.last?.seq) { _ in
-                            guard follow || m.messages.last?.mine == true else { return }
+                            guard lockBottom || follow || m.messages.last?.mine == true else { return }
+                            scrollToBottom(proxy)
+                        }
+                        .onChange(of:m.messages.count) { _ in
+                            guard lockBottom else { return }
                             scrollToBottom(proxy)
                         }
                         .overlay(alignment:.bottomTrailing) {
-                            if !follow {
-                                Button { scrollToBottom(proxy) } label: {
-                                    Image(systemName:"arrow.down").frame(width:30,height:30).background(.regularMaterial, in:Circle())
-                                }.buttonStyle(.plain).padding(10).help("回到最新消息")
+                            HStack(spacing: 6) {
+                                Button {
+                                    lockBottom.toggle()
+                                    if lockBottom { scrollToBottom(proxy) }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "arrow.down.to.line")
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Text("保持最新")
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 28)
+                                    .foregroundColor(lockBottom ? .white : .secondary)
+                                    .background {
+                                        if lockBottom {
+                                            Capsule().fill(ink)
+                                        } else {
+                                            Capsule().fill(.regularMaterial)
+                                        }
+                                    }
+                                    .overlay(
+                                        Capsule().stroke(lockBottom ? ink.opacity(0.2) : Color.primary.opacity(0.12), lineWidth: 0.5)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .help(lockBottom ? "已开启自动滚动到最新消息（点击关闭）" : "开启后收到新消息自动滚到最新位置")
+                                if !lockBottom && !follow {
+                                    Button { scrollToBottom(proxy) } label: {
+                                        Image(systemName:"arrow.down")
+                                            .frame(width:28,height:28)
+                                            .background(.regularMaterial, in:Circle())
+                                            .overlay(Circle().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("回到最新消息")
+                                }
                             }
+                            .padding(10)
                         }
                     }
                 }

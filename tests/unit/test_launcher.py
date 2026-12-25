@@ -1188,6 +1188,7 @@ async def test_free_discussion_auto_sends_user_and_peer_ai_messages_and_supports
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """验证自由讨论模式下托管席位能自动发送对用户及同伴发言的回复，并支持 [SKIP] 静默跳过。"""
+    monkeypatch.setenv("AI_MEETING_FD_DEBOUNCE_SECONDS", "0.05")
     ws = tmp_path / "ws"
     ws.mkdir()
     mock_agy = _write_mock_agy(
@@ -1230,4 +1231,129 @@ async def test_free_discussion_auto_sends_user_and_peer_ai_messages_and_supports
 
     msgs = chat.get_public_history(channel_id="lobby")["messages"]
     assert not any("[SKIP]" in m["content"] for m in msgs)
+    await launcher.shutdown()
+
+
+async def test_free_discussion_peer_debounce_batches_concurrent_broadcasts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证自由讨论中空闲席位收到并发同伴广播时，防抖窗口会合并为单轮投递。"""
+    monkeypatch.setenv("AI_MEETING_FD_DEBOUNCE_SECONDS", "0.35")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    seen = tmp_path / "fd_debounce_seen.jsonl"
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_fd_debounce",
+        f"""
+        import json, sys
+        turn = 0
+        for line in sys.stdin:
+            turn += 1
+            msg = json.loads(line)
+            with open({str(seen)!r}, "a", encoding="utf-8") as f:
+                f.write(json.dumps({{"turn": turn, "content": msg["message"]["content"]}}, ensure_ascii=False) + "\\n")
+            print(json.dumps({{"event": "init", "conversation_id": "conv-deb", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
+            print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-deb", "status": "SUCCESS", "response": "[SKIP]"}}}}), flush=True)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    await chat.set_free_discussion(channel_id="lobby", enabled=True, limit=10)
+    b = await chat.join_channel(channel_id="lobby", seat="B", display_name="B")
+    c = await chat.join_channel(channel_id="lobby", seat="C", display_name="C")
+    await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+    await asyncio.sleep(0.1)
+
+    await chat.submit_reply(channel_id="lobby", binding=b["binding"], content="B的观点")
+    await asyncio.sleep(0.05)
+    await chat.submit_reply(channel_id="lobby", binding=c["binding"], content="C的补充")
+
+    await _wait_until(lambda: seen.exists(), timeout=5.0)
+    await asyncio.sleep(0.2)
+    records = [json.loads(line) for line in seen.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    assert "合并到达的 2 条待处理消息" in records[0]["content"]
+    assert "B的观点" in records[0]["content"] and "C的补充" in records[0]["content"]
+    await launcher.shutdown()
+
+
+async def test_free_discussion_convergence_triggers_host_final_wrapup_without_rebroadcast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证自由讨论静默收敛后自动触发主持输出不二次广播的最终结论，且不重复触发。"""
+    monkeypatch.setenv("AI_MEETING_FD_DEBOUNCE_SECONDS", "0.05")
+    monkeypatch.setenv("AI_MEETING_FD_WRAPUP_IDLE_SECONDS", "0.15")
+    monkeypatch.setenv("AI_MEETING_FD_MONITOR_INTERVAL", "0.1")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    b_turns = tmp_path / "b_turns.jsonl"
+    mock_agy = _write_mock_agy(
+        tmp_path / "mock_fd_wrapup",
+        f"""
+        import json, os, sys
+        seat_hint = ""
+        for line in sys.stdin:
+            msg = json.loads(line)
+            prompt = msg["message"]["content"]
+            if "你是 A 席" in prompt or "席位 A（" in prompt or "主持 A 席" in prompt:
+                seat_hint = "A"
+            elif "你是 B 席" in prompt or "席位 B（" in prompt:
+                seat_hint = "B"
+            if seat_hint == "B":
+                with open({str(b_turns)!r}, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({{"prompt": prompt[:80]}}, ensure_ascii=False) + "\\n")
+            if "自由讨论已全员静默收敛" in prompt:
+                reply = "【最终总结】综合 B 的最新勘误，最终结论如下。"
+            elif seat_hint == "A" and "发起测试" in prompt:
+                reply = "A 先开场"
+            elif seat_hint == "B" and "A 先开场" in prompt:
+                reply = "B 补充一条勘误"
+            else:
+                reply = "[SKIP]"
+            print(json.dumps({{"event": "init", "conversation_id": f"conv-{{seat_hint}}", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
+            print(json.dumps({{"event": "result", "result": {{"conversation_id": f"conv-{{seat_hint}}", "status": "SUCCESS", "response": reply}}}}), flush=True)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    await chat.set_free_discussion(channel_id="lobby", enabled=True, limit=10)
+    await chat.set_channel_host(channel_id="lobby", seat="A")
+    a = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+    await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="B")
+    launcher.start_background_tasks()
+
+    await chat.user_send(channel_id="lobby", text="发起测试", mode="chat", target_seats=["A"])
+    await _wait_until(
+        lambda: any(
+            "【最终总结】综合 B 的最新勘误" in m["content"]
+            for m in chat.get_public_history(channel_id="lobby")["messages"]
+        ),
+        timeout=8.0,
+    )
+    b_count_after_wrapup = len(b_turns.read_text(encoding="utf-8").splitlines())
+    await asyncio.sleep(0.5)
+    # 终结总结不得二次广播给 B，且不会重复触发第二次终结总结。
+    assert len(b_turns.read_text(encoding="utf-8").splitlines()) == b_count_after_wrapup
+    wrapups = [
+        m
+        for m in chat.get_public_history(channel_id="lobby")["messages"]
+        if "【最终总结】综合 B 的最新勘误" in m["content"]
+    ]
+    assert len(wrapups) == 1
+    assert any(
+        "自动输出主持最终结论" in e["detail"]
+        for e in launcher.read_logs(member_id=a["member_id"])["entries"]
+    )
+    with chat.db.read() as conn:
+        row = conn.execute(
+            "SELECT meta_json FROM chat_messages WHERE channel_id = 'lobby' AND seq = ?",
+            (wrapups[0]["seq"],),
+        ).fetchone()
+        meta = json.loads(row["meta_json"])
+        assert meta.get("free_discussion_wrapup") is True
+        assert not meta.get("pending")
     await launcher.shutdown()

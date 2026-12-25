@@ -6,6 +6,8 @@ import asyncio
 import fcntl
 import hashlib
 import json
+import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,14 @@ from ai_meeting.launcher.adapters import BaseCliAdapter, BasePersistentSession
 
 _KEEPALIVE_INTERVAL_SECONDS = 15.0
 _WAIT_SLICE_SECONDS = 25
+
+
+def _peer_debounce_seconds() -> float:
+    raw = (os.getenv("AI_MEETING_FD_DEBOUNCE_SECONDS") or "2.5").strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 2.5
 
 
 def _now_iso() -> str:
@@ -64,6 +74,8 @@ class SeatWorker:
 
         self.cli_session_id: str = ""
         self.running: bool = False
+        self.debouncing: bool = False
+        self.last_turn_finished_at: float = 0.0
         self.phase: str = ""
         self.last_error: str = ""
         self.stopped: bool = False
@@ -73,6 +85,7 @@ class SeatWorker:
         self._first_turn_sent: bool = False
         self._pending_cwd_reload: bool = False
         self._warmup_task: asyncio.Task[None] | None = None
+        self._turn_lock = asyncio.Lock()
 
     def start(self) -> asyncio.Task[None]:
         self._write_session({"binding": self.binding, "seat": self.seat, "tasks": {}})
@@ -265,6 +278,96 @@ class SeatWorker:
     def _is_skip_reply(text: str) -> bool:
         return (text or "").strip().upper() in {"[SKIP]", "SKIP", "[静默]"}
 
+    @staticmethod
+    def _should_debounce_peer_broadcast(event: dict[str, Any]) -> bool:
+        """仅对自由讨论中无显式 @ 的同伴 AI 广播做防抖合并，不影响用户消息与定向提醒。"""
+        if not event.get("free_discussion") or event.get("dissolve") or event.get("host_change"):
+            return False
+        sender = str(event.get("from") or "").strip()
+        if sender.upper() in {"USER", "SYSTEM"} or sender in {"我", "系统"}:
+            return False
+        if event.get("target_seats"):
+            return False
+        return True
+
+    async def run_wrapup_turn(self, *, latest_seq: int) -> bool:
+        """在自由讨论收敛静默后，由主持人单独补发一次不二次广播的最终结论。"""
+        if self.stopped or self.running or self.debouncing or self._turn_lock.locked():
+            return False
+        async with self._turn_lock:
+            if self.stopped or self.running:
+                return False
+            st = self.chat.get_free_discussion_convergence_state(
+                channel_id=self.channel_id,
+                managed_seats=[self.seat],
+            )
+            if not st.get("eligible") or int(st.get("latest_seq") or 0) != latest_seq:
+                return False
+            roster = self._online_roster_line()
+            roster_line = f"\n当前在线席位：{roster}" if roster else ""
+            prompt = (
+                f"频道 {self.channel_id} 自由讨论已全员静默收敛（你是主持 {self.seat} 席）：{roster_line}\n"
+                "请结合本轮全部讨论以及你上一条发言之后的最新勘误/补充，直接输出一份面向用户的最终汇总结论（不要调用 am send 或 am reply）。\n"
+                "注意：本次总结不会再次广播给其他 AI；若你此前已完整准确地输出过终版结论且后续没有任何新修订，请仅输出 [SKIP]。"
+            )
+            self._cancel_event = asyncio.Event()
+            keepalive_stop = asyncio.Event()
+            keepalive_task = asyncio.create_task(self._keepalive_loop(keepalive_stop))
+            self.running = True
+            self.last_error = ""
+            self.phase = "整理最终结论…"
+            turn = None
+            try:
+                if self._warmup_task is not None and not self._warmup_task.done():
+                    await self._warmup_task
+                cli_session = await self._ensure_cli_session()
+                turn = await cli_session.send_turn(
+                    prompt=prompt,
+                    on_event=self._on_adapter_event,
+                    cancel_event=self._cancel_event,
+                )
+                self._first_turn_sent = True
+            except Exception as exc:
+                self.last_error = str(exc)
+                self._append_log("error", f"自动收口总结失败：{exc}")
+                return False
+            finally:
+                keepalive_stop.set()
+                keepalive_task.cancel()
+                try:
+                    await keepalive_task
+                except asyncio.CancelledError:
+                    pass
+                self.running = False
+                self.phase = ""
+                self._cancel_event = None
+                self.last_turn_finished_at = time.monotonic()
+
+            if turn is None or turn.cancelled:
+                return False
+            if turn.conversation_id:
+                self.cli_session_id = turn.conversation_id
+            if turn.error:
+                self.last_error = turn.error
+                self._append_log("error", turn.error)
+            text = turn.response.strip()
+            if not text or self._is_skip_reply(text):
+                self._append_log("worker", "自由讨论收敛，主持人确认无需重复总结")
+                return False
+            try:
+                await self.chat.submit_reply(
+                    channel_id=self.channel_id,
+                    binding=self.binding,
+                    content=text,
+                    suppress_broadcast=True,
+                )
+                self._append_log("reply", "自由讨论收敛，已自动输出主持最终结论")
+                return True
+            except MeetingError as exc:
+                self.last_error = exc.message
+                self._append_log("error", f"自动发布最终结论失败：{exc.message}")
+                return False
+
     async def _keepalive_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             try:
@@ -356,6 +459,13 @@ class SeatWorker:
                         self._append_log("worker", f"已静默确认主持人变更通知（当前主持：{host_seat}）")
                         ack_seq = event["seq"]
                         continue
+                    debounce_s = _peer_debounce_seconds()
+                    if pending_task_retry is None and debounce_s > 0 and self._should_debounce_peer_broadcast(event):
+                        self.debouncing = True
+                        try:
+                            await asyncio.sleep(debounce_s)
+                        finally:
+                            self.debouncing = False
                     extra_events = self.chat.drain_ready_messages(
                         channel_id=self.channel_id,
                         binding=self.binding,
@@ -405,15 +515,16 @@ class SeatWorker:
                 self.last_error = ""
                 self.phase = "思考与回复中…"
                 try:
-                    if self._warmup_task is not None and not self._warmup_task.done():
-                        await self._warmup_task
-                    cli_session = await self._ensure_cli_session()
-                    turn = await cli_session.send_turn(
-                        prompt=prompt,
-                        on_event=self._on_adapter_event,
-                        cancel_event=self._cancel_event,
-                    )
-                    self._first_turn_sent = True
+                    async with self._turn_lock:
+                        if self._warmup_task is not None and not self._warmup_task.done():
+                            await self._warmup_task
+                        cli_session = await self._ensure_cli_session()
+                        turn = await cli_session.send_turn(
+                            prompt=prompt,
+                            on_event=self._on_adapter_event,
+                            cancel_event=self._cancel_event,
+                        )
+                        self._first_turn_sent = True
                 finally:
                     keepalive_stop.set()
                     keepalive_task.cancel()
@@ -424,6 +535,7 @@ class SeatWorker:
                     self.running = False
                     self.phase = ""
                     self._cancel_event = None
+                    self.last_turn_finished_at = time.monotonic()
                     if self._pending_cwd_reload:
                         self._pending_cwd_reload = False
                         old = self._cli_session

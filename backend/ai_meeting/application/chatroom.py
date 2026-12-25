@@ -1667,6 +1667,7 @@ class ChatRoomService:
         msg_type: str = "OPINION",
         conclusion: bool = False,
         ack_seq: int | None = None,
+        suppress_broadcast: bool = False,
     ) -> dict[str, Any]:
         """在常驻聊天室或指定子任务线程提交回复，自动推进线程阶段并在结束后让全员回到待命。"""
         text = (content or "").strip()
@@ -1698,7 +1699,14 @@ class ChatRoomService:
                 chat_meta: dict[str, Any] = {}
                 need_limit_notice = False
                 fd_enabled, fd_limit = self._get_free_discussion_config(conn, channel_id)
-                if fd_enabled:
+                if fd_enabled and suppress_broadcast:
+                    chat_meta = {"free_discussion_wrapup": True}
+                    chat_extra = {
+                        "free_discussion": True,
+                        "broadcasted": False,
+                        "wrapup": True,
+                    }
+                elif fd_enabled:
                     other_seats = [s for s in self._online_members(conn, channel_id) if s != seat]
                     last_user_seq, fd_used = self._free_discussion_round_stats(conn, channel_id)
                     if other_seats:
@@ -3218,6 +3226,87 @@ class ChatRoomService:
                 (channel_id, seat),
             ).fetchone()
         return int(msg_row["max_seq"]), int(del_row["cnt"])
+
+    def get_free_discussion_convergence_state(
+        self,
+        *,
+        channel_id: str,
+        managed_seats: list[str],
+    ) -> dict[str, Any]:
+        """判断当前频道自由讨论是否已全员收敛、需要触发主持人终结收口。"""
+        with self.db.read() as conn:
+            ch = conn.execute(
+                "SELECT free_discussion, host_seat, cleared_before_seq FROM chat_channels WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+            if ch is None or not bool(ch["free_discussion"]):
+                return {"eligible": False}
+            host_seat = (ch["host_seat"] or "").strip().upper()
+            if not host_seat:
+                return {"eligible": False}
+            active_th = conn.execute(
+                "SELECT 1 FROM chat_threads WHERE channel_id = ? AND status = 'ACTIVE' LIMIT 1",
+                (channel_id,),
+            ).fetchone()
+            if active_th is not None:
+                return {"eligible": False}
+            last_user_seq, fd_used = self._free_discussion_round_stats(conn, channel_id)
+            if fd_used < 2:
+                return {"eligible": False}
+            latest = conn.execute(
+                """SELECT seq, sender_type, sender_seat, meta_json, created_at
+                   FROM chat_messages
+                   WHERE channel_id = ? AND thread_id IS NULL AND msg_type = 'CHAT' AND visibility = 'PUBLIC'
+                   ORDER BY seq DESC LIMIT 1""",
+                (channel_id,),
+            ).fetchone()
+            if latest is None:
+                return {"eligible": False}
+            latest_seq = int(latest["seq"])
+            if latest_seq <= last_user_seq:
+                return {"eligible": False}
+            try:
+                latest_meta = json.loads(latest["meta_json"] or "{}")
+                if not isinstance(latest_meta, dict):
+                    latest_meta = {}
+            except (json.JSONDecodeError, TypeError):
+                latest_meta = {}
+            if latest_meta.get("free_discussion_wrapup"):
+                return {"eligible": False}
+            latest_seat = (latest["sender_seat"] or "").strip().upper()
+            if latest["sender_type"] == "AI" and latest_seat == host_seat:
+                return {"eligible": False}
+            cleared_before = int(ch["cleared_before_seq"] or 0)
+            if managed_seats:
+                seat_set = {s.strip().upper() for s in managed_seats if s and s.strip()}
+                pending_rows = conn.execute(
+                    """SELECT meta_json
+                       FROM chat_messages
+                       WHERE channel_id = ? AND seq > ? AND visibility = 'PUBLIC'
+                         AND NOT (
+                             msg_type = 'CHAT' AND thread_id IS NULL AND seq <= ?
+                             AND COALESCE(json_extract(meta_json, '$.dissolve'), 0) != 1
+                         )""",
+                    (channel_id, cleared_before, cleared_before),
+                ).fetchall()
+                for row in pending_rows:
+                    try:
+                        meta = json.loads(row["meta_json"] or "{}")
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    if not isinstance(meta, dict):
+                        continue
+                    pending_list = meta.get("pending") or []
+                    if any(str(s).strip().upper() in seat_set for s in pending_list):
+                        return {"eligible": False}
+            return {
+                "eligible": True,
+                "host_seat": host_seat,
+                "last_user_seq": last_user_seq,
+                "latest_seq": latest_seq,
+                "latest_created_at": str(latest["created_at"] or ""),
+                "fd_used": fd_used,
+            }
 
     def drain_ready_messages(
         self,

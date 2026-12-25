@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import secrets
 import time
 from datetime import datetime, timezone
@@ -33,6 +34,22 @@ MODEL_CACHE_SETTING_KEY = "cli_models_cache"
 PROXY_CONFIG_SETTING_KEY = "cli_proxy_config"
 
 
+def _fd_wrapup_idle_seconds() -> float:
+    raw = (os.getenv("AI_MEETING_FD_WRAPUP_IDLE_SECONDS") or "8.0").strip()
+    try:
+        return max(0.05, float(raw))
+    except ValueError:
+        return 8.0
+
+
+def _fd_monitor_interval() -> float:
+    raw = (os.getenv("AI_MEETING_FD_MONITOR_INTERVAL") or "1.0").strip()
+    try:
+        return max(0.05, float(raw))
+    except ValueError:
+        return 1.0
+
+
 class LauncherManager:
     """管理所有通过 App 唤起的托管 CLI 席位。"""
 
@@ -50,6 +67,9 @@ class LauncherManager:
         self._models_updated_at: float = 0.0
         self._models_lock = asyncio.Lock()
         self._models_bg_task: asyncio.Task[None] | None = None
+        self._fd_monitor_task: asyncio.Task[None] | None = None
+        self._wrapup_triggered_after_seq: dict[str, int] = {}
+        self._wrapup_tasks: set[asyncio.Task[bool]] = set()
         self._proxy_config: dict[str, Any] = default_proxy_config()
         self._load_models_cache()
         self._load_proxy_config()
@@ -207,12 +227,79 @@ class LauncherManager:
         except asyncio.CancelledError:
             pass
 
+    async def check_free_discussion_convergence(self) -> int:
+        """检查各频道自由讨论是否静默收敛，必要时触发主持人补发终结结论。"""
+        by_channel: dict[str, list[SeatWorker]] = {}
+        for worker in list(self._workers.values()):
+            if worker.stopped:
+                continue
+            by_channel.setdefault(worker.channel_id, []).append(worker)
+        if not by_channel:
+            return 0
+        idle_threshold = _fd_wrapup_idle_seconds()
+        now_utc = datetime.now(timezone.utc)
+        now_mono = time.monotonic()
+        triggered = 0
+        for channel_id, workers in by_channel.items():
+            if any(w.running or w.debouncing or w._turn_lock.locked() for w in workers):
+                continue
+            managed_seats = [w.seat for w in workers]
+            state = self.chat.get_free_discussion_convergence_state(
+                channel_id=channel_id,
+                managed_seats=managed_seats,
+            )
+            if not state.get("eligible"):
+                continue
+            latest_seq = int(state["latest_seq"])
+            if latest_seq <= self._wrapup_triggered_after_seq.get(channel_id, 0):
+                continue
+            host_seat = str(state["host_seat"])
+            host_worker = next((w for w in workers if w.seat.upper() == host_seat.upper()), None)
+            if host_worker is None:
+                continue
+            latest_ts_raw = str(state.get("latest_created_at") or "")
+            if latest_ts_raw:
+                try:
+                    latest_dt = datetime.fromisoformat(latest_ts_raw.replace("Z", "+00:00"))
+                    if (now_utc - latest_dt).total_seconds() < idle_threshold:
+                        continue
+                except ValueError:
+                    pass
+            last_done = max((w.last_turn_finished_at for w in workers), default=0.0)
+            if last_done > 0 and (now_mono - last_done) < idle_threshold:
+                continue
+            self._wrapup_triggered_after_seq[channel_id] = latest_seq
+            task = asyncio.create_task(
+                host_worker.run_wrapup_turn(latest_seq=latest_seq),
+                name=f"fd-wrapup-{channel_id}-{latest_seq}",
+            )
+            self._wrapup_tasks.add(task)
+            task.add_done_callback(self._wrapup_tasks.discard)
+            triggered += 1
+        return triggered
+
+    async def _fd_monitor_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(_fd_monitor_interval())
+                try:
+                    await self.check_free_discussion_convergence()
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            pass
+
     def start_background_tasks(self) -> None:
-        """启动后台静默模型预热及 5 小时定期刷新任务。"""
+        """启动后台静默模型预热、5 小时定期刷新与自由讨论收敛监听任务。"""
         if self._models_bg_task is None or self._models_bg_task.done():
             self._models_bg_task = asyncio.create_task(
                 self._models_refresh_loop(),
                 name="cli-models-refresh-loop",
+            )
+        if self._fd_monitor_task is None or self._fd_monitor_task.done():
+            self._fd_monitor_task = asyncio.create_task(
+                self._fd_monitor_loop(),
+                name="fd-convergence-monitor",
             )
 
     def list_tools(self) -> dict[str, dict[str, Any]]:
@@ -426,6 +513,19 @@ class LauncherManager:
             except (asyncio.CancelledError, Exception):
                 pass
             self._models_bg_task = None
+        if self._fd_monitor_task is not None and not self._fd_monitor_task.done():
+            self._fd_monitor_task.cancel()
+            try:
+                await self._fd_monitor_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._fd_monitor_task = None
+        for wtask in list(self._wrapup_tasks):
+            if not wtask.done():
+                wtask.cancel()
+        if self._wrapup_tasks:
+            await asyncio.gather(*list(self._wrapup_tasks), return_exceptions=True)
+            self._wrapup_tasks.clear()
         workers = list(self._workers.values())
         self._workers.clear()
         tasks = []
