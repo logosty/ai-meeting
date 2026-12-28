@@ -87,6 +87,7 @@ class SeatWorker:
         self._task: asyncio.Task[None] | None = None
         self._cli_session: BasePersistentSession | None = None
         self._first_turn_sent: bool = False
+        self._last_sent_roster: str = ""
         self._pending_cwd_reload: bool = False
         self._warmup_task: asyncio.Task[None] | None = None
         self._turn_lock = asyncio.Lock()
@@ -221,6 +222,7 @@ class SeatWorker:
         self.cwd = new_cwd
         self.cli_session_id = ""
         self._first_turn_sent = False
+        self._last_sent_roster = ""
         self._append_log("worker", f"工作区已切换至 {new_cwd}，正在重建 CLI 会话")
         if self.running:
             self._pending_cwd_reload = True
@@ -284,6 +286,94 @@ class SeatWorker:
             parts.append(item)
         return "; ".join(parts)
 
+    def _roster_line(self, *, force: bool = False) -> str:
+        """生成在线席位提示行；仅首轮或席位/主持人变动时输出，避免每轮重复占用上下文。"""
+        roster = self._online_roster_line()
+        if not roster:
+            return ""
+        if not force and roster == self._last_sent_roster:
+            return ""
+        self._last_sent_roster = roster
+        return f"\n当前在线席位：{roster}"
+
+    @staticmethod
+    def _format_message_event(event: dict[str, Any]) -> str:
+        """将 MESSAGE 事件格式化为紧凑纯文本，去掉协议冗余字段并保留关键业务元信息。"""
+        seq = event.get("seq")
+        sender = str(event.get("from") or "").strip() or "UNKNOWN"
+        base_parts: list[str] = []
+        if seq is not None and str(seq) != "":
+            base_parts.append(f"#{seq}")
+        base_parts.append(sender)
+        targets = [str(t).strip() for t in (event.get("target_seats") or []) if str(t).strip()]
+        head = " ".join(base_parts)
+        if targets:
+            head += " -> " + ",".join(f"@{t}" for t in targets)
+
+        extras: list[str] = []
+        msg_type = str(event.get("type") or "").strip()
+        if msg_type and msg_type != "CHAT":
+            extras.append(msg_type)
+        thread_id = str(event.get("thread_id") or "").strip()
+        if thread_id:
+            extras.append(f"thread={thread_id}")
+        if event.get("redelivered"):
+            extras.append("重投")
+        if event.get("dissolve") or event.get("must_leave"):
+            extras.append("结束下线")
+        if extras:
+            head = " | ".join([head, *extras])
+
+        content = str(event.get("content") or "")
+        hint = str(event.get("hint") or "").strip()
+        text = f"[{head}]\n{content}"
+        if hint:
+            text += f"\n（提示：{hint}）"
+        return text
+
+    @staticmethod
+    def _format_task_event(event: dict[str, Any]) -> str:
+        """将 TASK 事件格式化为紧凑纯文本，保留任务元数据、指令正文和上下文。"""
+        meta_parts: list[str] = []
+        for label, key in (
+            ("task_id", "task_id"),
+            ("thread", "thread_id"),
+            ("kind", "kind"),
+            ("phase", "phase"),
+            ("host", "host_seat"),
+            ("reply_type", "reply_type"),
+        ):
+            val = str(event.get(key) or "").strip()
+            if val:
+                meta_parts.append(f"{label}={val}")
+        if event.get("redelivered"):
+            meta_parts.append("重投")
+
+        lines: list[str] = []
+        if meta_parts:
+            lines.append(" | ".join(meta_parts))
+        for label, key in (("target_path", "target_path"), ("topic", "topic")):
+            val = str(event.get(key) or "").strip()
+            if val:
+                lines.append(f"{label}: {val}")
+        lines.append(f"prompt:\n{event.get('prompt') or ''}")
+
+        context = event.get("context")
+        if isinstance(context, list) and context:
+            lines.append("context:")
+            for item in context:
+                if not isinstance(item, dict):
+                    continue
+                seq = item.get("seq")
+                sender = str(item.get("from") or item.get("seat") or "").strip()
+                msg_type = str(item.get("type") or "").strip()
+                text = str(item.get("text") or "")
+                ctx_head = f"#{seq} {sender}".strip() if seq is not None and str(seq) != "" else sender
+                if msg_type and msg_type != "CHAT":
+                    ctx_head = f"{ctx_head} | {msg_type}"
+                lines.append(f"- [{ctx_head}] {text}")
+        return "\n".join(lines)
+
     def _build_prompt(
         self,
         event: dict[str, Any],
@@ -293,14 +383,13 @@ class SeatWorker:
         extra_events: list[dict[str, Any]] | None = None,
     ) -> str:
         action = event.get("action")
-        roster = self._online_roster_line()
-        roster_line = f"\n当前在线席位：{roster}" if roster else ""
+        roster_line = self._roster_line(force=first_turn)
         if first_turn:
             base = (
                 f"你是 AI Meeting 频道 {self.channel_id} 的席位 {self.seat}（{self.display_name}），工作目录={self.cwd}。\n"
                 "回复规则（务必遵守以保持低延迟）：\n"
                 "1. 普通问答、聊天回复或独立任务结论：**直接输出正文即可，不要调用 am send 或 am reply**，托管器会自动为你发送到聊天室/交卷（自由讨论中若无需补充发言，仅输出 [SKIP] 即可静默跳过）。\n"
-                "2. 每轮事件已附带最新在线席位与主持人信息，无需调用 am status（仅中途需要确认状态变化时才调用）。\n"
+                "2. 首轮及席位/主持人变动时会自动附带最新在线席位，无需调用 am status（仅中途需要主动核实状态时才调用）。\n"
                 "3. 禁止调用 am join、am wait 或 am --help / am <子命令> --help。\n"
                 "4. 仅在以下场景调用终端命令（无需加 -s / -c）：\n"
                 "   - 中途报告进度仅用 `am progress '简短计划'`，最终结论仍直接输出。am send 会取消本轮聊天的自动发送。\n"
@@ -315,7 +404,7 @@ class SeatWorker:
         else:
             base = f"频道 {self.channel_id} 新事件（你是 {self.seat} 席）："
         if action == "TASK":
-            payload = json.dumps(event, ensure_ascii=False)
+            payload = self._format_task_event(event)
             return f"{base}{roster_line}\nTASK（直接输出结论即可交卷；若需委派则执行 am contact --delegate 后结束本轮）：\n{payload}"
         retry_hint = (
             f"\n注意：你当前仍有未交卷任务 {pending_task_id}，本次回复将直接作为该任务的最终交卷内容提交，请按最新要求直接输出最终结论。"
@@ -324,9 +413,9 @@ class SeatWorker:
         )
         if extra_events:
             batch = [event, *extra_events]
-            payload = json.dumps(batch, ensure_ascii=False)
+            payload = "\n\n".join(self._format_message_event(item) for item in batch)
             return f"{base}{roster_line}{retry_hint}\n以下是合并到达的 {len(batch)} 条待处理消息，请统一阅读并一次性回复：\n{payload}"
-        payload = json.dumps(event, ensure_ascii=False)
+        payload = self._format_message_event(event)
         return f"{base}{roster_line}{retry_hint}\nMESSAGE（直接输出回复正文即可发送）：\n{payload}"
 
     @staticmethod
@@ -378,6 +467,7 @@ class SeatWorker:
                 await self._warmup_task
             session = await self._ensure_cli_session()
             if cancel_event.is_set():
+                self._last_sent_roster = ""
                 return TurnResult(cancelled=True, status="CANCELLED"), self._cancel_reason
             turn = await session.send_turn(
                 prompt=prompt, on_event=self._on_adapter_event, cancel_event=cancel_event,
@@ -386,6 +476,8 @@ class SeatWorker:
                 self.cli_session_id = turn.conversation_id
             if not turn.cancelled and (turn.status == "ERROR" or (turn.error and turn.status != "SUCCESS")):
                 raise RuntimeError(turn.error or "CLI 轮次失败")
+            if turn.cancelled or self._pending_cwd_reload:
+                self._last_sent_roster = ""
             self._first_turn_sent = not self._pending_cwd_reload
             return turn, self._cancel_reason
         except Exception as exc:
@@ -393,6 +485,7 @@ class SeatWorker:
             self._append_log("error", f"执行轮次失败：{exc}")
             old, self._cli_session = self._cli_session, None
             self._first_turn_sent = False
+            self._last_sent_roster = ""
             if old is not None:
                 try:
                     await old.close()
@@ -426,8 +519,7 @@ class SeatWorker:
             )
             if not st.get("eligible") or int(st.get("latest_seq") or 0) != latest_seq:
                 return False
-            roster = self._online_roster_line()
-            roster_line = f"\n当前在线席位：{roster}" if roster else ""
+            roster_line = self._roster_line(force=False)
             prompt = (
                 f"频道 {self.channel_id} 自由讨论已全员静默收敛（你是主持 {self.seat} 席）：{roster_line}\n"
                 "请结合本轮全部讨论以及你上一条发言之后的最新勘误/补充，直接输出一份面向用户的最终汇总结论（不要调用 am send 或 am reply）。\n"

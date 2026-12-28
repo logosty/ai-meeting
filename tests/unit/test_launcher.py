@@ -1937,3 +1937,189 @@ async def test_acp_done_raw_input_overrides_active_title(tmp_path: Path) -> None
         assert result.delegated is True
     finally:
         await session.close()
+
+
+async def test_prompt_compact_message_and_task_formatting(tmp_path: Path) -> None:
+    """验证 MESSAGE/TASK 改为紧凑纯文本，去掉协议冗余壳并保留关键业务字段。"""
+    from ai_meeting.launcher.adapters import BaseCliAdapter
+    from ai_meeting.launcher.worker import SeatWorker
+
+    _, chat, _ = _make_env(tmp_path)
+    joined = await chat.join_channel(channel_id="lobby", seat="B", display_name="Codex")
+
+    class _DummyAdapter(BaseCliAdapter):
+        tool = "dummy"
+
+        def probe(self):
+            return {"available": True}
+
+        def list_models(self):
+            return []
+
+        def resume_command(self, session_id: str) -> str:
+            return ""
+
+        async def open_session(self, **kwargs):
+            raise NotImplementedError
+
+    worker = SeatWorker(
+        chat=chat,
+        data_dir=tmp_path / "data",
+        channel_id="lobby",
+        seat="B",
+        member_id=joined["member_id"],
+        binding=joined["binding"],
+        session="test-session",
+        display_name="Codex",
+        preset={"model": "mock-model", "effort": "high"},
+        cwd=str(tmp_path),
+        adapter=_DummyAdapter(),
+    )
+
+    msg = {
+        "ok": True,
+        "action": "MESSAGE",
+        "channel_id": "lobby",
+        "from": "USER",
+        "seq": 113,
+        "content": "你是谁",
+        "thread_id": None,
+        "type": "CHAT",
+        "target_seats": ["A", "B"],
+        "host_seat": "A",
+        "redelivered": False,
+        "free_discussion": True,
+        "broadcast_left": 60,
+        "hint": "",
+    }
+    p1 = worker._build_prompt(msg, first_turn=True)
+    assert "[#113 USER -> @A,@B]\n你是谁" in p1
+    assert "\"action\": \"MESSAGE\"" not in p1
+    assert "free_discussion" not in p1
+    assert "broadcast_left" not in p1
+
+    special_msg = {
+        "ok": True,
+        "action": "MESSAGE",
+        "channel_id": "lobby",
+        "from": "C",
+        "seq": 114,
+        "content": "第一行\n第二行",
+        "thread_id": "t-1",
+        "type": "RESULT",
+        "target_seats": [],
+        "redelivered": True,
+        "hint": "广播仅剩 2 条",
+    }
+    p2 = worker._build_prompt(special_msg, first_turn=False)
+    assert "[#114 C | RESULT | thread=t-1 | 重投]\n第一行\n第二行" in p2
+    assert "（提示：广播仅剩 2 条）" in p2
+
+    p_batch = worker._build_prompt(msg, first_turn=False, extra_events=[special_msg])
+    assert "合并到达的 2 条待处理消息" in p_batch
+    assert "[#113 USER -> @A,@B]\n你是谁" in p_batch
+    assert "[#114 C | RESULT | thread=t-1 | 重投]\n第一行\n第二行" in p_batch
+
+    task_event = {
+        "ok": True,
+        "action": "TASK",
+        "channel_id": "lobby",
+        "thread_id": "th-9",
+        "task_id": "tk-42",
+        "redelivered": True,
+        "kind": "REVIEW",
+        "phase": "INDEPENDENT",
+        "topic": "审查日志",
+        "target_path": "backend/app.py",
+        "host_seat": "A",
+        "prompt": "请只读审查",
+        "reply_type": "REVIEW_FINDING",
+        "context": [
+            {"seq": 10, "from": "USER", "seat": "", "type": "CHAT", "text": "背景说明"},
+            {"seq": 11, "from": "C", "seat": "C", "type": "OPINION", "text": "初步想法"},
+        ],
+    }
+    p_task = worker._build_prompt(task_event, first_turn=False)
+    assert "\"action\": \"TASK\"" not in p_task
+    assert "task_id=tk-42 | thread=th-9 | kind=REVIEW | phase=INDEPENDENT | host=A | reply_type=REVIEW_FINDING | 重投" in p_task
+    assert "target_path: backend/app.py" in p_task
+    assert "topic: 审查日志" in p_task
+    assert "prompt:\n请只读审查" in p_task
+    assert "- [#10 USER] 背景说明" in p_task
+    assert "- [#11 C | OPINION] 初步想法" in p_task
+
+
+async def test_prompt_roster_only_sent_on_change_or_reset(tmp_path: Path) -> None:
+    """验证在线席位仅在首轮、变更或会话重置后附带。"""
+    from ai_meeting.launcher.adapters import BaseCliAdapter
+    from ai_meeting.launcher.worker import SeatWorker
+
+    _, chat, _ = _make_env(tmp_path)
+    joined_b = await chat.join_channel(channel_id="lobby", seat="B", display_name="Codex")
+
+    class _DummyAdapter(BaseCliAdapter):
+        tool = "dummy"
+
+        def probe(self):
+            return {"available": True}
+
+        def list_models(self):
+            return []
+
+        def resume_command(self, session_id: str) -> str:
+            return ""
+
+        async def open_session(self, **kwargs):
+            raise NotImplementedError
+
+    worker = SeatWorker(
+        chat=chat,
+        data_dir=tmp_path / "data",
+        channel_id="lobby",
+        seat="B",
+        member_id=joined_b["member_id"],
+        binding=joined_b["binding"],
+        session="test-session",
+        display_name="Codex",
+        preset={"model": "mock-model", "effort": "high"},
+        cwd=str(tmp_path),
+        adapter=_DummyAdapter(),
+    )
+    msg = {"action": "MESSAGE", "from": "USER", "seq": 1, "content": "hi", "type": "CHAT"}
+
+    p1 = worker._build_prompt(msg, first_turn=True)
+    assert "当前在线席位：" in p1
+    assert "B: Codex" in p1
+
+    # 席位未变化时不再重复附带
+    p2 = worker._build_prompt(msg, first_turn=False)
+    assert "当前在线席位：" not in p2
+
+    # 新增席位后重新附带
+    await chat.join_channel(channel_id="lobby", seat="C", display_name="Trae")
+    p3 = worker._build_prompt(msg, first_turn=False)
+    assert "当前在线席位：" in p3
+    assert "C: Trae" in p3
+
+    # 再次未变化则省略
+    p4 = worker._build_prompt(msg, first_turn=False)
+    assert "当前在线席位：" not in p4
+
+    # 更换主持人后重新附带
+    await chat.set_channel_host(channel_id="lobby", seat="C")
+    p5 = worker._build_prompt(msg, first_turn=False)
+    assert "当前在线席位：" in p5
+    assert "C: Trae [主持]" in p5
+
+    # switch_workspace 重置后重新附带
+    new_ws = tmp_path / "new_ws"
+    new_ws.mkdir()
+    worker.stopped = True
+    await worker.switch_workspace(str(new_ws))
+    p6 = worker._build_prompt(msg, first_turn=False)
+    assert "当前在线席位：" in p6
+
+    # 模拟取消/异常重置 _last_sent_roster 后重新附带
+    worker._last_sent_roster = ""
+    p7 = worker._build_prompt(msg, first_turn=False)
+    assert "当前在线席位：" in p7
