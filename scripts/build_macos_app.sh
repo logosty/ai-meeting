@@ -19,6 +19,7 @@ chmod 755 "$res/am"
 cp -R skills "$res/skills"
 "$python" -I scripts/bundle_runtime.py "$contents" "$version"
 cp macos/AppIcon.icns "$res/"
+cp -R macos/ide-icons "$res/ide-icons"
 arch -arm64 swiftc -parse-as-library -O -target arm64-apple-macos13.0 -o "$contents/MacOS/AI Meeting" macos/*.swift
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"

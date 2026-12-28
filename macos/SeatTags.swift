@@ -15,7 +15,17 @@ struct HostSelector: View {
             Image(systemName:"crown.fill").foregroundColor(.orange)
             VStack(alignment:.leading,spacing:3) {
                 Text("主持人").font(.caption).foregroundColor(.secondary)
-                Text(m.hostName).fontWeight(.semibold).lineLimit(1).help(m.hostName)
+                if let member = m.hostMember,
+                   let ide = IdeKind.detect(tool: member.managed?.tool, displayName: member.display_name) {
+                    HStack(spacing: 4) {
+                        Text("\(m.host) ·")
+                        IdeIconBadge(ide: ide, size: 14)
+                        Text(ide.shortDisplayName(member.display_name) + (member.active ? "" : "（离线）"))
+                    }
+                    .fontWeight(.semibold).lineLimit(1).help(m.hostName)
+                } else {
+                    Text(m.hostName).fontWeight(.semibold).lineLimit(1).help(m.hostName)
+                }
             }
             Spacer(minLength:0)
             if m.host.isEmpty {
@@ -81,12 +91,15 @@ struct MembersSection: View {
                 .disabled(m.capacity >= 26).help("增加一席")
         }.buttonStyle(.plain).disabled(!m.connected || m.busy)
         ForEach(m.members) { person in
+            let ide = IdeKind.detect(tool: person.managed?.tool, displayName: person.display_name)
             VStack(alignment:.leading,spacing:8) {
                 HStack(alignment:.center, spacing:9) {
-                    Avatar(seat:person.seat)
+                    Avatar(seat:person.seat, ide: ide)
+                        .help(ide.map { "\($0.label) · \(person.seat) 席" } ?? "\(person.seat) 席")
                     VStack(alignment:.leading,spacing:3) {
                         HStack(spacing:5) {
-                            Text(person.display_name).font(.system(size:13,weight:.medium)).lineLimit(1)
+                            Text(ide?.shortDisplayName(person.display_name) ?? person.display_name)
+                                .font(.system(size:13,weight:.medium)).lineLimit(1)
                                 .help(person.display_name)
                             if let managed = person.managed {
                                 let effortSuffix = (managed.effort ?? "").isEmpty ? "" : " (\(managed.effort!))"

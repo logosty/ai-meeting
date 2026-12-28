@@ -278,7 +278,17 @@ struct Workspace: View {
                     Text("频道 \(m.room)  ·  \(m.online.count) 人在线").fixedSize()
                     if !m.host.isEmpty {
                         Image(systemName:"crown.fill").foregroundColor(.orange)
-                        Text(m.hostName).lineLimit(1).help("主持人 " + m.hostName)
+                        if let member = m.hostMember,
+                           let ide = IdeKind.detect(tool: member.managed?.tool, displayName: member.display_name) {
+                            HStack(spacing: 4) {
+                                Text("\(m.host) ·")
+                                IdeIconBadge(ide: ide, size: 13)
+                                Text(ide.shortDisplayName(member.display_name) + (member.active ? "" : "（离线）"))
+                            }
+                            .lineLimit(1).help("主持人 " + m.hostName)
+                        } else {
+                            Text(m.hostName).lineLimit(1).help("主持人 " + m.hostName)
+                        }
                     }
                 }.font(.system(size:12)).foregroundColor(.secondary)
             }.frame(maxWidth:.infinity,alignment:.leading)

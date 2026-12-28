@@ -83,8 +83,34 @@ def normalize_ide_name(raw_name: Any) -> tuple[str, str]:
     return clean.lower(), clean
 
 
+_IDE_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("antigravity", "agy"),
+    ("codex",),
+    ("kiro", "kiro-cli", "kiro cli"),
+    ("trae", "traecode", "trae code", "trae-code", "traecn", "trae cn", "trae-cn", "traecli"),
+)
+
+
+def _resolve_ide_alias_group(name_lower: str) -> tuple[str, ...] | None:
+    """将展示名解析到对应的同源 IDE 别名组（按长别名优先匹配）。"""
+    best_group: tuple[str, ...] | None = None
+    best_len = 0
+    for group in _IDE_ALIAS_GROUPS:
+        for alias in group:
+            if len(alias) <= best_len:
+                continue
+            if name_lower == alias or (
+                name_lower.startswith(alias)
+                and len(name_lower) > len(alias)
+                and name_lower[len(alias)] in _IDE_NAME_SEPARATORS
+            ):
+                best_group = group
+                best_len = len(alias)
+    return best_group
+
+
 def match_ide_default_tags(display_name: str, ide_tags_by_key: dict[str, list[str]]) -> list[str]:
-    """按精确匹配优先、分隔符前缀最长匹配次之，查找展示名对应的 IDE 默认标签。"""
+    """按精确匹配优先、分隔符前缀最长匹配次之、同源别名兜底，查找展示名对应的 IDE 默认标签。"""
     name_lower = (display_name or "").strip().lower()
     if not name_lower or not ide_tags_by_key:
         return []
@@ -99,7 +125,14 @@ def match_ide_default_tags(display_name: str, ide_tags_by_key: dict[str, list[st
             and name_lower[len(ide_key)] in _IDE_NAME_SEPARATORS
         ):
             best_key = ide_key
-    return list(ide_tags_by_key[best_key]) if best_key else []
+    if best_key:
+        return list(ide_tags_by_key[best_key])
+    alias_group = _resolve_ide_alias_group(name_lower)
+    if alias_group:
+        for alias in alias_group:
+            if alias in ide_tags_by_key:
+                return list(ide_tags_by_key[alias])
+    return []
 
 
 def merge_effective_tags(

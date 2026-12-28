@@ -71,12 +71,32 @@ struct ComposerEditor: NSViewRepresentable {
 
 struct Avatar: View {
     let seat: String
+    var ide: IdeKind? = nil
     var body: some View {
-        let colors = [ink, .purple, .teal, .orange, .pink]
-        let color = colors[max(0,Int(seat.utf8.first ?? 65)-65) % colors.count]
-        Text(seat).font(.system(size: 14, weight: .bold, design:.rounded))
-            .foregroundColor(color).frame(width:34,height:34)
-            .background(color.opacity(0.13), in: RoundedRectangle(cornerRadius:11))
+        let color = seatColor(seat)
+        if let ide, let img = ide.icon {
+            Image(nsImage: img)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 34, height: 34)
+                .shadow(color: .black.opacity(0.10), radius: 1.5, y: 0.5)
+                .overlay(alignment: .bottomTrailing) {
+                    if !seat.isEmpty && seat != "AI" {
+                        Text(seat)
+                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                            .frame(width: 15, height: 15)
+                            .background(color, in: Circle())
+                            .overlay(Circle().stroke(paper, lineWidth: 1.5))
+                            .offset(x: 3, y: 3)
+                    }
+                }
+        } else {
+            Text(seat).font(.system(size: 14, weight: .bold, design:.rounded))
+                .foregroundColor(color).frame(width:34,height:34)
+                .background(color.opacity(0.13), in: RoundedRectangle(cornerRadius:11))
+        }
     }
 }
 
@@ -213,7 +233,20 @@ struct Timeline: View {
 struct Bubble: View {
     let message: Message
     @EnvironmentObject var m: Meeting
+    private var seatLabel: String { message.seat.flatMap { $0.isEmpty ? nil : $0 } ?? "AI" }
+    private var detectedIde: IdeKind? {
+        if let ide = IdeKind.detect(tool: nil, displayName: message.from) {
+            return ide
+        }
+        // 仅在当前席位成员名仍与历史消息一致时回退 tool 字段，避免席位换人后误标
+        if let seat = message.seat,
+           let member = m.members.first(where: { $0.seat == seat && $0.display_name == message.from }) {
+            return IdeKind.detect(tool: member.managed?.tool, displayName: message.from)
+        }
+        return nil
+    }
     var body: some View {
+        let ide = detectedIde
         Group {
             if message.type == "SYSTEM" || (message.from == "SYSTEM" && (message.seat ?? "").isEmpty) {
                 Text("#\(message.seq)  \(message.content)").font(.system(size:12)).multilineTextAlignment(.center)
@@ -221,10 +254,15 @@ struct Bubble: View {
             } else {
                 HStack(alignment:.top, spacing:10) {
                     if message.mine { Spacer(minLength:40) }
-                    else { Avatar(seat: message.seat.flatMap { $0.isEmpty ? nil : $0 } ?? "AI") }
+                    else {
+                        Avatar(seat: seatLabel, ide: ide)
+                            .help(ide.map { "\($0.label) · \(seatLabel) 席" } ?? seatLabel)
+                    }
                     VStack(alignment: message.mine ? .trailing : .leading, spacing:6) {
                         HStack(spacing:8) {
-                            Text(message.from).font(.system(size:13,weight:.semibold))
+                            Text(ide?.shortDisplayName(message.from) ?? message.from)
+                                .font(.system(size:13,weight:.semibold))
+                                .help(message.from)
                             if message.type == "PROGRESS" { Text("进度").font(.caption).foregroundColor(.secondary) }
                             if message.type == "RESULT" { Text("交付结果").font(.caption).foregroundColor(mint) }
                             if let targets = message.target_seats, !targets.isEmpty {
@@ -269,12 +307,24 @@ struct Composer: View {
     @EnvironmentObject var m: Meeting
     @FocusState private var typing: Bool
     var canSend: Bool { m.connected && !m.busy && !m.draft.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
-    func recipient(_ seat: String, _ title: String) -> some View {
+    func recipient(_ seat: String, _ title: String, ide: IdeKind? = nil, tooltip: String? = nil) -> some View {
         Button { m.draft.target = seat } label: {
-            Text(title).font(.system(size:12,weight:.medium)).lineLimit(1).padding(.horizontal,9).frame(height:23)
-                .foregroundColor(m.draft.target == seat ? ink : .secondary)
-                .background(m.draft.target == seat ? ink.opacity(0.11) : Color.primary.opacity(0.045),in:Capsule())
+            Group {
+                if let ide {
+                    HStack(spacing: 4) {
+                        Text("\(seat) ·")
+                        IdeIconBadge(ide: ide, size: 13)
+                        Text(title)
+                    }
+                } else {
+                    Text(title)
+                }
+            }
+            .font(.system(size:12,weight:.medium)).lineLimit(1).padding(.horizontal,9).frame(height:23)
+            .foregroundColor(m.draft.target == seat ? ink : .secondary)
+            .background(m.draft.target == seat ? ink.opacity(0.11) : Color.primary.opacity(0.045),in:Capsule())
         }.buttonStyle(.plain)
+        .help(tooltip ?? title)
     }
     var body: some View {
         VStack(alignment:.leading, spacing:10) {
@@ -302,7 +352,9 @@ struct Composer: View {
                     ScrollView(.horizontal,showsIndicators:false) {
                         HStack(spacing:6) {
                             ForEach(m.online) { member in
-                                recipient(member.seat,member.seat + " · " + member.display_name)
+                                let ide = IdeKind.detect(tool: member.managed?.tool, displayName: member.display_name)
+                                let title = ide.map { $0.shortDisplayName(member.display_name) } ?? (member.seat + " · " + member.display_name)
+                                recipient(member.seat, title, ide: ide, tooltip: "\(member.seat) · \(member.display_name)")
                             }
                             if !m.draft.target.isEmpty && !m.online.contains(where: { $0.seat == m.draft.target }) {
                                 Text("\(m.draft.target) 席已离线").foregroundColor(.orange)

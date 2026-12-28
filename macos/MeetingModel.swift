@@ -453,9 +453,10 @@ struct Draft {
     var messages: [Message] { snapshot?.history.messages ?? [] }
     var connected: Bool { !serviceStopped && snapshot != nil && connectionError == nil }
     var host: String { snapshot?.state.host_seat ?? "" }
+    var hostMember: Member? { members.first { $0.seat == host } }
     var hostName: String {
         guard !host.isEmpty else { return "未指定" }
-        guard let member = members.first(where: { $0.seat == host }) else { return "\(host) 席 · 待入席" }
+        guard let member = hostMember else { return "\(host) 席 · 待入席" }
         return "\(host) · \(member.display_name)" + (member.active ? "" : "（离线）")
     }
     var seatTags: [String:[String]] { snapshot?.state.seat_tags ?? [:] }

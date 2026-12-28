@@ -475,3 +475,18 @@ async def test_code_annotations_do_not_trigger_seat_mentions(tmp_path: Path) -> 
     qa = await svc.user_send(text="解释 @Transactional 和 @Override", mode="qa")
     assert qa["thread"]["host_seat"] == "A"
     assert qa["thread"]["phase"] == "SYNTHESIZING"
+def test_match_ide_default_tags_aliases() -> None:
+    """验证 TRAE / TraeCode / TraeCN 等同源名称可互通继承默认标签，且精确/前缀匹配优先。"""
+    from ai_meeting.application.room.rules import match_ide_default_tags
+
+    only_traecode = {"traecode": ["执行主力", "擅长常规任务"]}
+    assert match_ide_default_tags("TRAE (大肥鱼-高)", only_traecode) == ["执行主力", "擅长常规任务"]
+    assert match_ide_default_tags("TraeCN", only_traecode) == ["执行主力", "擅长常规任务"]
+
+    only_trae = {"trae": ["辅助执行", "额度充足"]}
+    assert match_ide_default_tags("TraeCode", only_trae) == ["辅助执行", "额度充足"]
+    assert match_ide_default_tags("TraeCode (大肥鱼)", only_trae) == ["辅助执行", "额度充足"]
+
+    both = {"trae": ["辅助执行"], "traecode": ["执行主力"]}
+    assert match_ide_default_tags("TRAE (大肥鱼-高)", both) == ["辅助执行"]
+    assert match_ide_default_tags("TraeCode", both) == ["执行主力"]
