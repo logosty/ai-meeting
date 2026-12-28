@@ -200,7 +200,8 @@ def run():
         args["msg_type"] = "PROGRESS"
     session = args.pop("session")
     channel = args.pop("channel")
-    if os.getenv("AM_MANAGED_WORKER") == "1" and op in ("join", "wait"):
+    managed = os.getenv("AM_MANAGED_WORKER") == "1"
+    if managed and op in ("join", "wait"):
         raise ValueError("当前席位由 AI Meeting 托管，无需执行 am join 或 am wait，请直接使用 am send / reply / contact / status。")
     os.umask(0o077)
     root = default_data_dir()
@@ -211,7 +212,11 @@ def run():
         args["channel_id"] = channel
     if op == "discussion":
         args["enabled"] = args["enabled"] == "on"
-    if op in ("spawn", "dismiss", "interrupt"):
+    if managed and (
+        not os.getenv("AM_SESSION") or session != os.getenv("AM_SESSION") or channel != os.getenv("AM_CHANNEL")
+    ):
+        raise ValueError("托管席位身份缺失或不匹配，请使用本席专用 am")
+    if op in ("spawn", "dismiss", "interrupt") or (managed and op == "status"):
         if not session:
             raise ValueError("主持人操作需要入席会话，请用 am -s 会话号 操作")
         key = hashlib.sha256(json.dumps([session, channel]).encode()).hexdigest()
@@ -219,7 +224,10 @@ def run():
         if not path.exists():
             raise ValueError("找不到本会话的入席记录，请检查 -s 和 -c")
         state = json.loads(path.read_text())
-        args["binding"] = state["binding"]
+        if not state.get("binding") or not state.get("seat"):
+            raise ValueError("本地入席记录不完整，请重新拉起席位")
+        if op != "status":
+            args["binding"] = state["binding"]
     if op not in ("join", "wait", "send", "reply", "leave", "contact", "blind", "reveal"):
         emit(request(root, op, args))
         return

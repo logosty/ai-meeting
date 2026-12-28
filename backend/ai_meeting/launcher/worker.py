@@ -7,6 +7,9 @@ import fcntl
 import hashlib
 import json
 import os
+import shlex
+import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +19,7 @@ from ai_meeting.application.chatroom import ChatRoomService
 from ai_meeting.domain.errors import MeetingError
 from ai_meeting.storage.logs import rotate_if_needed
 from ai_meeting.launcher.adapters import BaseCliAdapter, BasePersistentSession, TurnResult
+from ai_meeting.launcher.runtime import _build_runtime_path
 from ai_meeting.launcher.usage import accumulate_usage, normalize_turn_usage
 
 _KEEPALIVE_INTERVAL_SECONDS = 15.0
@@ -69,6 +73,7 @@ class SeatWorker:
         self.sessions_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.session_path = self.sessions_dir / key
         self.lock_path = self.session_path.with_suffix(".lock")
+        self._am_path: Path | None = None
 
         self.logs_dir = data_dir / "launcher_logs"
         self.logs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -109,7 +114,12 @@ class SeatWorker:
     }
 
     def start(self) -> asyncio.Task[None]:
-        self._write_session({"binding": self.binding, "seat": self.seat, "tasks": {}})
+        try:
+            self._write_session({"binding": self.binding, "seat": self.seat, "tasks": {}})
+            self._install_managed_am()
+        except Exception:
+            self._clear_session()
+            raise
         effort = str(self.preset.get("effort") or "").strip()
         model_desc = f"{self.preset['model']} · {effort}" if effort else str(self.preset["model"])
         self._append_log("worker", f"已托管入席 {self.seat} 席 · {self.display_name}（{model_desc}）")
@@ -166,13 +176,35 @@ class SeatWorker:
         if self._task is not None and not self._task.done():
             self._task.cancel()
 
-    def _runtime_env(self) -> dict[str, str]:
+    def _identity_env(self) -> dict[str, str]:
         return {
             "AM_SESSION": self.session,
             "AM_CHANNEL": self.channel_id,
             "AM_MANAGED_WORKER": "1",
             "AI_MEETING_DATA_DIR": str(self.data_dir),
         }
+
+    def _install_managed_am(self) -> None:
+        """为会清理环境变量的 CLI 提供独立的席位入口。"""
+        directory = Path(tempfile.mkdtemp(prefix="seat-", dir=self.sessions_dir))
+        self._am_path = directory / "am"
+        exports = [f"export {key}={shlex.quote(value)}" for key, value in self._identity_env().items()]
+        # 固定解释器和包目录，避免递归调用 PATH 中的 am 或加载工作目录中的同名模块。
+        package_root = str(Path(__file__).resolve().parents[2])
+        entry = f"import sys; sys.path.insert(0, {package_root!r}); from ai_meeting.cli import main; main()"
+        command = shlex.join([sys.executable, "-I", "-B", "-c", entry])
+        lines = ["#!/bin/sh", "set -eu", *exports, f'exec {command} "$@"', ""]
+        self._am_path.write_text("\n".join(lines), encoding="utf-8")
+        self._am_path.chmod(0o700)
+        state = json.loads(self.session_path.read_text(encoding="utf-8"))
+        if not os.access(self._am_path, os.X_OK) or not self.binding or state.get("binding") != self.binding or state.get("seat") != self.seat:
+            raise ValueError("托管席位身份初始化失败")
+
+    def _runtime_env(self) -> dict[str, str]:
+        env = self._identity_env()
+        if self._am_path:
+            env["PATH"] = str(self._am_path.parent) + os.pathsep + _build_runtime_path()
+        return env
 
     async def _ensure_cli_session(self) -> BasePersistentSession:
         if self._cli_session is None:
@@ -271,6 +303,10 @@ class SeatWorker:
     def _clear_session(self) -> None:
         self.session_path.unlink(missing_ok=True)
         self.lock_path.unlink(missing_ok=True)
+        if self._am_path:
+            self._am_path.unlink(missing_ok=True)
+            self._am_path.parent.rmdir()
+            self._am_path = None
 
     def _append_log(self, kind: str, detail: str, **extra: Any) -> None:
         entry: dict[str, Any] = {"ts": _now_iso(), "kind": kind, "detail": detail}
@@ -419,6 +455,8 @@ class SeatWorker:
             )
         else:
             base = f"频道 {self.channel_id} 新事件（你是 {self.seat} 席）："
+        if self._am_path:
+            base += f"\n执行 am 命令时务必将命令名 am 替换为本席专用路径 {shlex.quote(str(self._am_path))}，无需 -s/-c，勿公开该路径。\n"
         if action == "TASK":
             payload = self._format_task_event(event)
             return f"{base}{roster_line}\nTASK（直接输出结论即可交卷；若需委派则执行 am contact --delegate 后结束本轮）：\n{payload}"
