@@ -16,6 +16,7 @@ from ai_meeting.application.chatroom import ChatRoomService
 from ai_meeting.domain.errors import MeetingError
 from ai_meeting.storage.logs import rotate_if_needed
 from ai_meeting.launcher.adapters import BaseCliAdapter, BasePersistentSession, TurnResult
+from ai_meeting.launcher.usage import accumulate_usage, normalize_turn_usage
 
 _KEEPALIVE_INTERVAL_SECONDS = 15.0
 _WAIT_SLICE_SECONDS = 25
@@ -88,6 +89,8 @@ class SeatWorker:
         self._cli_session: BasePersistentSession | None = None
         self._first_turn_sent: bool = False
         self._last_sent_roster: str = ""
+        self._usage_total: dict[str, Any] = {}
+        self._kiro_messages_path: Path | None = None
         self._pending_cwd_reload: bool = False
         self._warmup_task: asyncio.Task[None] | None = None
         self._turn_lock = asyncio.Lock()
@@ -126,6 +129,7 @@ class SeatWorker:
             "last_error": self.last_error,
             "cli_session_id": self.cli_session_id,
             "resume_command": self.adapter.resume_command(self.cli_session_id),
+            "usage": dict(self._usage_total) if self._usage_total else None,
         }
 
     def stop_turn(self, *, reason: str = "manual") -> bool:
@@ -223,6 +227,7 @@ class SeatWorker:
         self.cli_session_id = ""
         self._first_turn_sent = False
         self._last_sent_roster = ""
+        self._kiro_messages_path = None
         self._append_log("worker", f"工作区已切换至 {new_cwd}，正在重建 CLI 会话")
         if self.running:
             self._pending_cwd_reload = True
@@ -251,6 +256,17 @@ class SeatWorker:
             tmp = self.session_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self.session_path)
+
+    def _record_turn_usage(self, turn: TurnResult, *, skipped: bool = False) -> dict[str, Any]:
+        """标准化并累加单轮消耗（含静默跳过轮次），供桌面端展示。"""
+        turn_usage, self._kiro_messages_path = normalize_turn_usage(
+            self.adapter.tool,
+            turn.usage,
+            cli_session_id=self.cli_session_id,
+            cached_kiro_path=self._kiro_messages_path,
+        )
+        accumulate_usage(self._usage_total, turn_usage, skipped=skipped)
+        return turn_usage
 
     def _clear_session(self) -> None:
         self.session_path.unlink(missing_ok=True)
@@ -531,7 +547,9 @@ class SeatWorker:
             if self.stopped or turn is None or turn.cancelled:
                 return False
             text = turn.response.strip()
-            if not text or self._is_skip_reply(text):
+            is_skip = not text or self._is_skip_reply(text)
+            turn_usage = self._record_turn_usage(turn, skipped=is_skip)
+            if is_skip:
                 self._append_log("worker", "自由讨论收敛，主持人确认无需重复总结")
                 return False
             if self.stopped:
@@ -542,6 +560,7 @@ class SeatWorker:
                     binding=self.binding,
                     content=text,
                     suppress_broadcast=True,
+                    usage=turn_usage or None,
                 )
                 self._append_log("reply", "自由讨论收敛，已自动输出主持最终结论")
                 return True
@@ -851,6 +870,12 @@ class SeatWorker:
                         self._append_log("worker", "AI 已执行离席指令，托管结束")
                         break
 
+                is_skip = (
+                    action == "MESSAGE"
+                    and pending_task_retry is None
+                    and self._is_skip_reply(turn.response)
+                )
+                turn_usage = self._record_turn_usage(turn, skipped=is_skip)
                 after_msg_seq, after_delegates = self.chat.latest_member_activity(self.channel_id, self.seat)
                 state = self._read_session()
                 if action == "TASK":
@@ -870,6 +895,7 @@ class SeatWorker:
                                     thread_id=thread_id,
                                     msg_type=reply_type,
                                     ack_seq=state.pop("ack", None),
+                                    usage=turn_usage or None,
                                 )
                                 state["tasks"].pop(task_id, None)
                                 self._write_session(state)
@@ -929,6 +955,7 @@ class SeatWorker:
                                     thread_id=p_thread_id,
                                     msg_type=p_reply_type,
                                     ack_seq=last_seq,
+                                    usage=turn_usage or None,
                                 )
                                 state["tasks"].pop(p_task_id, None)
                                 state.pop("ack", None)
@@ -975,6 +1002,7 @@ class SeatWorker:
                                     binding=self.binding,
                                     content=turn.response.strip(),
                                     ack_seq=state.pop("ack", None),
+                                    usage=turn_usage or None,
                                 )
                                 ack_seq = None
                                 self._write_session(state)

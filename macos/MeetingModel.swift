@@ -9,10 +9,92 @@ struct Room: Decodable, Equatable, Identifiable {
     var id: String { channel_id }
 }
 
+struct UsageInfo: Decodable, Equatable {
+    let input_tokens: Int?
+    let cached_input_tokens: Int?
+    let output_tokens: Int?
+    let thought_tokens: Int?
+    let credits: Double?
+    let context_pct: Double?
+    let turns: Int?
+    let skip_turns: Int?
+
+    static func formatTokens(_ value: Int) -> String {
+        if value >= 1_000_000 {
+            let m = Double(value) / 1_000_000.0
+            let s = String(format: "%.1f", m)
+            return (s.hasSuffix(".0") ? String(s.dropLast(2)) : s) + "M"
+        }
+        if value >= 1_000 {
+            let k = Double(value) / 1_000.0
+            let s = String(format: "%.1f", k)
+            return (s.hasSuffix(".0") ? String(s.dropLast(2)) : s) + "k"
+        }
+        return "\(value)"
+    }
+
+    var compactText: String {
+        if let cr = credits, cr > 0 {
+            var text = cr < 0.01 ? String(format: "%.3f 积分", cr) : String(format: "%.2f 积分", cr)
+            if let pct = context_pct, pct > 0 {
+                text += String(format: " · %.1f%%", pct)
+            }
+            return text
+        }
+        let inT = input_tokens ?? 0
+        let outT = output_tokens ?? 0
+        guard inT > 0 || outT > 0 else { return "" }
+        var inPart = "↑\(Self.formatTokens(inT))"
+        if let cached = cached_input_tokens, inT > 0 {
+            let pct = min(100, Int((Double(cached) * 100.0 / Double(inT)).rounded()))
+            if pct > 0 {
+                inPart += "(\(pct)%缓存)"
+            }
+        }
+        return "\(inPart) · ↓\(Self.formatTokens(outT))"
+    }
+
+    var hasData: Bool { !compactText.isEmpty }
+
+    var detailTooltip: String {
+        var parts: [String] = []
+        if let cr = credits, cr > 0 {
+            parts.append(cr < 0.01 ? String(format: "积分 %.4f", cr) : String(format: "积分 %.3f", cr))
+            if let pct = context_pct, pct > 0 {
+                parts.append(String(format: "上下文 %.2f%%", pct))
+            }
+        } else {
+            if let inT = input_tokens, inT > 0 {
+                var s = "输入 \(inT)"
+                if let cached = cached_input_tokens {
+                    let pct = min(100, Int((Double(cached) * 100.0 / Double(inT)).rounded()))
+                    s += "（缓存命中 \(cached)，\(pct)%）"
+                }
+                parts.append(s)
+            }
+            if let outT = output_tokens, outT > 0 {
+                parts.append("输出 \(outT)")
+            }
+            if let thought = thought_tokens, thought > 0 {
+                parts.append("思考 \(thought)")
+            }
+        }
+        if let t = turns, t > 0 {
+            var s = "共 \(t) 轮"
+            if let sk = skip_turns, sk > 0 {
+                s += "（跳过 \(sk)）"
+            }
+            parts.append(s)
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 struct ManagedInfo: Decodable, Equatable {
     let preset_id, preset_name, tool, model, cwd, phase, last_error, cli_session_id, resume_command: String
     let effort: String?
     let running: Bool
+    let usage: UsageInfo?
 }
 
 struct CliPreset: Decodable, Equatable, Identifiable {
@@ -124,6 +206,7 @@ struct Message: Decodable, Equatable, Identifiable {
     let type, from, content, created_at: String
     let seat, thread_id: String?
     let target_seats: [String]?
+    let usage: UsageInfo?
     var id: Int { seq }
     var mine: Bool { from == "我" && (seat ?? "").isEmpty }
     var time: String {

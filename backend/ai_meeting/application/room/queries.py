@@ -272,7 +272,7 @@ class QueriesMixin:
             if cursor <= 0:
                 rows = conn.execute(
                     """SELECT seq, thread_id, sender_type, sender_seat, sender_name,
-                              msg_type, target_seats_json, content, created_at
+                              msg_type, target_seats_json, content, meta_json, created_at
                        FROM chat_messages
                        WHERE channel_id = ? AND visibility = 'PUBLIC' AND seq > ?
                        ORDER BY seq DESC LIMIT ?""",
@@ -282,7 +282,7 @@ class QueriesMixin:
             else:
                 rows = conn.execute(
                     """SELECT seq, thread_id, sender_type, sender_seat, sender_name,
-                              msg_type, target_seats_json, content, created_at
+                              msg_type, target_seats_json, content, meta_json, created_at
                        FROM chat_messages
                        WHERE channel_id = ? AND visibility = 'PUBLIC' AND seq > ?
                        ORDER BY seq ASC LIMIT ?""",
@@ -296,18 +296,23 @@ class QueriesMixin:
                 targets = [t for t in raw_targets if isinstance(t, str) and t.strip()]
             except (json.JSONDecodeError, TypeError):
                 targets = []
-            messages.append(
-                {
-                    "seq": int(r["seq"]),
-                    "thread_id": r["thread_id"],
-                    "from": r["sender_name"] or r["sender_seat"] or r["sender_type"],
-                    "seat": r["sender_seat"],
-                    "type": r["msg_type"],
-                    "target_seats": targets,
-                    "content": r["content"],
-                    "created_at": r["created_at"],
-                }
-            )
+            item: dict[str, Any] = {
+                "seq": int(r["seq"]),
+                "thread_id": r["thread_id"],
+                "from": r["sender_name"] or r["sender_seat"] or r["sender_type"],
+                "seat": r["sender_seat"],
+                "type": r["msg_type"],
+                "target_seats": targets,
+                "content": r["content"],
+                "created_at": r["created_at"],
+            }
+            try:
+                raw_meta = json.loads(r["meta_json"] or "{}")
+                if isinstance(raw_meta, dict) and isinstance(raw_meta.get("usage"), dict) and raw_meta["usage"]:
+                    item["usage"] = raw_meta["usage"]
+            except (json.JSONDecodeError, TypeError):
+                pass
+            messages.append(item)
         return {
             "ok": True,
             "channel_id": channel_id,

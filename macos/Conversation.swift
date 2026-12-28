@@ -241,6 +241,17 @@ struct Bubble: View {
                             .textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
                             .padding(.horizontal,13).padding(.vertical,10)
                             .background(message.mine ? ink.opacity(0.12) : Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:12))
+                        if !message.mine, let usage = message.usage, usage.hasData {
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 9))
+                                Text(usage.compactText)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                            }
+                            .foregroundColor(.secondary.opacity(0.75))
+                            .padding(.leading, 4)
+                            .help(usage.detailTooltip)
+                        }
                     }
                     if !message.mine { Spacer(minLength:28) }
                 }

@@ -172,7 +172,12 @@ struct Workspace: View {
                     }.font(.callout).padding(.horizontal,21).padding(.vertical,9).background(ink.opacity(0.06))
                 }
                 Timeline().id(m.room)
-                Composer().padding(.horizontal, 20).padding(.bottom, 18)
+                Composer().padding(.horizontal, 20).padding(.bottom, usageMembers.isEmpty ? 18 : 8)
+                if !usageMembers.isEmpty {
+                    usageSummaryBar
+                        .padding(.horizontal, 22)
+                        .padding(.bottom, 10)
+                }
             }.frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
             if details {
                 Divider()
@@ -336,6 +341,41 @@ struct Workspace: View {
                     Text("「强制清场」会立即下线所有未离席成员（包括心跳超时的残留席位），保留聊天记录。")
                 }
         }.font(.system(size:16)).buttonStyle(.plain).padding(.horizontal,22).frame(height:82)
+    }
+
+    private var usageMembers: [(member: Member, usage: UsageInfo)] {
+        m.online.compactMap { member in
+            guard let usage = member.managed?.usage, usage.hasData else { return nil }
+            return (member, usage)
+        }
+    }
+
+    private var usageSummaryBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 10))
+                Text("本会话消耗")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundColor(.secondary)
+            .fixedSize()
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(usageMembers, id: \.member.seat) { item in
+                        let skipCount = item.usage.skip_turns ?? 0
+                        let skipSuffix = skipCount > 0 ? " (\(skipCount)跳过)" : ""
+                        Text("\(item.member.seat) · \(item.usage.compactText)\(skipSuffix)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.05), in: Capsule())
+                            .help("\(item.member.seat) \(item.member.display_name)：\(item.usage.detailTooltip)")
+                    }
+                }
+            }
+        }
     }
 
     private func pickGlobalWorkspace() {

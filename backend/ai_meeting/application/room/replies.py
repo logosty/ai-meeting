@@ -31,6 +31,7 @@ class RepliesMixin:
         conclusion: bool = False,
         ack_seq: int | None = None,
         suppress_broadcast: bool = False,
+        usage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """在常驻聊天室或指定子任务线程提交回复，自动推进线程阶段并在结束后让全员回到待命。"""
         text = (content or "").strip()
@@ -121,6 +122,8 @@ class RepliesMixin:
                         "free_discussion": False,
                         "broadcasted": False,
                     }
+                if isinstance(usage, dict) and usage:
+                    chat_meta["usage"] = dict(usage)
                 reply_seq = self._append_msg(
                     conn,
                     channel_id=channel_id,
@@ -454,6 +457,8 @@ class RepliesMixin:
                 receipt.update(chat_extra)
             if thread_id:
                 meta = {"task_id": task_id, "submitted_type": norm_type, "receipt": receipt}
+                if isinstance(usage, dict) and usage:
+                    meta["usage"] = dict(usage)
                 if is_result:
                     meta["pending"] = [th["host_seat"]]
                 conn.execute(

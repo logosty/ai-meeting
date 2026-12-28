@@ -2123,3 +2123,111 @@ async def test_prompt_roster_only_sent_on_change_or_reset(tmp_path: Path) -> Non
     worker._last_sent_roster = ""
     p7 = worker._build_prompt(msg, first_turn=False)
     assert "当前在线席位：" in p7
+
+
+def test_usage_normalization_and_kiro_fallback(tmp_path: Path) -> None:
+    """验证各 CLI 消耗标准化口径及 Kiro 本地积分尾读降级。"""
+    from ai_meeting.launcher.usage import normalize_turn_usage
+
+    # Antigravity: inputTokens 是新增未缓存输入，总输入需加 cachedReadTokens
+    agy, _ = normalize_turn_usage(
+        "agy",
+        {"inputTokens": 2369, "cachedReadTokens": 14631, "outputTokens": 47, "thoughtTokens": 43},
+    )
+    assert agy == {
+        "input_tokens": 17000,
+        "cached_input_tokens": 14631,
+        "output_tokens": 47,
+        "thought_tokens": 43,
+    }
+
+    # Codex: 取 last 单轮值，不取 total
+    codex, _ = normalize_turn_usage(
+        "codex",
+        {
+            "total": {"inputTokens": 35161, "cachedInputTokens": 29003, "outputTokens": 50},
+            "last": {"inputTokens": 17675, "cachedInputTokens": 17483, "outputTokens": 8, "reasoningOutputTokens": 0},
+        },
+    )
+    assert codex == {
+        "input_tokens": 17675,
+        "cached_input_tokens": 17483,
+        "output_tokens": 8,
+    }
+
+    # TRAE: 无缓存字段时不写入 cached_input_tokens，避免误显示 0%缓存
+    trae, _ = normalize_turn_usage(
+        "trae",
+        {"totalTokens": 24582, "inputTokens": 24479, "outputTokens": 103, "thoughtTokens": 48},
+    )
+    assert trae == {
+        "input_tokens": 24479,
+        "output_tokens": 103,
+        "thought_tokens": 48,
+    }
+    assert "cached_input_tokens" not in trae
+
+    # Kiro: 本地尾读 messages.jsonl 的 credits 与 contextUsage
+    sess_dir = tmp_path / "sessions" / "group1" / "sess_abc-123"
+    sess_dir.mkdir(parents=True)
+    msg_file = sess_dir / "messages.jsonl"
+    msg_file.write_text(
+        "\n".join([
+            json.dumps({"payload": {"type": "usage_summary", "promptTurnSummaries": [{"usage": 0.9577}]}}),
+            json.dumps({"payload": {"type": "session_metadata", "key": "contextUsage", "value": {"usagePercentage": 1.312}}}),
+            json.dumps({"payload": {"type": "usage_summary", "promptTurnSummaries": [{"usage": 0.13234}]}}),
+            json.dumps({"payload": {"type": "session_metadata", "key": "contextUsage", "value": {"usagePercentage": 1.356}}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    kiro, resolved = normalize_turn_usage("kiro", {}, cli_session_id="abc-123", kiro_home=tmp_path)
+    assert kiro == {"credits": 0.1323, "context_pct": 1.36}
+    assert resolved == msg_file
+
+    # 缺失会话文件时静默返回空字典
+    missing, _ = normalize_turn_usage("kiro", {}, cli_session_id="non-existent", kiro_home=tmp_path)
+    assert missing == {}
+
+
+async def test_usage_accumulate_and_history_exposure(tmp_path: Path) -> None:
+    """验证累计统计含 [SKIP]，且群聊/任务交卷仅向公开历史透出 usage。"""
+    from ai_meeting.launcher.usage import accumulate_usage
+
+    total: dict = {}
+    accumulate_usage(total, {"input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 50})
+    accumulate_usage(total, {"input_tokens": 1200, "cached_input_tokens": 1000, "output_tokens": 10}, skipped=True)
+    assert total == {
+        "turns": 2,
+        "skip_turns": 1,
+        "input_tokens": 2200,
+        "cached_input_tokens": 1800,
+        "output_tokens": 60,
+    }
+
+    _, chat, _ = _make_env(tmp_path)
+    member = await chat.join_channel(channel_id="lobby", seat="A", display_name="Codex")
+    chat_usage = {"input_tokens": 17831, "cached_input_tokens": 17672, "output_tokens": 117}
+    await chat.submit_reply(channel_id="lobby", binding=member["binding"], content="群聊回复", usage=chat_usage)
+
+    # 线程任务交卷场景
+    await chat.user_send(channel_id="lobby", text="审查一下", mode="review", target_seats=["A"])
+    task_event = await chat.wait_next(channel_id="lobby", binding=member["binding"], wait_seconds=2)
+    assert task_event["action"] == "TASK"
+    task_usage = {"credits": 0.42, "context_pct": 2.5}
+    await chat.submit_reply(
+        channel_id="lobby",
+        binding=member["binding"],
+        content="审查结论",
+        thread_id=task_event["thread_id"],
+        task_id=task_event["task_id"],
+        msg_type=task_event["reply_type"],
+        usage=task_usage,
+    )
+
+    hist = chat.get_public_history(channel_id="lobby", limit=20)["messages"]
+    chat_msg = next(m for m in hist if m["content"] == "群聊回复")
+    task_msg = next(m for m in hist if m["content"] == "审查结论")
+    assert chat_msg["usage"] == chat_usage
+    assert task_msg["usage"] == task_usage
+    assert "meta_json" not in chat_msg
+    assert "receipt" not in task_msg
