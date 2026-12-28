@@ -780,6 +780,10 @@ async def test_codex_app_server_persistent_soft_interrupt_and_delegate(
                 write({{"method": "turn/started", "params": {{"threadId": "thr-codex-1", "turn": {{"id": tid, "status": "inProgress"}}}}}})
                 if "SLEEP_TEST" in text:
                     continue
+                if "FAILED_TURN" in text:
+                    write({{"method": "item/completed", "params": {{"item": {{"type": "agentMessage", "text": "错误前的中间旁白"}}}}}})
+                    write({{"method": "turn/completed", "params": {{"turn": {{"id": tid, "status": "failed", "error": {{"message": "模拟失败"}}}}}}}})
+                    continue
                 if "DELEGATE_TEST" in text:
                     write({{"method": "item/completed", "params": {{"threadId": "thr-codex-1", "turnId": tid, "item": {{"id": "i1", "type": "agentMessage", "text": "过渡旁白"}}}}}})
                     write({{"method": "item/started", "params": {{"threadId": "thr-codex-1", "turnId": tid, "item": {{"id": "i2", "type": "commandExecution", "command": "am contact B '查一下' --delegate"}}}}}})
@@ -853,6 +857,10 @@ async def test_codex_app_server_persistent_soft_interrupt_and_delegate(
 
     logs = launcher.read_logs(member_id=spawned["member_id"])
     assert logs["resume_command"] == "codex resume thr-codex-1"
+    await chat.user_send(channel_id="lobby", text="FAILED_TURN", mode="qa", target_seats=["A"])
+    worker = launcher._workers[spawned["member_id"]]
+    await _wait_until(lambda: not worker.running and "模拟失败" in worker.last_error)
+    assert not any("错误前的中间旁白" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
     await launcher.shutdown()
 
 
@@ -1615,7 +1623,12 @@ async def test_host_interrupt_seat_and_manual_stop_task(
     mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_int",
         session_id="conv-int",
-        handler_body="continue",
+        handler_body="""
+            if "NEW_MESSAGE" in prompt:
+                send_text("独立消息已处理")
+                finish(rid)
+            continue
+        """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
 
@@ -1635,7 +1648,7 @@ async def test_host_interrupt_seat_and_manual_stop_task(
         await launcher.interrupt_seat(channel_id="lobby", seat="B", binding=host["binding"])
 
     # 派发任务给 C，运行中由主持中断
-    await chat.user_send(channel_id="lobby", text="停不下来的任务", mode="qa", target_seats=["C"])
+    original = await chat.user_send(channel_id="lobby", text="停不下来的任务", mode="qa", target_seats=["C"])
     await _wait_until(lambda: launcher._workers[c["member_id"]].running)
     res = await launcher.interrupt_seat(channel_id="lobby", seat="C", binding=host["binding"])
     assert res["stopped"] is True
@@ -1646,25 +1659,53 @@ async def test_host_interrupt_seat_and_manual_stop_task(
     await asyncio.sleep(0.25)
     assert launcher._workers[c["member_id"]].running is False
 
+    await chat.cancel_thread(thread_id=original["thread"]["thread_id"])
+    await chat.user_send(channel_id="lobby", text="NEW_MESSAGE", mode="chat", target_seats=["C"])
+    await _wait_until(lambda: any(
+        m["content"] == "独立消息已处理" for m in chat.get_public_history(channel_id="lobby")["messages"]
+    ))
+    assert not launcher._workers[c["member_id"]]._read_session()["tasks"]
     await launcher.shutdown()
 
 
 def test_record_shell_command_boundaries_and_resolve_binary_skips_proxy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证 shell 命令边界正则防误判，以及 resolve_binary 不触发系统代理探测。"""
+    """验证 shell 命令解析防误判，以及 resolve_binary 不触发系统代理探测。"""
     from ai_meeting.launcher import adapters
 
     r1 = adapters.TurnResult()
     adapters._record_shell_command(r1, 'rg "am leave" backend/')
     adapters._record_shell_command(r1, 'echo "不要调用 am leave"')
     adapters._record_shell_command(r1, 'rg "am --delegate" tests/')
+    adapters._record_shell_command(r1, "echo '示例：foo; am leave && exit'")
+    adapters._record_shell_command(r1, "echo '示例; am contact B hello --delegate'")
     assert r1.left is False and r1.delegated is False
 
     r2 = adapters.TurnResult()
     adapters._record_shell_command(r2, "am send 'bye' && am leave")
     adapters._record_shell_command(r2, "am -s s1 contact B '核查' --delegate")
     assert r2.left is True and r2.delegated is True
+
+    r3 = adapters.TurnResult()
+    adapters._record_shell_command(r3, "/bin/zsh -lc 'am --session abc leave'")
+    assert r3.left
+
+    r4 = adapters.TurnResult()
+    adapters._record_shell_command(r4, "am --session=abc leave")
+    assert r4.left is True
+
+    r5 = adapters.TurnResult()
+    adapters._record_shell_command(r5, "am --channel=lobby --session=s1 contact B '核查' --delegate")
+    assert r5.delegated is True
+
+    r6 = adapters.TurnResult()
+    adapters._record_shell_command(r6, "/bin/zsh -l -c 'am leave'")
+    assert r6.left is True
+
+    r7 = adapters.TurnResult()
+    adapters._record_shell_command(r7, "bash -e -c \"am contact B '核查' --delegate\"")
+    assert r7.delegated is True
 
     called = False
 
@@ -1753,3 +1794,139 @@ async def test_worker_survives_send_turn_exception_and_processes_next_message(
         lambda: any("已恢复并回复" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
     )
     await launcher.shutdown()
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+async def test_spawn_rolls_back_after_join(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure) -> None:
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", sys.executable)
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(tmp_path))
+
+    async def fail_tags(**kwargs):
+        assert chat.get_online_member_by_seat(channel_id="lobby", seat="A")
+        raise failure()
+
+    monkeypatch.setattr(chat, "set_seat_tags", fail_tags)
+    with pytest.raises(failure):
+        await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A", tags=["主要负责人"])
+    assert not chat.get_public_status("lobby")["online_members"]
+    assert not launcher._workers
+    await launcher.shutdown()
+
+
+@pytest.mark.parametrize("tool", ["codex", "acp"])
+async def test_cancel_session_start_reaps_process(tmp_path: Path, tool: str) -> None:
+    from ai_meeting.launcher.adapters import AcpPersistentSession, CodexAppServerSession
+
+    binary = str(_write_mock_script(tmp_path / "stalled", "import time; time.sleep(30)"))
+    if tool == "codex":
+        session = CodexAppServerSession(binary=binary, cwd=str(tmp_path), model="default")
+    else:
+        session = AcpPersistentSession(cmd=[binary], cwd=str(tmp_path), model="default", tool_label="mock")
+    task = asyncio.create_task(session.start())
+    try:
+        await _wait_until(lambda: session._proc is not None)
+        proc = session._proc
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert proc.returncode is not None
+        assert session._proc is None
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await session.close()
+
+
+async def test_wrapup_redirect_preserves_next_cancel_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ai_meeting.launcher.adapters import AcpPersistentSession, TurnResult
+
+    binary = _make_agy_acp_mock(tmp_path / "mock_wrap", handler_body="continue")
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(binary))
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(tmp_path))
+    events = []
+
+    async def hold_turn(self, *, cancel_event, **kwargs):
+        events.append(cancel_event)
+        await asyncio.wait_for(cancel_event.wait(), 5)
+        return TurnResult(cancelled=True)
+
+    monkeypatch.setattr(AcpPersistentSession, "send_turn", hold_turn)
+    spawned = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+    worker = launcher._workers[spawned["member_id"]]
+    seq = chat.latest_channel_seq("lobby")
+    monkeypatch.setattr(chat, "get_free_discussion_convergence_state", lambda **kw: {"eligible": True, "latest_seq": seq})
+    wrap = asyncio.create_task(worker.run_wrapup_turn(latest_seq=seq))
+    try:
+        await _wait_until(lambda: len(events) == 1)
+        await chat.user_send(channel_id="lobby", text="新指令", mode="chat", target_seats=["A"])
+        await _wait_until(lambda: len(events) == 2)
+        assert not await wrap
+        assert events[0].is_set() and not events[1].is_set()
+        assert worker.stop_turn() and events[1].is_set()
+    finally:
+        await launcher.shutdown()
+        await asyncio.gather(wrap, return_exceptions=True)
+
+
+@pytest.mark.parametrize("op", ["spawn", "dismiss", "interrupt"])
+def test_host_commands_require_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str) -> None:
+    from ai_meeting import cli
+
+    monkeypatch.setenv("AI_MEETING_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("AM_SESSION", raising=False)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.setattr(sys, "argv", ["am", op, "B"])
+    with pytest.raises(ValueError, match="主持人操作需要入席会话"):
+        cli.run()
+
+
+async def test_acp_done_raw_input_overrides_active_title(tmp_path: Path) -> None:
+    """验证 ACP tool_call ACTIVE 仅含占位 title 时，DONE 阶段的 rawInput 不被旧 title 覆盖。"""
+    from ai_meeting.launcher.adapters import AcpPersistentSession
+
+    binary = _make_agy_acp_mock(
+        tmp_path / "mock_acp_cmd",
+        session_id="conv-cmd",
+        handler_body="""
+            write({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "conv-cmd",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-1",
+                        "title": "Bash",
+                        "kind": "execute",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            write({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "conv-cmd",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-1",
+                        "title": "Bash",
+                        "kind": "execute",
+                        "status": "completed",
+                        "rawInput": {"command": "am contact B '核查' --delegate"},
+                    },
+                },
+            })
+            send_text("已委派")
+            finish(rid)
+        """,
+    )
+    session = AcpPersistentSession(cmd=[str(binary), "acp", "--dangerously-skip-permissions"], cwd=str(tmp_path), model="default", tool_label="mock")
+    try:
+        result = await session.send_turn(prompt="测试")
+        assert result.status == "SUCCESS"
+        assert result.delegated is True
+    finally:
+        await session.close()

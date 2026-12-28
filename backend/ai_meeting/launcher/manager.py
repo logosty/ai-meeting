@@ -571,7 +571,7 @@ class LauncherManager:
             self._workers[member_id] = worker
             task = worker.start()
             task.add_done_callback(lambda _: self._workers.pop(member_id, None))
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             self._workers.pop(member_id, None)
             await self.chat.force_leave_member(
                 channel_id=channel_id,

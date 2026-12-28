@@ -61,6 +61,9 @@ async def serve() -> None:
         "cli-models": launcher.list_models,
         "save-preset": chat.save_cli_preset,
         "delete-preset": chat.delete_cli_preset,
+        "desktop-spawn": launcher.spawn_seat,
+        "desktop-dismiss": launcher.dismiss_seat,
+        "desktop-interrupt": launcher.interrupt_seat,
         "spawn": launcher.spawn_seat,
         "dismiss": launcher.dismiss_seat,
         "interrupt": launcher.interrupt_seat,
@@ -92,6 +95,8 @@ async def serve() -> None:
                     stop.set()
                     result = {"ok": True}
                 else:
+                    if op in ("spawn", "dismiss", "interrupt") and not args.get("binding"):
+                        raise MeetingError(ErrorCode.FORBIDDEN, "主持人操作需要入席凭据。", http_status=403)
                     handler = routes.get(op)
                     if handler is None:
                         raise MeetingError(ErrorCode.INVALID_PAYLOAD, f"不支持的操作：{op}")

@@ -14,7 +14,7 @@ from typing import Any
 
 from ai_meeting.application.chatroom import ChatRoomService
 from ai_meeting.domain.errors import MeetingError
-from ai_meeting.launcher.adapters import BaseCliAdapter, BasePersistentSession
+from ai_meeting.launcher.adapters import BaseCliAdapter, BasePersistentSession, TurnResult
 
 _KEEPALIVE_INTERVAL_SECONDS = 15.0
 _WAIT_SLICE_SECONDS = 25
@@ -352,6 +352,64 @@ class SeatWorker:
             return False
         return True
 
+    async def _execute_locked_turn(
+        self, prompt: str, *, since_seq: int, phase: str,
+        active_thread_id: str = "", active_task_id: str = "",
+    ) -> tuple[TurnResult | None, str]:
+        """在持有轮次锁期间统一管理普通回复和收口的中断、会话及清理。"""
+        cancel_event = asyncio.Event()
+        self._cancel_event = cancel_event
+        self._cancel_reason = ""
+        self._active_thread_id = active_thread_id
+        self._active_task_id = active_task_id
+        self.running = True
+        self.last_error = ""
+        self.phase = phase
+        stop = asyncio.Event()
+        keepalive = asyncio.create_task(self._keepalive_loop(stop))
+        sentinel = asyncio.create_task(self._interrupt_sentinel_loop(
+            stop, active_thread_id=active_thread_id, active_task_id=active_task_id, since_seq=since_seq,
+        ))
+        try:
+            if self._warmup_task is not None:
+                await self._warmup_task
+            session = await self._ensure_cli_session()
+            if cancel_event.is_set():
+                return TurnResult(cancelled=True, status="CANCELLED"), self._cancel_reason
+            turn = await session.send_turn(
+                prompt=prompt, on_event=self._on_adapter_event, cancel_event=cancel_event,
+            )
+            if turn.conversation_id and not self._pending_cwd_reload:
+                self.cli_session_id = turn.conversation_id
+            if not turn.cancelled and (turn.status == "ERROR" or (turn.error and turn.status != "SUCCESS")):
+                raise RuntimeError(turn.error or "CLI 轮次失败")
+            self._first_turn_sent = not self._pending_cwd_reload
+            return turn, self._cancel_reason
+        except Exception as exc:
+            self.last_error = str(exc)
+            self._append_log("error", f"执行轮次失败：{exc}")
+            old, self._cli_session = self._cli_session, None
+            self._first_turn_sent = False
+            if old is not None:
+                try:
+                    await old.close()
+                except Exception as close_error:
+                    self._append_log("error", f"回收 CLI 会话失败：{close_error}")
+            return None, self._cancel_reason
+        finally:
+            stop.set()
+            keepalive.cancel()
+            sentinel.cancel()
+            await asyncio.gather(keepalive, sentinel, return_exceptions=True)
+            self.running = False
+            self.phase = ""
+            self._cancel_event = None
+            self._cancel_reason = ""
+            self._active_thread_id = ""
+            self._active_task_id = ""
+            self.last_turn_finished_at = time.monotonic()
+            await self._apply_pending_cwd_reload()
+
     async def run_wrapup_turn(self, *, latest_seq: int) -> bool:
         """在自由讨论收敛静默后，由主持人单独补发一次不二次广播的最终结论。"""
         if self.stopped or self.running or self.debouncing or self._turn_lock.locked():
@@ -372,63 +430,11 @@ class SeatWorker:
                 "请结合本轮全部讨论以及你上一条发言之后的最新勘误/补充，直接输出一份面向用户的最终汇总结论（不要调用 am send 或 am reply）。\n"
                 "注意：本次总结不会再次广播给其他 AI；若你此前已完整准确地输出过终版结论且后续没有任何新修订，请仅输出 [SKIP]。"
             )
-            self._cancel_event = asyncio.Event()
-            self._cancel_reason = ""
-            self._active_thread_id = ""
-            self._active_task_id = ""
-            wrapup_since_seq = self.chat.latest_channel_seq(self.channel_id)
-            keepalive_stop = asyncio.Event()
-            keepalive_task = asyncio.create_task(self._keepalive_loop(keepalive_stop))
-            sentinel_task = asyncio.create_task(
-                self._interrupt_sentinel_loop(
-                    keepalive_stop,
-                    active_thread_id="",
-                    active_task_id="",
-                    since_seq=wrapup_since_seq,
-                )
+            turn, _ = await self._execute_locked_turn(
+                prompt, since_seq=latest_seq, phase="整理最终结论…"
             )
-            self.running = True
-            self.last_error = ""
-            self.phase = "整理最终结论…"
-            turn = None
-            try:
-                if self._warmup_task is not None and not self._warmup_task.done():
-                    await self._warmup_task
-                cli_session = await self._ensure_cli_session()
-                turn = await cli_session.send_turn(
-                    prompt=prompt,
-                    on_event=self._on_adapter_event,
-                    cancel_event=self._cancel_event,
-                )
-                self._first_turn_sent = True
-            except Exception as exc:
-                self.last_error = str(exc)
-                self._append_log("error", f"自动收口总结失败：{exc}")
-                return False
-            finally:
-                keepalive_stop.set()
-                keepalive_task.cancel()
-                sentinel_task.cancel()
-                try:
-                    await asyncio.gather(keepalive_task, sentinel_task, return_exceptions=True)
-                except Exception:
-                    pass
-                self.running = False
-                self.phase = ""
-                self._cancel_event = None
-                self._cancel_reason = ""
-                self._active_thread_id = ""
-                self._active_task_id = ""
-                self.last_turn_finished_at = time.monotonic()
-                await self._apply_pending_cwd_reload()
-
             if self.stopped or turn is None or turn.cancelled:
                 return False
-            if turn.conversation_id:
-                self.cli_session_id = turn.conversation_id
-            if turn.error:
-                self.last_error = turn.error
-                self._append_log("error", turn.error)
             text = turn.response.strip()
             if not text or self._is_skip_reply(text):
                 self._append_log("worker", "自由讨论收敛，主持人确认无需重复总结")
@@ -604,125 +610,79 @@ class SeatWorker:
                         break
                     batch_seqs = [event["seq"], *[e["seq"] for e in extra_events]]
 
-                state = self._read_session()
-                if action == "MESSAGE":
-                    state["ack"] = batch_seqs[-1]
-                elif action == "TASK":
-                    state.setdefault("tasks", {})[event["task_id"]] = [
-                        event["thread_id"],
-                        event.get("reply_type", "OPINION"),
-                    ]
-                self._write_session(state)
-
-                prev_msg_seq, prev_delegates = self.chat.latest_member_activity(self.channel_id, self.seat)
-                if action == "MESSAGE":
-                    if len(batch_seqs) > 1:
-                        seq_desc = ", ".join(f"#{s}" for s in batch_seqs)
-                        event_log = f"收到 MESSAGE #{event.get('seq')}（合并共 {len(batch_seqs)} 条：{seq_desc}）"
-                    else:
-                        event_log = f"收到 MESSAGE #{event.get('seq')}"
-                else:
-                    event_log = f"收到 TASK {event.get('task_id')}"
-                self._append_log(
-                    "event",
-                    event_log,
-                    action=action,
-                    content=str(event.get("content") or event.get("topic") or "")[:300],
-                )
-
-                first_turn = not self._first_turn_sent
-                turn_since_seq = (
-                    self.chat.latest_channel_seq(self.channel_id)
-                    if action == "TASK"
-                    else batch_seqs[-1]
-                )
-                if action == "TASK":
-                    active_thread_id = str(event.get("thread_id") or "")
-                    active_task_id = str(event.get("task_id") or "")
-                elif pending_task_retry is not None:
-                    active_thread_id = pending_task_retry[1]
-                    active_task_id = pending_task_retry[0]
-                else:
-                    active_thread_id = ""
-                    active_task_id = ""
-                prompt = self._build_prompt(
-                    event,
-                    first_turn=first_turn,
-                    pending_task_id=(pending_task_retry[0] if (action == "MESSAGE" and pending_task_retry) else ""),
-                    extra_events=extra_events or None,
-                )
-
-                self._cancel_event = asyncio.Event()
-                self._cancel_reason = ""
-                self._active_thread_id = active_thread_id
-                self._active_task_id = active_task_id
-                keepalive_stop = asyncio.Event()
-                keepalive_task = asyncio.create_task(self._keepalive_loop(keepalive_stop))
-                sentinel_task = asyncio.create_task(
-                    self._interrupt_sentinel_loop(
-                        keepalive_stop,
-                        active_thread_id=active_thread_id,
-                        active_task_id=active_task_id,
-                        since_seq=turn_since_seq,
-                    )
-                )
-                self.running = True
-                self.last_error = ""
-                self.phase = "思考与回复中…"
-                cancel_reason = ""
-                turn = None
-                turn_failed = False
-                try:
-                    async with self._turn_lock:
-                        if self._warmup_task is not None and not self._warmup_task.done():
-                            await self._warmup_task
-                        cli_session = await self._ensure_cli_session()
-                        turn = await cli_session.send_turn(
-                            prompt=prompt,
-                            on_event=self._on_adapter_event,
-                            cancel_event=self._cancel_event,
-                        )
-                        self._first_turn_sent = True
-                except Exception as exc:
-                    turn_failed = True
-                    self.last_error = str(exc)
-                    self._append_log("error", f"执行轮次失败：{exc}")
-                finally:
-                    cancel_reason = self._cancel_reason
-                    keepalive_stop.set()
-                    keepalive_task.cancel()
-                    sentinel_task.cancel()
-                    try:
-                        await asyncio.gather(keepalive_task, sentinel_task, return_exceptions=True)
-                    except Exception:
-                        pass
-                    self.running = False
-                    self.phase = ""
-                    self._cancel_event = None
-                    self._cancel_reason = ""
-                    self._active_thread_id = ""
-                    self._active_task_id = ""
-                    self.last_turn_finished_at = time.monotonic()
-                    await self._apply_pending_cwd_reload()
-
-                if turn_failed or turn is None:
-                    old = self._cli_session
-                    self._cli_session = None
-                    if old is not None:
-                        try:
-                            await old.close()
-                        except Exception:
-                            pass
+                # 收口可能还在执行，先通知其停止，再接管轮次状态。
+                if self.running:
+                    self.stop_turn(reason="redirect")
+                async with self._turn_lock:
                     if self.stopped:
                         break
+                    if action == "TASK" and not self.chat.is_task_active(event["task_id"]):
+                        continue
+                    state = self._read_session()
+                    if pending_task_retry and not self.chat.is_task_active(pending_task_retry[0]):
+                        state.get("tasks", {}).pop(pending_task_retry[0], None)
+                        pending_task_retry = None
+                        skip_task_id = None
+                        self._append_log("worker", "原任务已结束，清除补交状态")
+                    if action == "MESSAGE":
+                        state["ack"] = batch_seqs[-1]
+                    elif action == "TASK":
+                        # 上一轮失败时写入的消息游标不能随无关任务交卷。
+                        state.pop("ack", None)
+                        state.setdefault("tasks", {})[event["task_id"]] = [
+                            event["thread_id"],
+                            event.get("reply_type", "OPINION"),
+                        ]
+                    self._write_session(state)
+
+                    prev_msg_seq, prev_delegates = self.chat.latest_member_activity(self.channel_id, self.seat)
+                    if action == "MESSAGE":
+                        if len(batch_seqs) > 1:
+                            seq_desc = ", ".join(f"#{s}" for s in batch_seqs)
+                            event_log = f"收到 MESSAGE #{event.get('seq')}（合并共 {len(batch_seqs)} 条：{seq_desc}）"
+                        else:
+                            event_log = f"收到 MESSAGE #{event.get('seq')}"
+                    else:
+                        event_log = f"收到 TASK {event.get('task_id')}"
+                    self._append_log(
+                        "event",
+                        event_log,
+                        action=action,
+                        content=str(event.get("content") or event.get("topic") or "")[:300],
+                    )
+
+                    first_turn = not self._first_turn_sent
+                    turn_since_seq = (
+                        self.chat.latest_channel_seq(self.channel_id)
+                        if action == "TASK"
+                        else batch_seqs[-1]
+                    )
+                    if action == "TASK":
+                        active_thread_id = str(event.get("thread_id") or "")
+                        active_task_id = str(event.get("task_id") or "")
+                    elif pending_task_retry is not None:
+                        active_thread_id = pending_task_retry[1]
+                        active_task_id = pending_task_retry[0]
+                    else:
+                        active_thread_id = ""
+                        active_task_id = ""
+                    prompt = self._build_prompt(
+                        event,
+                        first_turn=first_turn,
+                        pending_task_id=(pending_task_retry[0] if (action == "MESSAGE" and pending_task_retry) else ""),
+                        extra_events=extra_events or None,
+                    )
+
+                    turn, cancel_reason = await self._execute_locked_turn(
+                        prompt, since_seq=turn_since_seq, phase="思考与回复中…",
+                        active_thread_id=active_thread_id, active_task_id=active_task_id,
+                    )
+                if self.stopped:
+                    break
+                if turn is None:
+                    # 失败不确认消息、不交卷，由原有消息重投和任务租约机制重试。
                     await asyncio.sleep(1.0)
                     continue
-
-                if turn.conversation_id:
-                    self.cli_session_id = turn.conversation_id
-                if turn.error:
-                    self.last_error = turn.error
-                    self._append_log("error", turn.error)
                 if turn.cancelled:
                     reason = cancel_reason or "manual"
                     if reason == "removed":
@@ -746,6 +706,10 @@ class SeatWorker:
                             if skip_task_id == tid:
                                 skip_task_id = None
                         else:
+                            if pending_task_retry:
+                                state.get("tasks", {}).pop(pending_task_retry[0], None)
+                                state.pop("ack", None)
+                                self._write_session(state)
                             pending_task_retry = None
                             skip_task_id = None
                             if len(batch_seqs) > 1:
@@ -787,8 +751,10 @@ class SeatWorker:
                         self._append_log("worker", "本轮执行已手动停止，继续在线待命")
                     continue
                 if turn.left:
-                    self._append_log("worker", "AI 已执行离席指令，托管结束")
-                    break
+                    member = self.chat.get_online_member_by_seat(channel_id=self.channel_id, seat=self.seat)
+                    if not member or member["member_id"] != self.member_id:
+                        self._append_log("worker", "AI 已执行离席指令，托管结束")
+                        break
 
                 after_msg_seq, after_delegates = self.chat.latest_member_activity(self.channel_id, self.seat)
                 state = self._read_session()
@@ -934,6 +900,7 @@ class SeatWorker:
             self.phase = ""
             if self._warmup_task is not None and not self._warmup_task.done():
                 self._warmup_task.cancel()
+                await asyncio.gather(self._warmup_task, return_exceptions=True)
             if self._cli_session is not None:
                 try:
                     await self._cli_session.close()

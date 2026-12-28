@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
@@ -194,6 +195,16 @@ class ParsedIntent:
     target_path: str
 
 
+def _seat_mentions(text: str, *, at_only: bool = False) -> list[str]:
+    """按出现顺序提取单字母席位，忽略代码注解等多字符名称。"""
+    seats = []
+    for match in _MENTION_RE.finditer(text):
+        seat = match[1] or ("" if at_only else match[2])
+        if len(seat) == 1:
+            seats.append(seat.upper())
+    return list(dict.fromkeys(seats))
+
+
 def parse_user_intent(
     text: str,
     online_seats: list[str],
@@ -209,11 +220,7 @@ def parse_user_intent(
     online_set = set(normalized_online)
 
     # 1. 解析 @提及 与席位指向
-    mentioned: list[str] = []
-    for m in _MENTION_RE.finditer(text):
-        tok = (m.group(1) or m.group(2) or "").upper()
-        if tok in online_set and tok not in mentioned:
-            mentioned.append(tok)
+    mentioned = [seat for seat in _seat_mentions(text) if seat in online_set]
 
     # 2. 解析主持人
     host_seat: str | None = explicit_host.strip().upper() if explicit_host and explicit_host.strip() else None
@@ -249,7 +256,7 @@ def parse_user_intent(
     # 5. 解析参与席位
     if explicit_targets:
         participants = [t.strip().upper() for t in explicit_targets if t and t.strip()]
-    elif directed := list(dict.fromkeys(m[1].upper() for m in _MENTION_RE.finditer(text) if m[1] and len(m[1]) == 1)):
+    elif directed := _seat_mentions(text, at_only=True):
         participants = directed
     elif kind == "QA" and mentioned:
         participants = mentioned
@@ -1302,7 +1309,12 @@ class ChatRoomService:
             )[0]
         for old_id in replaced_ids:
             self._release_member_state(old_id)
-        await self._after_commit(channel_id)
+        try:
+            await self._after_commit(channel_id)
+        except (Exception, asyncio.CancelledError):
+            if adapter_type == "managed_cli":
+                await self.force_leave_member(channel_id=channel_id, member_id=member_id, reason="SPAWN_FAILED")
+            raise
         return {
             "ok": True,
             "channel_id": channel_id,
@@ -2517,7 +2529,7 @@ class ChatRoomService:
                 if target_seats:
                     targets = self._validate_targets(target_seats, online)
                 else:
-                    mentions = {match[1].upper() for match in _MENTION_RE.finditer(body) if match[1] and len(match[1]) == 1}
+                    mentions = _seat_mentions(body, at_only=True)
                     # 未点名时默认提醒全体在线席位；显式 @ 了离线席位时保持空列表，避免误唤醒全员。
                     targets = [seat for seat in online if seat in mentions] if mentions else online
                 seq = self._append_msg(
@@ -2550,7 +2562,7 @@ class ChatRoomService:
                 host_seat = channel_host
                 others = [seat for seat in online_seats if seat != channel_host]
                 body = body[:directed.start(2)].rstrip()
-            has_mentions = any(_MENTION_RE.finditer(body))
+            has_mentions = bool(_seat_mentions(body))
             default_host: str | None = None
             if channel_host:
                 if mode in ("discuss", "review"):

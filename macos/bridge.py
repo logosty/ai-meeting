@@ -74,6 +74,8 @@ def dispatch(root, op, args):
         "spawn", "dismiss", "interrupt", "stop-turn", "member-logs", "proxy-config",
     }:
         raise ValueError("不支持的操作")
+    if op in {"spawn", "dismiss", "interrupt"}:
+        op = "desktop-" + op
     return request(root, op, args)
 
 

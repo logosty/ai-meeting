@@ -205,7 +205,9 @@ def run():
         args["channel_id"] = channel
     if op == "discussion":
         args["enabled"] = args["enabled"] == "on"
-    if op in ("spawn", "dismiss", "interrupt") and session:
+    if op in ("spawn", "dismiss", "interrupt"):
+        if not session:
+            raise ValueError("主持人操作需要入席会话，请用 am -s 会话号 操作")
         key = hashlib.sha256(json.dumps([session, channel]).encode()).hexdigest()
         path = root / "sessions" / key
         if not path.exists():

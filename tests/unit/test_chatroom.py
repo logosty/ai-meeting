@@ -468,3 +468,8 @@ async def test_code_annotations_do_not_trigger_seat_mentions(tmp_path: Path) -> 
     # 单字母离线席位 @Z 仍应保持空通知列表
     offline_res = await svc.user_send(text="@Z 请看这里", mode="chat")
     assert offline_res["notified"] == []
+
+    await svc.set_channel_host(channel_id="lobby", seat="A")
+    qa = await svc.user_send(text="解释 @Transactional 和 @Override", mode="qa")
+    assert qa["thread"]["host_seat"] == "A"
+    assert qa["thread"]["phase"] == "SYNTHESIZING"

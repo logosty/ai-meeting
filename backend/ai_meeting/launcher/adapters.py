@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -308,7 +309,7 @@ def _extract_command_text(raw_input: Any, title: str = "") -> str:
             if isinstance(val, str) and val.strip():
                 return val.strip()
             if isinstance(val, list) and val:
-                return " ".join(str(x) for x in val).strip()
+                return shlex.join(str(x) for x in val)
     elif isinstance(raw_input, str) and raw_input.strip():
         return raw_input.strip()
     return (title or "").strip()
@@ -329,12 +330,44 @@ class TurnResult:
     commands_run: list[str] = field(default_factory=list)
 
 
-_AM_LEAVE_RE = re.compile(
-    r"(?:^|[;&|\n]\s*)(?:\S+=\S+\s+)*(?:[\w./~-]+/)?am(?:\s+-(?:s|c)\s+\S+)*\s+leave(?:\s|$|[;&|])"
-)
-_AM_DELEGATE_RE = re.compile(
-    r"(?:^|[;&|\n]\s*)(?:\S+=\S+\s+)*(?:[\w./~-]+/)?am(?:\s+-(?:s|c)\s+\S+)*\s+contact\b[^\n;&|]*--delegate(?:\s|$|[;&|])"
-)
+def _am_commands(command: str, depth: int = 0):
+    """仅识别命令位置的 am，保留引号中的参数边界。"""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return
+    words: list[str] = []
+    for token in [*tokens, ";"]:
+        if not re.fullmatch(r"[;&|\n]+", token):
+            words.append(token)
+            continue
+        args, words = words, []
+        while args and re.match(r"^[a-zA-Z_]\w*=", args[0]):
+            args.pop(0)
+        if not args:
+            continue
+        program = Path(args.pop(0)).name
+        if program in {"sh", "zsh", "bash"} and depth < 3:
+            for idx, arg in enumerate(args):
+                if arg == "--" or not arg.startswith("-") or arg.startswith("--"):
+                    break
+                if arg == "-c" or "c" in arg[1:]:
+                    if idx + 1 < len(args):
+                        yield from _am_commands(args[idx + 1], depth + 1)
+                    break
+        elif program == "am":
+            while args:
+                if args[0] in {"-s", "-c", "--session", "--channel"}:
+                    args = args[2:]
+                elif args[0].startswith(("--session=", "--channel=", "-s=", "-c=")):
+                    args = args[1:]
+                else:
+                    break
+            if args:
+                yield args
 
 
 def _record_shell_command(
@@ -353,10 +386,11 @@ def _record_shell_command(
             return
         seen_ids.add(call_id)
     result.commands_run.append(cmd)
-    if _AM_DELEGATE_RE.search(cmd):
-        result.delegated = True
-    if _AM_LEAVE_RE.search(cmd):
-        result.left = True
+    for args in _am_commands(cmd):
+        if args[0] == "contact" and "--delegate" in args[1:]:
+            result.delegated = True
+        elif args == ["leave"]:
+            result.left = True
 
 
 async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -952,7 +986,7 @@ class AcpPersistentSession(BasePersistentSession):
 
             await self._configure_model(session_result)
             self._initialized = True
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await self.close()
             raise
 
@@ -996,6 +1030,7 @@ class AcpPersistentSession(BasePersistentSession):
             final_chunks: list[str] = []
             saw_tool = False
             seen_call_ids: set[str] = set()
+            pending_commands: dict[str, str] = {}
 
             async def _emit(entry: dict[str, Any]) -> None:
                 if on_event is not None:
@@ -1074,8 +1109,17 @@ class AcpPersistentSession(BasePersistentSession):
                                 state = "DONE"
                             else:
                                 state = "ACTIVE"
-                            cmd_text = _extract_command_text(raw_input, title)
-                            if cmd_text:
+                            raw_cmd = _extract_command_text(raw_input)
+                            cmd_text = raw_cmd or (title or "").strip()
+                            if call_id and state == "ACTIVE":
+                                if raw_cmd:
+                                    pending_commands[call_id] = raw_cmd
+                                elif call_id not in pending_commands and cmd_text:
+                                    pending_commands[call_id] = cmd_text
+                            if state == "DONE":
+                                cached = pending_commands.pop(call_id, "")
+                                cmd_text = raw_cmd or cached or cmd_text
+                            if raw_status in ("completed", "done") and cmd_text:
                                 _record_shell_command(
                                     result,
                                     cmd_text,
@@ -1158,24 +1202,19 @@ class AcpPersistentSession(BasePersistentSession):
                             pass
                         try:
                             await asyncio.wait_for(read_task, timeout=_soft_cancel_timeout())
-                        except (TimeoutError, asyncio.CancelledError, Exception):
-                            read_task.cancel()
-                            await self.close()
-                            try:
-                                await read_task
-                            except (asyncio.CancelledError, Exception):
-                                pass
-                    else:
-                        cancel_task.cancel()
-                        try:
-                            await cancel_task
                         except asyncio.CancelledError:
-                            pass
+                            await self.close()
+                            raise
+                        except Exception:
+                            await self.close()
+                    else:
+                        await read_task
             finally:
-                if cancel_task is not None and not cancel_task.done():
-                    cancel_task.cancel()
-                if not read_task.done():
-                    read_task.cancel()
+                tasks = [read_task] if cancel_task is None else [read_task, cancel_task]
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
             if soft_cancelled:
                 result.cancelled = True
@@ -1191,6 +1230,8 @@ class AcpPersistentSession(BasePersistentSession):
                 result.error = _truncate(err_text or f"{self._tool_label} ACP 提前退出（码 {rc}）", 500)
                 result.status = "ERROR"
                 await self.close()
+            if result.status == "ERROR":
+                result.response = ""
             return result
 
 
@@ -1364,7 +1405,7 @@ class CodexAppServerSession(BasePersistentSession):
                 self._session_id = tid
 
             self._initialized = True
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await self.close()
             raise
 
@@ -1410,6 +1451,7 @@ class CodexAppServerSession(BasePersistentSession):
             tail_deltas: list[str] = []
             saw_tool = False
             seen_call_ids: set[str] = set()
+            pending_commands: dict[str, str] = {}
             active_turn_id = ""
             turn_id_ready = asyncio.Event()
 
@@ -1522,7 +1564,13 @@ class CodexAppServerSession(BasePersistentSession):
                             tail_messages.clear()
                             tail_deltas.clear()
                             command = str(item.get("command") or "")
-                            _record_shell_command(result, command, seen_ids=seen_call_ids, call_id=item_id)
+                            if state == "ACTIVE" and item_id:
+                                pending_commands[item_id] = command
+                            elif state == "DONE":
+                                command = command or pending_commands.get(item_id, "")
+                                pending_commands.pop(item_id, None)
+                                if item.get("exitCode") in (None, 0) and item.get("status", "completed") == "completed":
+                                    _record_shell_command(result, command, seen_ids=seen_call_ids, call_id=item_id)
                             output = str(item.get("aggregatedOutput") or "")
                             await _emit(
                                 {
@@ -1668,31 +1716,22 @@ class CodexAppServerSession(BasePersistentSession):
                         if interrupted_sent:
                             try:
                                 await asyncio.wait_for(read_task, timeout=_soft_cancel_timeout())
-                            except (TimeoutError, asyncio.CancelledError, Exception):
-                                read_task.cancel()
+                            except asyncio.CancelledError:
                                 await self.close()
-                                try:
-                                    await read_task
-                                except (asyncio.CancelledError, Exception):
-                                    pass
+                                raise
+                            except Exception:
+                                await self.close()
                         else:
                             read_task.cancel()
                             await self.close()
-                            try:
-                                await read_task
-                            except (asyncio.CancelledError, Exception):
-                                pass
                     else:
-                        cancel_task.cancel()
-                        try:
-                            await cancel_task
-                        except asyncio.CancelledError:
-                            pass
+                        await read_task
             finally:
-                if cancel_task is not None and not cancel_task.done():
-                    cancel_task.cancel()
-                if not read_task.done():
-                    read_task.cancel()
+                tasks = [read_task] if cancel_task is None else [read_task, cancel_task]
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
             if soft_cancelled:
                 result.cancelled = True
@@ -1711,6 +1750,8 @@ class CodexAppServerSession(BasePersistentSession):
                 result.error = _truncate(err_text or f"Codex app-server 提前退出（码 {rc}）", 500)
                 result.status = "ERROR"
                 await self.close()
+            if result.status == "ERROR":
+                result.response = ""
             return result
 
 
