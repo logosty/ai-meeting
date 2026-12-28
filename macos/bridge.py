@@ -46,23 +46,24 @@ def dispatch(root, op, args):
         return {"ok": True, "started": True}
     if op == "snapshot":
         channel = args["channel_id"]
-        if not args.get("start") and not (root / "am.sock").exists():
+        start = bool(args.get("start"))
+        if not start and not (root / "am.sock").exists():
             raise ValueError("本地服务已停止")
-        if args.get("start"):
+        if start:
             ensure_server_version(root)
         try:
-            rooms = request(root, "channels", {"desktop": True})
+            rooms = request(root, "channels", {"desktop": True}, start=start)
         except ValueError as exc:
-            if "unexpected keyword" in str(exc):
+            if start and "unexpected keyword" in str(exc):
                 ensure_server_version(root)
-                rooms = request(root, "channels", {"desktop": True})
+                rooms = request(root, "channels", {"desktop": True}, start=start)
             else:
                 raise
         if not any(r["channel_id"] == channel for r in rooms):
             channel = "lobby"
         target = {"channel_id": channel}
-        state = request(root, "status", dict(target, desktop=True))
-        history = request(root, "history", dict(target, limit=100))
+        state = request(root, "status", dict(target, desktop=True), start=start)
+        history = request(root, "history", dict(target, limit=100), start=start)
         # 界面仅使用席位状态，避免心跳秒数使未变化的消息列表持续重绘。
         for member in state["online_members"]:
             member.pop("idle_s", None)
@@ -76,7 +77,8 @@ def dispatch(root, op, args):
         raise ValueError("不支持的操作")
     if op in {"spawn", "dismiss", "interrupt"}:
         op = "desktop-" + op
-    return request(root, op, args)
+    # 只有显式启动或重连允许拉起服务，排队中的窗口操作不能撤销停服。
+    return request(root, op, args, start=False)
 
 
 def main():

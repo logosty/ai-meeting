@@ -28,6 +28,7 @@ from ai_meeting.launcher.adapters import (
     normalize_proxy_config,
 )
 from ai_meeting.launcher.worker import SeatWorker
+from ai_meeting.storage.logs import tail_lines
 
 MODEL_CACHE_TTL_SECONDS = 5 * 3600
 MODEL_CACHE_SETTING_KEY = "cli_models_cache"
@@ -70,6 +71,9 @@ class LauncherManager:
         self._fd_monitor_task: asyncio.Task[None] | None = None
         self._wrapup_triggered_after_seq: dict[str, int] = {}
         self._wrapup_tasks: set[asyncio.Task[bool]] = set()
+        self._detected_proxy = ""
+        self._proxy_expires = 0.0
+        self._proxy_lock = asyncio.Lock()
         self._proxy_config: dict[str, Any] = default_proxy_config()
         self._load_models_cache()
         self._load_proxy_config()
@@ -789,14 +793,11 @@ class LauncherManager:
         worker = self._workers.get(mid)
         log_path = worker.log_path if worker is not None else (self.config.data_dir / "launcher_logs" / f"{mid}.jsonl")
         entries: list[dict[str, Any]] = []
-        if log_path.is_file():
-            clamped = max(1, min(int(limit), 300))
-            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-clamped:]
-            for line in lines:
-                try:
-                    entries.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
+        for line in tail_lines(log_path, max(1, min(int(limit), 300))):
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
         return {
             "ok": True,
             "member_id": mid,
@@ -809,13 +810,20 @@ class LauncherManager:
             "entries": entries,
         }
 
+    async def refresh_system_proxy(self) -> None:
+        """同一时间只允许一次后台探测，未配置或不可达的结果也缓存。"""
+        async with self._proxy_lock:
+            if time.monotonic() >= self._proxy_expires:
+                self._detected_proxy = await asyncio.to_thread(detect_system_proxy_url)
+                self._proxy_expires = time.monotonic() + 15
+
     def enrich_status(self, status: dict[str, Any]) -> dict[str, Any]:
         """为管理窗口状态视图补充 CLI 工具探测、模型缓存、代理配置和托管成员运行态。"""
         status["launcher_tools"] = self.list_tools()
         status["cli_models_cache"] = {k: list(v) for k, v in self._models_cache.items()}
         status["cli_models_updated_at"] = self._models_updated_at
         status["cli_proxy_config"] = dict(self._proxy_config)
-        status["detected_system_proxy"] = detect_system_proxy_url()
+        status["detected_system_proxy"] = self._detected_proxy
         for member in status.get("online_members", []):
             mid = member.get("member_id")
             if not mid:

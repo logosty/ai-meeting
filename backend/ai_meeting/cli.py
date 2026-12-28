@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from ai_meeting.config import default_data_dir
+from ai_meeting.storage.logs import rotate_if_needed
 
 
 def connect(root: Path, start: bool) -> socket.socket:
@@ -40,6 +41,7 @@ def connect(root: Path, start: bool) -> socket.socket:
         try:
             return dial()
         except offline:
+            rotate_if_needed(root / "server.log")
             with (root / "server.log").open("ab") as log:
                 proc = subprocess.Popen(
                     [sys.executable, "-I", "-B", "-m", "ai_meeting.local_server"],
@@ -56,14 +58,14 @@ def connect(root: Path, start: bool) -> socket.socket:
             raise ValueError(f"启动失败，请查看 {root / 'server.log'}") from None
 
 
-def request(root, op, args, *, raise_transient=False):
+def request(root, op, args, *, raise_transient=False, start=True):
     """只有等待可以安全重连，发送中断时禁止盲目重放。"""
     data = json.dumps([op, args], ensure_ascii=False).encode() + b"\n"
     if len(data) > 1024 * 1024:
         raise ValueError("请求过大")
     for attempt in range(3):
         try:
-            with connect(root, op != "stop") as client:
+            with connect(root, start and op != "stop") as client:
                 client.settimeout(90 if op == "wait" else (45 if op == "cli-models" else 15))
                 client.sendall(data)
                 with client.makefile("rb") as stream:
@@ -112,6 +114,7 @@ def parse():
     wait.add_argument("--skip", dest="skip_task_id")
     wait.add_argument("--forever", action="store_true", help="持续待命，忽略空闲休眠")
     sub.add_parser("send").add_argument("content")
+    sub.add_parser("progress", help="报告进度，保留托管器自动发送最终结论").add_argument("content")
     reply = sub.add_parser("reply")
     reply.add_argument("content")
     reply.add_argument("--task", dest="task_id")
@@ -192,6 +195,9 @@ def emit(result):
 def run():
     args = parse()
     op = args.pop("op")
+    if op == "progress":
+        op = "send"
+        args["msg_type"] = "PROGRESS"
     session = args.pop("session")
     channel = args.pop("channel")
     if os.getenv("AM_MANAGED_WORKER") == "1" and op in ("join", "wait"):

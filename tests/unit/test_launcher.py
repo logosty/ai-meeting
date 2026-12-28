@@ -524,6 +524,13 @@ async def test_shutdown_leaves_managed_seats_and_bridge_service_control(
 
             with pytest.raises(ValueError, match="本地服务已停止"):
                 bridge.dispatch(iso_root, "snapshot", {"channel_id": "lobby", "start": False})
+
+            import socket
+            with socket.socket(socket.AF_UNIX) as stale:
+                stale.bind(str(iso_root / "am.sock"))
+            with pytest.raises(ValueError, match="服务未运行"):
+                bridge.dispatch(iso_root, "snapshot", {"channel_id": "lobby", "start": False})
+            (iso_root / "am.sock").unlink()
         finally:
             bridge.dispatch(iso_root, "stop-service", {})
 

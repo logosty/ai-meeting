@@ -225,6 +225,7 @@ struct Bubble: View {
                     VStack(alignment: message.mine ? .trailing : .leading, spacing:6) {
                         HStack(spacing:8) {
                             Text(message.from).font(.system(size:13,weight:.semibold))
+                            if message.type == "PROGRESS" { Text("进度").font(.caption).foregroundColor(.secondary) }
                             if message.type == "RESULT" { Text("交付结果").font(.caption).foregroundColor(mint) }
                             if let targets = message.target_seats, !targets.isEmpty {
                                 Text(targets.map { "@\($0)" }.joined(separator: " "))

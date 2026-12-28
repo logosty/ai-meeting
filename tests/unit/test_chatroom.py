@@ -444,8 +444,10 @@ async def test_purge_cleared_history_removes_hidden_messages_and_resets_cursor(t
     assert purged_all["ok"] is True and purged_all["cleared_before_seq"] == 0
     assert svc.get_public_history(channel_id="lobby", limit=20)["messages"] == []
 
+    assert svc.latest_channel_seq("lobby") == latest_seq
     await svc.user_send(text="删空后的新消息", mode="chat", target_seats=["A"])
-    got = await svc.wait_next(binding=a, wait_seconds=1)
+    got = await svc.wait_next(binding=a, wait_seconds=1, ack_seq=1)
+    assert got["seq"] > latest_seq
     assert got["action"] == "MESSAGE" and got["content"] == "删空后的新消息"
 
 

@@ -38,9 +38,10 @@ def run_migrations(conn: sqlite3.Connection, migrations_dir: Path | None = None)
             continue
         sql = f.read_text(encoding="utf-8")
         with conn:
-            conn.executescript(sql)
+            # executescript 会先提交已有事务，必须在脚本内开启事务，版本记录与变更一并提交。
+            conn.executescript("BEGIN IMMEDIATE;\n" + sql)
             conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                 (ver, f.name, datetime.now(timezone.utc).isoformat()),
             )
         newly_applied.append(ver)

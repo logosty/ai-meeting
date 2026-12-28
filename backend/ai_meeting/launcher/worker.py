@@ -14,6 +14,7 @@ from typing import Any
 
 from ai_meeting.application.chatroom import ChatRoomService
 from ai_meeting.domain.errors import MeetingError
+from ai_meeting.storage.logs import rotate_if_needed
 from ai_meeting.launcher.adapters import BaseCliAdapter, BasePersistentSession, TurnResult
 
 _KEEPALIVE_INTERVAL_SECONDS = 15.0
@@ -257,8 +258,10 @@ class SeatWorker:
         entry: dict[str, Any] = {"ts": _now_iso(), "kind": kind, "detail": detail}
         entry.update({k: v for k, v in extra.items() if v is not None and v != ""})
         try:
-            with self.log_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+            rotate_if_needed(self.log_path, len(line))
+            with self.log_path.open("ab") as handle:
+                handle.write(line)
         except OSError:
             pass
 
@@ -300,7 +303,7 @@ class SeatWorker:
                 "2. 每轮事件已附带最新在线席位与主持人信息，无需调用 am status（仅中途需要确认状态变化时才调用）。\n"
                 "3. 禁止调用 am join、am wait 或 am --help / am <子命令> --help。\n"
                 "4. 仅在以下场景调用终端命令（无需加 -s / -c）：\n"
-                "   - 中途先报简短计划：`am send '简短计划'`\n"
+                "   - 中途报告进度仅用 `am progress '简短计划'`，最终结论仍直接输出。am send 会取消本轮聊天的自动发送。\n"
                 "   - 主持委派子任务：`am contact <席位> '内容' --delegate`（发起后直接简短说明并结束本轮，子结果会自动推送给你）\n"
                 "   - 公开提醒其他席位：`am contact <席位> '内容'`\n"
                 "   - 主持按需拉起临时席位：先 `am presets` 查看可用预设，再 `am spawn <预设名或ID> [--seat B] [--tags 标签...]`；完成后可 `am dismiss <席位>` 解散自己拉起的临时席位\n"
@@ -865,7 +868,7 @@ class SeatWorker:
                         for item in [event, *extra_events]
                     )
                     if (
-                        after_msg_seq == prev_msg_seq
+                        after_msg_seq <= prev_msg_seq
                         and turn.response.strip()
                         and batch_should_send
                     ):
@@ -891,6 +894,8 @@ class SeatWorker:
                                 self.last_error = exc.message
                                 self._append_log("error", f"自动发送回复失败：{exc.message}")
                     else:
+                        if after_msg_seq > prev_msg_seq and turn.response.strip() and batch_should_send:
+                            self._append_log("worker", "本轮已手动发言，跳过自动发送", seq=after_msg_seq)
                         state.pop("ack", None)
                         self._write_session(state)
         except asyncio.CancelledError:

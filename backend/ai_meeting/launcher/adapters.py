@@ -170,7 +170,7 @@ def _is_proxy_reachable(proxy_url: str, timeout: float = 0.2) -> bool:
             return False
         with socket.create_connection((host, port), timeout=timeout):
             return True
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 

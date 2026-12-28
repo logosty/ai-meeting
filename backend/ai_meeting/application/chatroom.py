@@ -731,10 +731,10 @@ class ChatRoomService:
 
     def _next_seq(self, conn: sqlite3.Connection, channel_id: str) -> int:
         row = conn.execute(
-            "SELECT COALESCE(MAX(seq), 0) AS m FROM chat_messages WHERE channel_id = ?",
+            "SELECT next_seq FROM chat_channels WHERE channel_id = ?",
             (channel_id,),
         ).fetchone()
-        return int(row["m"]) + 1 if row else 1
+        return int(row["next_seq"]) if row else 1
 
     def _append_msg(
         self,
@@ -808,7 +808,7 @@ class ChatRoomService:
         self.ensure_default_channel()
         with self.db.read() as conn:
             rows = conn.execute(
-                "SELECT channel_id, name, description, created_at, free_discussion, free_discussion_limit FROM chat_channels ORDER BY created_at ASC"
+                "SELECT channel_id, name, description, created_at, free_discussion, free_discussion_limit, next_seq FROM chat_channels ORDER BY created_at ASC"
             ).fetchall()
             out = []
             for r in rows:
@@ -836,7 +836,7 @@ class ChatRoomService:
                         "free_discussion": bool(r["free_discussion"]),
                         "free_discussion_limit": fd_limit,
                         "active_members": len(self._online_members(conn, cid)) if desktop else int(mcnt),
-                        **({"latest_seq": self._next_seq(conn, cid) - 1} if desktop else {}),
+                        **({"latest_seq": r["next_seq"] - 1} if desktop else {}),
                         "active_threads": int(tcnt),
                     }
                 )
@@ -1037,17 +1037,8 @@ class ChatRoomService:
                 (channel_id, cursor),
             )
             conn.execute("UPDATE chat_channels SET cleared_before_seq = 0 WHERE channel_id = ?", (channel_id,))
-            remaining_max_seq = self._next_seq(conn, channel_id) - 1
-            if remaining_max_seq < cursor:
-                conn.execute(
-                    "UPDATE chat_members SET last_delivered_seq = ? WHERE channel_id = ? AND last_delivered_seq > ?",
-                    (remaining_max_seq, channel_id, remaining_max_seq),
-                )
-        for key in [k for k in self._msg_deliveries if k[0] == channel_id and (k[2] <= cursor or k[2] > remaining_max_seq)]:
+        for key in [k for k in self._msg_deliveries if k[0] == channel_id and k[2] <= cursor]:
             del self._msg_deliveries[key]
-        for key in [k for k in self._pending_floor if k[0] == channel_id]:
-            if self._pending_floor[key] > remaining_max_seq:
-                self._pending_floor[key] = remaining_max_seq
         return {"ok": True, "deleted": deleted, "cleared_before_seq": 0}
 
     async def delete_channel(self, *, channel_id: str, created_at: str, latest_seq: int) -> dict[str, Any]:
@@ -1599,7 +1590,7 @@ class ChatRoomService:
         tracked_member_id: str | None = None
         try:
             while True:
-                # 查库前先记录通知版本，防止查库与等待之间的唤醒竞态
+                # 查库前先取得通知事件，防止查库与等待之间的唤醒竞态
                 token = self.notifier.current_token(notify_key)
                 next_retry_at: float | None = None
                 now_ts = self._now_ts()
@@ -1833,7 +1824,10 @@ class ChatRoomService:
                 chat_meta: dict[str, Any] = {}
                 need_limit_notice = False
                 fd_enabled, fd_limit = self._get_free_discussion_config(conn, channel_id)
-                if fd_enabled and suppress_broadcast:
+                if norm_type == "PROGRESS":
+                    # 进度只展示给用户，不消耗讨论额度，也不计入最终回复。
+                    chat_extra = {"free_discussion": fd_enabled, "broadcasted": False}
+                elif fd_enabled and suppress_broadcast:
                     chat_meta = {"free_discussion_wrapup": True}
                     chat_extra = {
                         "free_discussion": True,
@@ -1896,7 +1890,7 @@ class ChatRoomService:
                     sender_type="AI",
                     sender_seat=seat,
                     sender_name=name,
-                    msg_type="CHAT",
+                    msg_type="PROGRESS" if norm_type == "PROGRESS" else "CHAT",
                     content=text,
                     meta=chat_meta,
                     created_at=now,
@@ -2214,6 +2208,8 @@ class ChatRoomService:
                     else "立即续调 am wait。"
                 ),
             }
+            if norm_type == "PROGRESS" and not thread_id and not dissolve_pending:
+                receipt["next_step"] = "继续当前工作，托管席位完成后直接输出最终正文。"
             if dissolve_pending:
                 receipt["dissolve_pending"] = True
             if not thread_id:
@@ -3056,7 +3052,7 @@ class ChatRoomService:
             thread_id=thread_id, requester_seat=requester_seat, channel_id=channel_id
         )
 
-    def get_channel_state(self, channel_id: str = DEFAULT_CHANNEL_ID) -> dict[str, Any]:
+    def get_channel_state(self, channel_id: str = DEFAULT_CHANNEL_ID, *, desktop: bool = False) -> dict[str, Any]:
         """读取在线成员与活动线程，不加载聊天历史。"""
         now = self.clock.now()
         with self.db.read() as conn:
@@ -3126,11 +3122,15 @@ class ChatRoomService:
                 "members": members,
                 "removed_seats": removed_seats,
                 "threads": threads,
+                **({
+                    "global_workspace": self._read_global_workspace(conn),
+                    "cli_presets": self._read_cli_presets(conn),
+                } if desktop else {}),
             }
 
     def get_public_status(self, channel_id: str = DEFAULT_CHANNEL_ID, *, desktop: bool = False) -> dict[str, Any]:
         """供 am status 使用的紧凑在线状态视图。"""
-        st = self.get_channel_state(channel_id=channel_id)
+        st = self.get_channel_state(channel_id=channel_id, desktop=desktop)
         host_seat = st["channel"].get("host_seat", "")
         host_online = bool(host_seat) and any(
             m["seat"] == host_seat and m["online_status"] != "STALE" for m in st["members"]
@@ -3148,8 +3148,8 @@ class ChatRoomService:
                     "ide_defaults": st["ide_defaults"],
                     "removed_seats": st["removed_seats"],
                     "workspace_path": st["channel"].get("workspace_path") or "",
-                    "global_workspace": self.get_global_workspace(),
-                    "cli_presets": self.list_cli_presets(),
+                    "global_workspace": st["global_workspace"],
+                    "cli_presets": st["cli_presets"],
                 }
                 if desktop
                 else {}
@@ -3219,9 +3219,11 @@ class ChatRoomService:
     def get_global_workspace(self) -> str:
         """读取全局默认工作区目录。"""
         with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT value FROM app_settings WHERE key = 'default_workspace'"
-            ).fetchone()
+            return self._read_global_workspace(conn)
+
+    @staticmethod
+    def _read_global_workspace(conn: sqlite3.Connection) -> str:
+        row = conn.execute("SELECT value FROM app_settings WHERE key = 'default_workspace'").fetchone()
         return str(row["value"] or "") if row is not None else ""
 
     def set_global_workspace(self, *, workspace_path: str = "") -> dict[str, Any]:
@@ -3259,9 +3261,12 @@ class ChatRoomService:
     def list_cli_presets(self) -> list[dict[str, Any]]:
         """返回按排序排列的本机 CLI 启动预设列表。"""
         with self.db.read() as conn:
-            rows = conn.execute(
-                "SELECT * FROM cli_presets ORDER BY sort_order ASC, created_at ASC"
-            ).fetchall()
+            return self._read_cli_presets(conn)
+
+    def _read_cli_presets(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT * FROM cli_presets ORDER BY sort_order ASC, created_at ASC"
+        ).fetchall()
         return [self._preset_row_to_dict(r) for r in rows]
 
     def get_cli_preset(self, preset_id: str) -> dict[str, Any] | None:
@@ -3350,13 +3355,9 @@ class ChatRoomService:
             )
 
     def latest_channel_seq(self, channel_id: str) -> int:
-        """返回指定频道当前最大消息序号。"""
+        """返回频道已分配的最大序号，清理历史后仍可作为轮次游标。"""
         with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM chat_messages WHERE channel_id = ?",
-                (channel_id,),
-            ).fetchone()
-        return int(row["max_seq"]) if row is not None else 0
+            return self._next_seq(conn, channel_id) - 1
 
     def is_task_active(self, task_id: str) -> bool:
         """判断任务及其所属线程当前是否仍处于有效进行中状态。"""

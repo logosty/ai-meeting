@@ -230,6 +230,7 @@ actor Client {
     }
 
     func call<T: Decodable>(_ payload: Data, as: T.Type) throws -> T {
+        try Task.checkCancellation()
         if process?.isRunning != true { try launch() }
         guard let input, let output else { throw LocalError(text: "本地客户端未启动") }
         do {
@@ -305,6 +306,7 @@ struct Draft {
     @Published var search = ""
     @Published var rooms: [Room] = []
     @Published private(set) var countdown: [String:Int] = [:]
+    private var serviceGeneration = 0
     private var deletions: [String:Task<Void,Never>] = [:]
     var title: String { rooms.first { $0.id == room }?.name ?? "主聊天室" }
     var workspacePath: String { snapshot?.state.workspace_path ?? "" }
@@ -359,7 +361,7 @@ struct Draft {
     var online: [Member] { members.filter(\.active) }
     var jobs: [Job] { snapshot?.state.active_threads ?? [] }
     var messages: [Message] { snapshot?.history.messages ?? [] }
-    var connected: Bool { snapshot != nil && connectionError == nil }
+    var connected: Bool { !serviceStopped && snapshot != nil && connectionError == nil }
     var host: String { snapshot?.state.host_seat ?? "" }
     var hostName: String {
         guard !host.isEmpty else { return "未指定" }
@@ -435,22 +437,27 @@ struct Draft {
                 guard !Task.isCancelled else { return }
                 countdown[id] = seconds
             }
+            guard !serviceStopped, !Task.isCancelled else { return }
             defer {
-                countdown[id] = nil
-                deletions[id] = nil
+                if !Task.isCancelled {
+                    countdown[id] = nil
+                    deletions[id] = nil
+                }
             }
             do {
                 // 始终使用点击时的频道和消息版本，切换频道不改变删除目标。
                 let args: [String:Any] = ["channel_id":id, "created_at":target.created_at, "latest_seq":seq]
                 let request = try JSONSerialization.data(withJSONObject:["delete",args])
                 _ = try await client.call(request, as:Receipt.self)
+                guard !Task.isCancelled else { return }
                 drafts[id] = nil
                 rooms.removeAll { $0.id == id && $0.created_at == target.created_at }
                 toast("已删除频道 #\(id)")
             } catch {
+                guard !Task.isCancelled else { return }
                 self.error = "频道 #\(id) · \(error.localizedDescription)"
             }
-            await refresh(start:true)
+            await refresh()
         }
     }
 
@@ -465,26 +472,26 @@ struct Draft {
     }
 
     func refresh(start: Bool = false) async {
-        if !start && serviceStopped { return }
-        if start { serviceStopped = false }
+        guard !serviceStopped else { return }
+        let generation = serviceGeneration
         if refreshing || (!start && connectionError != nil) { return }
         refreshing = true
         let id = room
         defer {
             refreshing = false
-            if room != id { Task { await refresh(start: true) } }
+            if generation == serviceGeneration && room != id { Task { await refresh(start: true) } }
         }
         do {
             let args: [String:Any] = ["channel_id": id, "start": start]
             let data = try JSONSerialization.data(withJSONObject: ["snapshot", args])
             let response = try await client.call(data, as: Snapshot.self)
-            guard room == id else { return }
+            guard generation == serviceGeneration, room == id else { return }
             if connectionError != nil { connectionError = nil }
             if rooms != response.rooms { rooms = response.rooms }
             if response.state.channel_id != id { select(response.state.channel_id); return }
             if snapshot != response { snapshot = response }
         } catch {
-            if room == id {
+            if generation == serviceGeneration && room == id {
                 let text = error.localizedDescription
                 if text.contains("服务已停止") || text.contains("服务未运行") {
                     snapshot = nil
@@ -494,20 +501,29 @@ struct Draft {
         }
     }
 
+    private func beginStopping() {
+        serviceGeneration += 1
+        serviceStopped = true
+        for task in deletions.values { task.cancel() }
+        deletions.removeAll()
+        countdown.removeAll()
+    }
+
     func stopService() {
         guard !busy else { return }
         busy = true
+        beginStopping()
         Task {
             do {
                 let data = try JSONSerialization.data(withJSONObject: ["stop-service", [:]])
                 _ = try await client.call(data, as: Receipt.self)
                 busy = false
-                serviceStopped = true
                 snapshot = nil
                 connectionError = "本地服务已停止"
                 toast("本地服务已停止")
             } catch {
                 busy = false
+                serviceStopped = false
                 self.error = error.localizedDescription
             }
         }
@@ -533,6 +549,7 @@ struct Draft {
     }
 
     func stopServiceAndWait() async {
+        beginStopping()
         guard let data = try? JSONSerialization.data(withJSONObject: ["stop-service", [:]]) else { return }
         _ = try? await client.call(data, as: Receipt.self)
         serviceStopped = true
@@ -601,7 +618,7 @@ struct Draft {
     }
 
     func perform(_ op: String, _ params: [String:Any] = [:], success: @escaping (Receipt) -> Void = { _ in }) {
-        guard !busy else { return }
+        guard !busy, !serviceStopped else { return }
         busy = true
         var args = params
         if !["create", "cancel", "ide-tags", "save-preset", "delete-preset", "cli-models", "stop-turn", "member-logs", "global-workspace", "proxy-config"].contains(op) {

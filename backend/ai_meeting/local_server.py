@@ -6,7 +6,9 @@ import inspect
 import json
 import os
 import signal
+import sys
 from contextlib import closing
+from pathlib import Path
 
 from ai_meeting import __version__ as SERVER_VERSION
 from ai_meeting.application.chatroom import ChatRoomService
@@ -15,6 +17,24 @@ from ai_meeting.domain.enums import ErrorCode
 from ai_meeting.domain.errors import MeetingError
 from ai_meeting.launcher import LauncherManager
 from ai_meeting.storage.database import Database
+from ai_meeting.storage.logs import rotate_if_needed
+
+
+async def rotate_server_log(path: Path) -> None:
+    """轮转 CLI 重定向的服务日志，并将两个输出描述符切换到新文件。"""
+    while True:
+        try:
+            if not path.exists() or not os.path.samestat(os.fstat(2), path.stat()):
+                return
+            if rotate_if_needed(path):
+                sys.stdout.flush()
+                sys.stderr.flush()
+                with path.open("ab") as stream:
+                    os.dup2(stream.fileno(), 1)
+                    os.dup2(stream.fileno(), 2)
+        except OSError:
+            pass
+        await asyncio.sleep(10)
 
 
 async def serve() -> None:
@@ -25,6 +45,7 @@ async def serve() -> None:
     # 启动锁只管冷启动，运行锁保证存活期间只有一个通知器。
     lock = (root / "server.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    log_task = asyncio.create_task(rotate_server_log(root / "server.log"))
     chat = ChatRoomService(db=Database(cfg.db_path), config=cfg)
     launcher = LauncherManager(chat=chat, config=cfg)
     launcher.start_background_tasks()
@@ -37,6 +58,9 @@ async def serve() -> None:
         res = chat.set_global_workspace(workspace_path=workspace_path)
         res["reloaded"] = await launcher.sync_global_workspace()
         return res
+
+    async def member_logs(*, member_id: str, limit: int = 80):
+        return await asyncio.to_thread(launcher.read_logs, member_id=member_id, limit=limit)
 
     routes = {
         "ping": lambda: {"ok": True, "server_version": SERVER_VERSION},
@@ -68,7 +92,7 @@ async def serve() -> None:
         "dismiss": launcher.dismiss_seat,
         "interrupt": launcher.interrupt_seat,
         "stop-turn": launcher.stop_turn,
-        "member-logs": launcher.read_logs,
+        "member-logs": member_logs,
         "proxy-config": launcher.set_proxy_config,
     }
     stop = asyncio.Event()
@@ -123,6 +147,7 @@ async def serve() -> None:
                     elif inspect.isawaitable(result):
                         result = await result
                     if op == "status" and args.get("desktop") and isinstance(result, dict):
+                        await launcher.refresh_system_proxy()
                         launcher.enrich_status(result)
                     elif op == "remove" and isinstance(result, dict):
                         removed_mid = result.get("member_id")
@@ -160,6 +185,8 @@ async def serve() -> None:
         if connections:
             await asyncio.wait(connections, timeout=1)
     finally:
+        log_task.cancel()
+        await asyncio.gather(log_task, return_exceptions=True)
         await launcher.shutdown()
         socket_path.unlink(missing_ok=True)
         lock.close()
