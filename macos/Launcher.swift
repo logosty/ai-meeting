@@ -68,6 +68,7 @@ struct WorkspaceBar: View {
 }
 
 struct PresetsEditor: View {
+    static let panelWidth: CGFloat = 720
     @EnvironmentObject var m: Meeting
     @Environment(\.dismiss) private var dismiss
     @State private var selectedId = ""
@@ -234,19 +235,17 @@ struct PresetsEditor: View {
             }
             Divider()
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Picker("CLI 工具", selection: $tool) {
-                        ForEach(Meeting.toolOrder, id: \.self) { key in
-                            Text(m.toolDisplayName(key)).tag(key)
-                        }
+                if currentToolAvailable && Meeting.quotaTools.contains(tool) {
+                    QuotaBadge(tool: tool, model: model)
+                }
+                Picker("CLI 工具", selection: $tool) {
+                    ForEach(Meeting.toolOrder, id: \.self) { key in
+                        Text(m.toolDisplayName(key)).tag(key)
                     }
-                    .pickerStyle(.segmented)
-                    .onChange(of: tool) { newTool in
-                        handleToolChanged(newTool)
-                    }
-                    if currentToolAvailable && Meeting.quotaTools.contains(tool) {
-                        QuotaBadge(tool: tool, model: model)
-                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: tool) { newTool in
+                    handleToolChanged(newTool)
                 }
                 if !currentToolAvailable, let hint = currentToolInfo?.hint, !hint.isEmpty {
                     Text(hint)
@@ -267,7 +266,7 @@ struct PresetsEditor: View {
                 if !models.isEmpty {
                     ScrollView(.vertical) {
                         LazyVGrid(
-                            columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)],
+                            columns: [GridItem(.adaptive(minimum: 144), spacing: 6)],
                             spacing: 6
                         ) {
                             ForEach(models) { item in
@@ -289,12 +288,12 @@ struct PresetsEditor: View {
                                         )
                                 }
                                 .buttonStyle(.plain)
-                                .help(item.id)
+                                .help("\(item.label) · \(item.id)")
                             }
                         }
                         .padding(6)
                     }
-                    .frame(maxHeight: 160)
+                    .frame(height: 154)
                     .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
                 }
                 if !availableEfforts.isEmpty {
@@ -374,7 +373,7 @@ struct PresetsEditor: View {
         var width: CGFloat = 0
         for item in items {
             let size = (item.label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 13)]).width + 32
-            if output.isEmpty || width + size > 500 {
+            if output.isEmpty || width + size > Self.panelWidth - 52 {
                 output.append([])
                 width = 0
             }

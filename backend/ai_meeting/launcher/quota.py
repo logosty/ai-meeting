@@ -6,12 +6,13 @@ import logging
 from datetime import datetime
 from typing import Any
 
-from ai_meeting.launcher.adapters import AgyAdapter, CodexAdapter, TraeAdapter, build_runtime_env
+from ai_meeting.launcher.adapters import AgyAdapter, CodexAdapter, KiroAdapter, TraeAdapter, build_runtime_env
 from ai_meeting.launcher.app_server import read_app_server
+from ai_meeting.launcher.kiro_quota import kiro_usage
 from ai_meeting.launcher.session import _terminate_process_group
 
 _LOG = logging.getLogger(__name__)
-_ADAPTERS = {"agy": AgyAdapter, "codex": CodexAdapter, "trae": TraeAdapter}
+_ADAPTERS = {"agy": AgyAdapter, "codex": CodexAdapter, "kiro": KiroAdapter, "trae": TraeAdapter}
 
 
 async def _agy_usage(binary: str, proxy: dict) -> list[dict]:
@@ -67,6 +68,8 @@ async def read_quotas(tools: list[str], proxy: dict) -> dict[str, Any]:
             binary = _ADAPTERS[tool]().probe()["path"]
             if not binary:
                 return []
+            if tool == "kiro":
+                return await kiro_usage(binary, proxy)
             if tool == "agy":
                 return await _agy_usage(binary, proxy)
             return _rate_limits(await read_app_server(binary, tool, proxy, "account/rateLimits/read", 12))

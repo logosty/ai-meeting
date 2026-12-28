@@ -294,8 +294,10 @@ struct Draft {
     private let client = Client()
     // 额度查询可能等待外部 CLI，避免占用聊天与派单的串行通道。
     let quotaClient = Client()
+    let kiroQuotaClient = Client()
     @Published var quotaCache: [String: QuotaSnapshot] = [:]
     @Published var quotaLoading = Set<String>()
+    @Published var quotaMinute = Int(Date().timeIntervalSince1970 / 60)
     var quotaAttempts: [String: Date] = [:]
     private var refreshing = false
     private var drafts: [String: Draft] = [:]
@@ -478,6 +480,8 @@ struct Draft {
 
     func refresh(start: Bool = false) async {
         guard !serviceStopped else { return }
+        let minute = Int(Date().timeIntervalSince1970 / 60)
+        if quotaMinute != minute { quotaMinute = minute }
         let generation = serviceGeneration
         if refreshing || (!start && connectionError != nil) { return }
         refreshing = true

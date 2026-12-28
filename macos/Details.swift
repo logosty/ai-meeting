@@ -82,7 +82,8 @@ struct PanelView: View {
     @State private var proxyTools: Set<String> = Set(Meeting.toolOrder)
     private var width: CGFloat {
         switch panel {
-        case .tags, .defaults, .presets: return 560
+        case .tags, .defaults: return 560
+        case .presets: return PresetsEditor.panelWidth
         case .logs: return 620
         case .preferences: return 520
         default: return 440
