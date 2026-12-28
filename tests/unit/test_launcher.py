@@ -1679,7 +1679,7 @@ def test_record_shell_command_boundaries_and_resolve_binary_skips_proxy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证 shell 命令解析防误判，以及 resolve_binary 不触发系统代理探测。"""
-    from ai_meeting.launcher import adapters
+    from ai_meeting.launcher import adapters, proxy, runtime
 
     r1 = adapters.TurnResult()
     adapters._record_shell_command(r1, 'rg "am leave" backend/')
@@ -1721,8 +1721,8 @@ def test_record_shell_command_boundaries_and_resolve_binary_skips_proxy(
         called = True
         raise AssertionError("resolve_binary 不应触发代理探测")
 
-    monkeypatch.setattr(adapters, "_build_proxy_env", _fail_proxy)
-    monkeypatch.setattr(adapters, "detect_system_proxy_url", _fail_proxy)
+    monkeypatch.setattr(runtime, "_build_proxy_env", _fail_proxy)
+    monkeypatch.setattr(proxy, "detect_system_proxy_url", _fail_proxy)
     assert adapters.resolve_binary("python3") is not None
     assert called is False
 
