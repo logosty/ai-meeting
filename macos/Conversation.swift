@@ -233,6 +233,8 @@ struct Timeline: View {
 struct Bubble: View {
     let message: Message
     @EnvironmentObject var m: Meeting
+    @State private var copied = false
+    @State private var hoveringCopy = false
     private var seatLabel: String { message.seat.flatMap { $0.isEmpty ? nil : $0 } ?? "AI" }
     private var detectedIde: IdeKind? {
         if let ide = IdeKind.detect(tool: nil, displayName: message.from) {
@@ -275,21 +277,31 @@ struct Bubble: View {
                             Text("#\(message.seq)").font(.system(size:11, design:.monospaced)).foregroundColor(.secondary)
                             Text(message.time).font(.system(size:11)).foregroundColor(.secondary)
                         }
-                        Text(message.content).font(.system(size:14)).lineSpacing(4)
-                            .textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
-                            .padding(.horizontal,13).padding(.vertical,10)
-                            .background(message.mine ? ink.opacity(0.12) : Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:12))
-                        if !message.mine, let usage = message.usage, usage.hasData {
-                            HStack(spacing: 4) {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 9))
-                                Text(usage.compactText)
-                                    .font(.system(size: 10.5, design: .monospaced))
+                        Group {
+                            if message.mine {
+                                Text(message.content).font(.system(size:14)).lineSpacing(4)
+                                    .textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                            } else {
+                                MarkdownView(content: message.content)
                             }
-                            .foregroundColor(.secondary.opacity(0.75))
-                            .padding(.leading, 4)
-                            .help(usage.detailTooltip)
                         }
+                        .padding(.horizontal,13).padding(.vertical,10)
+                        .background(message.mine ? ink.opacity(0.12) : Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:12))
+                        HStack(spacing: 8) {
+                            if !message.mine, let usage = message.usage, usage.hasData {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 9))
+                                    Text(usage.compactText)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                }
+                                .foregroundColor(.secondary.opacity(0.75))
+                                .help(usage.detailTooltip)
+                            }
+                            copyButton
+                        }
+                        .padding(.leading, message.mine ? 0 : 4)
+                        .padding(.trailing, message.mine ? 4 : 0)
                     }
                     if !message.mine { Spacer(minLength:28) }
                 }
@@ -300,6 +312,28 @@ struct Bubble: View {
                 Button("指定给 \(seat) 席") { m.draft.target = seat }
             }
         }
+    }
+
+    private var copyButton: some View {
+        Button {
+            m.copy(message.content)
+            copied = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                copied = false
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 11))
+                .foregroundColor(copied ? mint : .secondary.opacity(hoveringCopy ? 0.95 : 0.55))
+                .padding(4)
+                .background(
+                    hoveringCopy ? Color.primary.opacity(0.06) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 5)
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { hoveringCopy = $0 }
+        .help(copied ? "已复制" : "复制消息内容")
     }
 }
 
