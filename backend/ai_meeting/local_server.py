@@ -8,20 +8,20 @@ import os
 import signal
 from contextlib import closing
 
+from ai_meeting import __version__ as SERVER_VERSION
 from ai_meeting.application.chatroom import ChatRoomService
 from ai_meeting.config import AppConfig
+from ai_meeting.domain.enums import ErrorCode
 from ai_meeting.domain.errors import MeetingError
 from ai_meeting.launcher import LauncherManager
 from ai_meeting.storage.database import Database
-
-
-SERVER_VERSION = "3.11"
 
 
 async def serve() -> None:
     os.umask(0o077)
     cfg = AppConfig()
     root = cfg.data_dir
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     # 启动锁只管冷启动，运行锁保证存活期间只有一个通知器。
     lock = (root / "server.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -49,6 +49,7 @@ async def serve() -> None:
         "post": chat.user_send, "host": chat.set_channel_host,
         "ide-tags": chat.set_ide_default_tags,
         "tags": chat.set_seat_tags, "discussion": chat.set_free_discussion,
+        "host-spawn": chat.set_allow_host_spawn,
         "clear": chat.clear_channel, "purge-history": chat.purge_cleared_history, "seats": chat.set_seat_limit,
         "delete": chat.delete_channel, "create": chat.create_channel, "channels": chat.list_channels,
         "end": chat.dissolve_channel, "cancel": chat.cancel_thread,
@@ -56,10 +57,13 @@ async def serve() -> None:
         "workspace": update_channel_workspace,
         "global-workspace": update_global_workspace,
         "cli-presets": lambda: {"ok": True, "presets": chat.list_cli_presets(), "tools": launcher.list_tools()},
+        "presets": launcher.list_available_presets,
         "cli-models": launcher.list_models,
         "save-preset": chat.save_cli_preset,
         "delete-preset": chat.delete_cli_preset,
         "spawn": launcher.spawn_seat,
+        "dismiss": launcher.dismiss_seat,
+        "interrupt": launcher.interrupt_seat,
         "stop-turn": launcher.stop_turn,
         "member-logs": launcher.read_logs,
         "proxy-config": launcher.set_proxy_config,
@@ -88,7 +92,10 @@ async def serve() -> None:
                     stop.set()
                     result = {"ok": True}
                 else:
-                    result = routes[op](**args)
+                    handler = routes.get(op)
+                    if handler is None:
+                        raise MeetingError(ErrorCode.INVALID_PAYLOAD, f"不支持的操作：{op}")
+                    result = handler(**args)
                     if op == "wait":
                         async with asyncio.TaskGroup() as group:
                             pending = group.create_task(wait_event(result))
@@ -120,6 +127,12 @@ async def serve() -> None:
                             launcher.stop_seat(result["channel_id"], result["seat"])
                     elif op == "end" and args.get("force") and isinstance(result, dict):
                         launcher.stop_channel(result.get("channel_id") or args.get("channel_id") or "lobby")
+                    elif op == "cancel" and isinstance(result, dict):
+                        launcher.interrupt_thread(str(result.get("thread_id") or args.get("thread_id") or ""))
+                    elif op == "delete" and isinstance(result, dict):
+                        launcher.stop_channel(result.get("channel_id") or args.get("channel_id") or "")
+                    elif op == "purge-history" and isinstance(result, dict):
+                        launcher.reset_channel_wrapup(result.get("channel_id") or args.get("channel_id") or "")
             except MeetingError as exc:
                 result = {"error": exc.message, "code": exc.code.value}
             except (TimeoutError, ConnectionError):
@@ -128,8 +141,11 @@ async def serve() -> None:
                 import traceback
                 traceback.print_exc()
                 result = {"error": "本地服务异常，请查看 server.log"}
-            writer.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")
-            await writer.drain()
+            try:
+                writer.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")
+                await writer.drain()
+            except (ConnectionError, OSError):
+                pass
 
     socket_path = root / "am.sock"
     socket_path.unlink(missing_ok=True)

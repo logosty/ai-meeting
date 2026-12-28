@@ -31,6 +31,14 @@ struct Details: View {
                     }.font(.caption)
                     Text("本轮广播 \(data.history.free_discussion_used) / \(data.history.free_discussion_limit)").font(.caption).foregroundColor(.secondary)
                 }
+                HStack {
+                    Label("允许主持自动拉起", systemImage: "bolt.badge.a").font(.system(size: 13, weight: .medium))
+                    Spacer()
+                    Toggle("", isOn: Binding(get: { m.snapshot?.state.allow_host_spawn ?? true },
+                                             set: { m.perform("host-spawn", ["enabled": $0]) }))
+                        .labelsHidden().toggleStyle(.switch)
+                        .controlSize(.small).disabled(m.busy || !m.connected)
+                }.help("开启后，当前频道主持人可通过 am spawn 拉起临时托管 CLI 席位协助干活")
                 Divider()
                 HStack {
                     Text("进行中的任务").font(.system(size:14,weight:.semibold))

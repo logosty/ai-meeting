@@ -45,14 +45,25 @@ struct CliModelsResponse: Decodable {
     let updated_at: Double?
 }
 
+private enum SharedISO8601 {
+    static let fractional: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    static let standard = ISO8601DateFormatter()
+
+    static func parse(_ raw: String) -> Date? {
+        fractional.date(from: raw) ?? standard.date(from: raw)
+    }
+}
+
 struct MemberLogEntry: Decodable, Equatable, Identifiable {
     let ts, kind, detail: String
     let tool, state, output, status, action, content: String?
-    var id: String { ts + kind + detail.prefix(24) }
+    var id: String { "\(ts)|\(kind)|\(state ?? "")|\(detail)" }
     var shortTime: String {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        guard let date = iso.date(from: ts) ?? ISO8601DateFormatter().date(from: ts) else { return "" }
+        guard let date = SharedISO8601.parse(ts) else { return "" }
         return date.formatted(date: .omitted, time: .standard)
     }
 }
@@ -116,9 +127,7 @@ struct Message: Decodable, Equatable, Identifiable {
     var id: Int { seq }
     var mine: Bool { from == "我" && (seat ?? "").isEmpty }
     var time: String {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        guard let date = iso.date(from: created_at) ?? ISO8601DateFormatter().date(from: created_at) else { return "" }
+        guard let date = SharedISO8601.parse(created_at) else { return "" }
         return date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .shortened)
     }
 }
@@ -132,6 +141,7 @@ struct Snapshot: Decodable, Equatable {
         let removed_seats: [RemovedSeat]?
         let active_threads: [Job]
         let free_discussion: Bool
+        let allow_host_spawn: Bool?
         let workspace_path: String?
         let global_workspace: String?
         let cli_presets: [CliPreset]?
@@ -163,6 +173,7 @@ struct Receipt: Decodable {
     let started: Bool?
     let workspace_path: String?
     let reloaded: Int?
+    let preset: CliPreset?
 }
 
 struct LocalError: LocalizedError {
@@ -211,14 +222,29 @@ actor Client {
         output = replies.fileHandleForReading
     }
 
+    private func reset() {
+        process?.terminate()
+        process = nil
+        input = nil
+        output = nil
+    }
+
     func call<T: Decodable>(_ payload: Data, as: T.Type) throws -> T {
         if process?.isRunning != true { try launch() }
         guard let input, let output else { throw LocalError(text: "本地客户端未启动") }
-        try input.write(contentsOf: payload + Data([10]))
+        do {
+            try input.write(contentsOf: payload + Data([10]))
+        } catch {
+            reset()
+            throw error
+        }
         var data = Data()
         repeat {
             let part = output.availableData
-            if part.isEmpty { throw LocalError(text: "本地客户端断开，请检查应用安装并重试") }
+            if part.isEmpty {
+                reset()
+                throw LocalError(text: "本地客户端断开，请检查应用安装并重试")
+            }
             data.append(part)
         } while data.last != 10
         let decoder = JSONDecoder()

@@ -483,7 +483,10 @@ struct PresetsEditor: View {
             "default_cwd": defaultCwd.trimmingCharacters(in: .whitespacesAndNewlines),
             "sort_order": sortOrder,
         ]
-        m.perform("save-preset", params) { _ in
+        m.perform("save-preset", params) { receipt in
+            if let saved = receipt.preset {
+                load(saved)
+            }
             m.toast("已保存预设")
         }
     }

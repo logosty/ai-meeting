@@ -87,8 +87,14 @@ def parse():
     parser.add_argument("-s", "--session", default=os.getenv("AM_SESSION") or os.getenv("CODEX_THREAD_ID"))
     parser.add_argument("-c", "--channel", default=os.getenv("AM_CHANNEL") or "lobby")
     sub = parser.add_subparsers(dest="op", required=True)
-    for name in ("status", "leave", "channels", "stop"):
+    for name in ("status", "leave", "channels", "stop", "presets"):
         sub.add_parser(name)
+    spawn = sub.add_parser("spawn", help="按预设拉起托管 CLI 席位")
+    spawn.add_argument("preset_id", metavar="preset", help="预设名称、工具名或 preset_id")
+    spawn.add_argument("--seat", default="", help="指定空席位（省略自动分配）")
+    spawn.add_argument("--tags", nargs="*", default=None, help="顺手为新席位设置标签")
+    sub.add_parser("dismiss", help="解散由主持人拉起的临时托管席位").add_argument("seat")
+    sub.add_parser("interrupt", help="中止指定托管席位当前执行轮次").add_argument("seat")
     end = sub.add_parser("end", help="向在线席位发送结束通知")
     end.add_argument("--force", action="store_true", help="同时强制释放所有未离席成员")
     sub.add_parser("remove", help="移出指定席位并禁止自动重连").add_argument("seat")
@@ -195,10 +201,17 @@ def run():
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         raise ValueError(f"请确保数据目录仅本人可访问 (0700) {root}")
-    if op not in ("stop", "channels", "create", "cancel"):
+    if op not in ("stop", "channels", "create", "cancel", "presets"):
         args["channel_id"] = channel
     if op == "discussion":
         args["enabled"] = args["enabled"] == "on"
+    if op in ("spawn", "dismiss", "interrupt") and session:
+        key = hashlib.sha256(json.dumps([session, channel]).encode()).hexdigest()
+        path = root / "sessions" / key
+        if not path.exists():
+            raise ValueError("找不到本会话的入席记录，请检查 -s 和 -c")
+        state = json.loads(path.read_text())
+        args["binding"] = state["binding"]
     if op not in ("join", "wait", "send", "reply", "leave", "contact", "blind", "reveal"):
         emit(request(root, op, args))
         return

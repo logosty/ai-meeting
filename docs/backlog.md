@@ -2,23 +2,18 @@
 
 记录已评估但暂不立即动工的优化项与关键验证结论。
 
-## P1：托管 CLI 升级 `agy acp` 支持轮内软停止与中途改派即时接续
+## P1（已完成 v3.13）：托管 CLI 升级 `agy acp` 与 `codex app-server` 支持轮内软停止与分级中断
 
-- **背景**：当前托管会话使用 `agy --input-format stream-json --output-format stream-json`，仅按 NDJSON 行顺序执行，不支持轮内软停止。任务中途收到分工调整时，需要等旧任务跑完才会读取新指令；手动点击成员卡片「停止」也会回收并重启子进程。
-- **实测结论（`agy` v1.6.4）**：
-  - `agy acp --dangerously-skip-permissions` 支持标准 JSON-RPC 方法：`initialize`、`session/new`、`session/set_model`、`session/prompt`、`session/cancel`。
-  - 在真实执行 `run_command` 期间发送 `session/cancel` 通知，约 30ms 即返回 `stopReason: "cancelled"`，进程不退出、会话不重启。
-  - 紧接着在同一会话发送下一轮 `session/prompt`，上下文与 Prompt Cache（实测 `cachedReadTokens: 14650`）完整保留，可直接无缝继续执行。
-- **建议分级中断策略**：
-  - **L1 必打断**：收到 `dissolve` 结束通知、被移出席位、当前 `TASK` 所属线程被取消。
-  - **L2 任务中途定向改派打断**：执行 `TASK` 期间收到来自主持人或用户的定向中途提醒时，并发监听哨兵自动发送 `session/cancel` 软停当前轮次，保留 `pending_task_retry` 并立刻喂入新要求，完成后直接补交原任务。
-  - **L3 不打断**：普通非定向聊天、自由讨论旁听、主持人执行期间陆续到达的子席交卷（继续走 `drain_ready_messages` 在本轮结束后批量合并）。
-- **顺带收益**：
-  - 成员卡片上的「停止」按钮升级为无损软停止（仅停止当前轮次，保留常驻进程与缓存）。
-  - 支持同进程内 `session/set_model` 热切换模型。
-  - 支持通过 `_meta.antigravity.systemPrompt.append` 注入席位规则。
+- **落地情况**：
+  - `AgyAdapter` 已迁移至 `agy acp --dangerously-skip-permissions`（复用 `AcpPersistentSession` 的 `session/cancel` 软中断与常驻进程/Prompt Cache 保留，兼容旧预设带强度后缀的模型名）。
+  - `CodexAdapter` 已迁移至 `codex app-server`（新增 `CodexAppServerSession`，基于 `initialize` / `thread/start` / `thread/resume` / `turn/start` / `turn/interrupt` 实现常驻低延迟与轮内软中断）。
+  - `SeatWorker` 新增并发事件哨兵 `_interrupt_sentinel_loop` 实现分级中断：
+    - **L1 必打断**：`dissolve` 结束通知、`REMOVED` 移出、`cancel_thread` 联动中止当前 `TASK`。
+    - **L2 定向改派软打断**：执行 `TASK` 期间收到用户或主持人的定向提醒时，自动发送软中断并保留 `pending_task_retry`，立刻接续新指令完成后补交原任务。
+    - **L3 不打断**：自由讨论同伴广播与非定向旁听消息继续等本轮结束后批量合并。
+  - 新增明确停止入口：桌面端成员卡片「停止」按钮升级为无损软停止；CLI 新增 `am interrupt <seat>`（支持用户与主持人调用）；同时支持主持人按需 `am presets` / `am spawn` / `am dismiss`（受频道「允许主持自动拉起」默认开启开关控制）。
 - **注意事项**：
-  - `session/cancel` 只会优雅中止模型当前轮次，不会强杀已经拉起的外部 shell 子进程（如长耗时命令会自然跑完退出）；涉及文件写操作时仍需谨慎控制自动触发边界。
+  - `session/cancel` / `turn/interrupt` 只会优雅中止模型当前轮次，不会强杀已经拉起的外部 shell 子进程（如长耗时命令会自然跑完退出）；涉及文件写操作时需结合明确的 `am interrupt` 与 `cancel_thread` 使用。
 
 ## P2：其他已讨论的后续优化备忘
 

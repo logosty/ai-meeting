@@ -447,3 +447,24 @@ async def test_purge_cleared_history_removes_hidden_messages_and_resets_cursor(t
     await svc.user_send(text="删空后的新消息", mode="chat", target_seats=["A"])
     got = await svc.wait_next(binding=a, wait_seconds=1)
     assert got["action"] == "MESSAGE" and got["content"] == "删空后的新消息"
+
+
+@pytest.mark.asyncio
+async def test_code_annotations_do_not_trigger_seat_mentions(tmp_path: Path) -> None:
+    """验证 @Transactional / @Override 等代码注解不会误判为席位提及，而单字母 @Z 仍保持离线席位语义。"""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    await svc.join_channel(seat="A", display_name="DevA")
+    await svc.join_channel(seat="B", display_name="DevB")
+
+    # review/discuss 模式下不应把 @Transactional 当作席位名
+    parsed = parse_user_intent("请检查 @Transactional 和 @Override 的用法", ["A", "B"], explicit_mode="review")
+    assert parsed.participants == ["A", "B"]
+
+    # chat 模式下不应因包含注解导致通知列表为空
+    chat_res = await svc.user_send(text="看下 @Transactional 事务边界", mode="chat")
+    assert chat_res["notified"] == ["A", "B"]
+
+    # 单字母离线席位 @Z 仍应保持空通知列表
+    offline_res = await svc.user_send(text="@Z 请看这里", mode="chat")
+    assert offline_res["notified"] == []

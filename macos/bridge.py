@@ -69,9 +69,9 @@ def dispatch(root, op, args):
         return dict(rooms=rooms, state=state, history=history)
     if op not in {
         "create", "clear", "purge-history", "seats", "delete", "ide-tags", "host", "tags",
-        "discussion", "end", "post", "cancel", "remove", "reinvite", "release",
-        "workspace", "global-workspace", "cli-presets", "cli-models", "save-preset", "delete-preset",
-        "spawn", "stop-turn", "member-logs", "proxy-config",
+        "discussion", "host-spawn", "end", "post", "cancel", "remove", "reinvite", "release",
+        "workspace", "global-workspace", "cli-presets", "presets", "cli-models", "save-preset", "delete-preset",
+        "spawn", "dismiss", "interrupt", "stop-turn", "member-logs", "proxy-config",
     }:
         raise ValueError("不支持的操作")
     return request(root, op, args)
@@ -86,7 +86,7 @@ def main():
     for line in sys.stdin:
         try:
             result = dispatch(root, *json.loads(line))
-        except (ValueError, OSError, KeyError) as exc:
+        except (ValueError, OSError, KeyError, TypeError) as exc:
             result = {"error": str(exc)}
         print(json.dumps(result, ensure_ascii=False, separators=(",", ":")), flush=True)
 

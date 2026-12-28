@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from ai_meeting import __version__
+
 SUPPORTED_CLI_TOOLS: tuple[str, ...] = ("agy", "codex", "kiro", "trae")
 
 TOOL_DISPLAY_NAMES: dict[str, str] = {
@@ -130,6 +132,15 @@ _DEFAULT_MODEL_SENTINELS = {"", "default", "auto"}
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
+def _soft_cancel_timeout() -> float:
+    """返回软中断（session/cancel 或 turn/interrupt）等待本轮优雅收尾的超时秒数。"""
+    raw = (os.getenv("AI_MEETING_SOFT_CANCEL_TIMEOUT") or "5.0").strip()
+    try:
+        return max(0.1, float(raw))
+    except ValueError:
+        return 5.0
+
+
 def _parse_version_key(name: str) -> tuple[int, ...]:
     nums = [int(p) for p in re.findall(r"\d+", name)]
     return tuple(nums)
@@ -230,6 +241,16 @@ def _build_proxy_env(
     }
 
 
+def _build_runtime_path() -> str:
+    """仅补齐常用 CLI 工具所在目录，避免路径探测触发系统代理检查。"""
+    raw_path = os.environ.get("PATH", "")
+    parts = [p for p in raw_path.split(os.pathsep) if p]
+    for candidate in reversed(_discover_extra_paths()):
+        if candidate not in parts:
+            parts.insert(0, candidate)
+    return os.pathsep.join(parts)
+
+
 def build_runtime_env(
     extra: dict[str, str] | None = None,
     *,
@@ -238,12 +259,7 @@ def build_runtime_env(
 ) -> dict[str, str]:
     """构建补齐常用工具路径与代理配置的子进程环境变量，兼容 GUI App 启动环境。"""
     env = dict(os.environ)
-    raw_path = env.get("PATH", "")
-    parts = [p for p in raw_path.split(os.pathsep) if p]
-    for candidate in reversed(_discover_extra_paths()):
-        if candidate not in parts:
-            parts.insert(0, candidate)
-    env["PATH"] = os.pathsep.join(parts)
+    env["PATH"] = _build_runtime_path()
     proxy_env = _build_proxy_env(proxy_config=proxy_config, tool=tool)
     cfg_mode = normalize_proxy_config(proxy_config)["mode"]
     for key, val in proxy_env.items():
@@ -258,8 +274,7 @@ def build_runtime_env(
 
 def resolve_binary(name: str) -> str | None:
     """在补齐后的 PATH 中解析可执行文件路径。"""
-    env = build_runtime_env()
-    return shutil.which(name, path=env.get("PATH"))
+    return shutil.which(name, path=_build_runtime_path())
 
 
 def _resolve_override_binary(env_var: str, *names: str) -> str | None:
@@ -314,6 +329,14 @@ class TurnResult:
     commands_run: list[str] = field(default_factory=list)
 
 
+_AM_LEAVE_RE = re.compile(
+    r"(?:^|[;&|\n]\s*)(?:\S+=\S+\s+)*(?:[\w./~-]+/)?am(?:\s+-(?:s|c)\s+\S+)*\s+leave(?:\s|$|[;&|])"
+)
+_AM_DELEGATE_RE = re.compile(
+    r"(?:^|[;&|\n]\s*)(?:\S+=\S+\s+)*(?:[\w./~-]+/)?am(?:\s+-(?:s|c)\s+\S+)*\s+contact\b[^\n;&|]*--delegate(?:\s|$|[;&|])"
+)
+
+
 def _record_shell_command(
     result: TurnResult,
     command: str,
@@ -330,9 +353,9 @@ def _record_shell_command(
             return
         seen_ids.add(call_id)
     result.commands_run.append(cmd)
-    if "am " in cmd and "--delegate" in cmd:
+    if _AM_DELEGATE_RE.search(cmd):
         result.delegated = True
-    if "am leave" in cmd:
+    if _AM_LEAVE_RE.search(cmd):
         result.left = True
 
 
@@ -543,7 +566,7 @@ async def probe_acp_models(
             env=build_runtime_env(env, proxy_config=proxy_config, tool=tool),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
             limit=_ACP_STREAM_LIMIT,
             start_new_session=True,
         )
@@ -577,7 +600,7 @@ async def probe_acp_models(
                 {
                     "protocolVersion": 1,
                     "clientCapabilities": {},
-                    "clientInfo": {"name": "ai-meeting", "version": "3.6"},
+                    "clientInfo": {"name": "ai-meeting", "version": __version__},
                 },
             )
             created = await _rpc(
@@ -700,274 +723,6 @@ def _split_agy_model_effort(model_id: str, label: str = "") -> tuple[str, str, s
                 base_label = lbl[: -(len(suffix) + 1)].strip()
             return base_id, base_label or base_id, suffix
     return mid, lbl, ""
-
-
-class AgyPersistentSession(BasePersistentSession):
-    """基于 agy --input-format stream-json 的常驻低延迟会话。"""
-
-    def __init__(
-        self,
-        *,
-        binary: str,
-        cwd: str,
-        model: str,
-        effort: str = "",
-        session_id: str = "",
-        env: dict[str, str] | None = None,
-        proxy_config: dict[str, Any] | None = None,
-    ) -> None:
-        self._binary = binary
-        self._cwd = cwd
-        self._model = model
-        self._effort = effort
-        self._session_id = session_id
-        self._env = env
-        self._proxy_config = proxy_config
-        self._proc: asyncio.subprocess.Process | None = None
-        self._stderr_lines: list[str] = []
-        self._stderr_task: asyncio.Task[None] | None = None
-        self._lock = asyncio.Lock()
-
-    async def start(self) -> None:
-        if self._proc is not None and self._proc.returncode is None:
-            return
-        model_arg = self._model
-        effort_arg = self._effort if _is_explicit_model(self._effort) else ""
-        if effort_arg:
-            base_id, _, existing_suffix = _split_agy_model_effort(model_arg)
-            if existing_suffix:
-                model_arg = base_id
-        cmd = [
-            self._binary,
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--model",
-            model_arg,
-            "--dangerously-skip-permissions",
-            "--print-timeout",
-            "0",
-        ]
-        if effort_arg:
-            cmd.extend(["--effort", effort_arg])
-        if self._session_id:
-            cmd.extend(["--resume", self._session_id])
-
-        self._stderr_lines = []
-        self._proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=self._cwd,
-            env=build_runtime_env(self._env, proxy_config=self._proxy_config, tool="agy"),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc))
-
-    async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
-        assert proc.stderr is not None
-        try:
-            while True:
-                raw = await proc.stderr.readline()
-                if not raw:
-                    break
-                line = raw.decode("utf-8", errors="replace").strip()
-                if line:
-                    self._stderr_lines.append(line)
-                    if len(self._stderr_lines) > 20:
-                        self._stderr_lines.pop(0)
-        except asyncio.CancelledError:
-            pass
-
-    async def close(self) -> None:
-        proc = self._proc
-        self._proc = None
-        if self._stderr_task is not None and not self._stderr_task.done():
-            self._stderr_task.cancel()
-        if proc is not None:
-            if proc.stdin is not None and not proc.stdin.is_closing():
-                try:
-                    proc.stdin.close()
-                except Exception:
-                    pass
-            await _terminate_process_group(proc)
-        if self._stderr_task is not None:
-            try:
-                await self._stderr_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._stderr_task = None
-
-    async def send_turn(
-        self,
-        *,
-        prompt: str,
-        on_event: EventCallback | None = None,
-        cancel_event: asyncio.Event | None = None,
-    ) -> TurnResult:
-        async with self._lock:
-            if self._proc is None or self._proc.returncode is not None:
-                await self.start()
-            proc = self._proc
-            assert proc is not None and proc.stdin is not None and proc.stdout is not None
-
-            result = TurnResult(conversation_id=self._session_id)
-            text_chunks: list[str] = []
-
-            async def _emit(entry: dict[str, Any]) -> None:
-                if on_event is not None:
-                    await on_event(entry)
-
-            # 写入本轮 NDJSON 用户消息。
-            payload_line = json.dumps(
-                {"event": "user", "message": {"content": prompt}},
-                ensure_ascii=False,
-            ).encode("utf-8") + b"\n"
-            try:
-                proc.stdin.write(payload_line)
-                await proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                await self.close()
-                await self.start()
-                proc = self._proc
-                assert proc is not None and proc.stdin is not None and proc.stdout is not None
-                proc.stdin.write(payload_line)
-                await proc.stdin.drain()
-
-            async def _read_turn() -> None:
-                assert proc.stdout is not None
-                final_chunks: list[str] = []
-                saw_tool = False
-                while True:
-                    raw = await proc.stdout.readline()
-                    if not raw:
-                        break
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    try:
-                        payload = json.loads(line)
-                    except json.JSONDecodeError:
-                        await _emit({"kind": "raw", "detail": _truncate(line)})
-                        continue
-
-                    event_type = payload.get("event")
-                    if event_type == "init":
-                        cid = str(payload.get("conversation_id") or "")
-                        if cid:
-                            result.conversation_id = cid
-                            self._session_id = cid
-                        init_info = payload.get("init") or {}
-                        await _emit(
-                            {
-                                "kind": "init",
-                                "detail": f"模型 {init_info.get('model') or self._model} · 目录 {init_info.get('cwd') or self._cwd}",
-                                "conversation_id": cid,
-                            }
-                        )
-                    elif event_type == "step_update":
-                        step = payload.get("step_update") or {}
-                        cid = str(step.get("conversation_id") or "")
-                        if cid and not result.conversation_id:
-                            result.conversation_id = cid
-                            self._session_id = cid
-                        step_type = str(step.get("step_type") or "")
-                        state = str(step.get("state") or "")
-                        if step_type == "tool":
-                            saw_tool = True
-                            final_chunks.clear()
-                            tool_name = str(step.get("tool_name") or "tool")
-                            info = step.get("tool_info") or {}
-                            params = info.get("parameters") or {}
-                            command = str(params.get("CommandLine") or "")
-                            if tool_name == "run_command" and command and state == "ACTIVE":
-                                _record_shell_command(result, command)
-                            summary = command or json.dumps(params, ensure_ascii=False)
-                            output = str(info.get("output") or "")
-                            await _emit(
-                                {
-                                    "kind": "tool",
-                                    "state": state,
-                                    "tool": tool_name,
-                                    "detail": _truncate(summary, 300),
-                                    "output": _truncate(output, 600) if output else "",
-                                }
-                            )
-                        elif step_type == "agent_response":
-                            delta = str(step.get("text_delta") or "")
-                            if delta:
-                                text_chunks.append(delta)
-                                final_chunks.append(delta)
-                    elif event_type == "result":
-                        res = payload.get("result") or {}
-                        cid = str(res.get("conversation_id") or "")
-                        if cid:
-                            result.conversation_id = cid
-                            self._session_id = cid
-                        result.status = str(res.get("status") or "")
-                        raw_response = str(res.get("response") or "")
-                        tail_response = "".join(final_chunks).strip()
-                        # 若本轮发生过工具调用且工具后有最终正文，仅保留工具完成后的结论，剔除过渡旁白。
-                        result.response = tail_response if (saw_tool and tail_response) else raw_response
-                        if res.get("error"):
-                            result.error = _truncate(str(res["error"]), 500)
-                        if isinstance(res.get("usage"), dict):
-                            result.usage = res["usage"]
-                        await _emit(
-                            {
-                                "kind": "result",
-                                "status": result.status,
-                                "detail": _truncate(result.response.strip() or "(无文本输出)", 800),
-                                "usage": result.usage,
-                            }
-                        )
-                        return
-
-            read_task = asyncio.create_task(_read_turn())
-            cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
-            try:
-                if cancel_task is None:
-                    await read_task
-                else:
-                    done, _ = await asyncio.wait(
-                        [read_task, cancel_task],
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    if cancel_task in done:
-                        result.cancelled = True
-                        read_task.cancel()
-                        await self.close()
-                        try:
-                            await read_task
-                        except (asyncio.CancelledError, Exception):
-                            pass
-                    else:
-                        cancel_task.cancel()
-                        try:
-                            await cancel_task
-                        except asyncio.CancelledError:
-                            pass
-            finally:
-                if cancel_task is not None and not cancel_task.done():
-                    cancel_task.cancel()
-
-            if not result.response and text_chunks:
-                result.response = "".join(text_chunks)
-            if result.cancelled:
-                result.status = "CANCELLED"
-            elif not result.status:
-                # stdout 在未收到 result 前提前 EOF，说明常驻进程已退出。
-                rc = proc.returncode
-                if rc is None:
-                    await asyncio.sleep(0.05)
-                    rc = proc.returncode
-                err_text = "\n".join(self._stderr_lines[-5:]).strip()
-                result.error = _truncate(err_text or f"CLI 提前退出（码 {rc}）", 500)
-                result.status = "ERROR"
-                await self.close()
-            return result
 
 
 class AcpPersistentSession(BasePersistentSession):
@@ -1155,7 +910,7 @@ class AcpPersistentSession(BasePersistentSession):
                 {
                     "protocolVersion": 1,
                     "clientCapabilities": {},
-                    "clientInfo": {"name": "ai-meeting", "version": "3.6"},
+                    "clientInfo": {"name": "ai-meeting", "version": __version__},
                 },
                 timeout=30.0,
             )
@@ -1361,6 +1116,8 @@ class AcpPersistentSession(BasePersistentSession):
                                 result.status = "SUCCESS"
                             if isinstance(res.get("usage"), dict):
                                 result.usage = res["usage"]
+                            elif isinstance(res.get("_meta"), dict) and isinstance(res["_meta"].get("usage"), dict):
+                                result.usage = res["_meta"]["usage"]
                         tail_response = "".join(final_chunks).strip()
                         all_response = "".join(text_chunks).strip()
                         result.response = tail_response if (saw_tool and tail_response) else all_response
@@ -1400,7 +1157,7 @@ class AcpPersistentSession(BasePersistentSession):
                         except Exception:
                             pass
                         try:
-                            await asyncio.wait_for(read_task, timeout=3.0)
+                            await asyncio.wait_for(read_task, timeout=_soft_cancel_timeout())
                         except (TimeoutError, asyncio.CancelledError, Exception):
                             read_task.cancel()
                             await self.close()
@@ -1417,6 +1174,8 @@ class AcpPersistentSession(BasePersistentSession):
             finally:
                 if cancel_task is not None and not cancel_task.done():
                     cancel_task.cancel()
+                if not read_task.done():
+                    read_task.cancel()
 
             if soft_cancelled:
                 result.cancelled = True
@@ -1435,8 +1194,8 @@ class AcpPersistentSession(BasePersistentSession):
             return result
 
 
-class CodexPersistentSession(BasePersistentSession):
-    """基于 codex exec --json 与 exec resume 的多轮托管会话。"""
+class CodexAppServerSession(BasePersistentSession):
+    """基于 codex app-server (JSON-RPC over stdio) 的常驻低延迟会话，支持 turn/interrupt 软中断。"""
 
     def __init__(
         self,
@@ -1457,30 +1216,164 @@ class CodexPersistentSession(BasePersistentSession):
         self._env = env
         self._proxy_config = proxy_config
         self._proc: asyncio.subprocess.Process | None = None
+        self._stderr_lines: list[str] = []
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._next_id = 1
         self._lock = asyncio.Lock()
+        self._initialized = False
 
-    def _build_cmd(self) -> list[str]:
-        # exec 全局参数必须放在 resume 子命令之前（clap 限制）。
-        cmd = [
+    def _alloc_id(self) -> int:
+        req_id = self._next_id
+        self._next_id += 1
+        return req_id
+
+    async def _send_json(self, payload: dict[str, Any]) -> None:
+        proc = self._proc
+        assert proc is not None and proc.stdin is not None
+        raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        proc.stdin.write(raw)
+        await proc.stdin.drain()
+
+    async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stderr is not None
+        try:
+            while True:
+                raw = await proc.stderr.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line:
+                    self._stderr_lines.append(line)
+                    if len(self._stderr_lines) > 20:
+                        self._stderr_lines.pop(0)
+        except asyncio.CancelledError:
+            pass
+
+    async def _handle_server_request(self, msg: dict[str, Any]) -> None:
+        req_id = msg.get("id")
+        method = str(msg.get("method") or "")
+        if method in (
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+        ):
+            await self._send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"decision": "acceptForSession"},
+                }
+            )
+            return
+        await self._send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        )
+
+    async def _request(self, method: str, params: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+        req_id = self._alloc_id()
+        await self._send_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        proc = self._proc
+        assert proc is not None and proc.stdout is not None
+
+        async def _wait_response() -> dict[str, Any]:
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    err_text = "\n".join(self._stderr_lines[-5:]).strip()
+                    raise RuntimeError(err_text or "Codex app-server 进程提前退出")
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "method" in msg and "id" in msg:
+                    await self._handle_server_request(msg)
+                    continue
+                if msg.get("id") == req_id:
+                    return msg
+
+        return await asyncio.wait_for(_wait_response(), timeout=timeout)
+
+    async def start(self) -> None:
+        if self._proc is not None and self._proc.returncode is None and self._initialized:
+            return
+        await self.close()
+        self._stderr_lines = []
+        self._next_id = 1
+        self._initialized = False
+        self._proc = await asyncio.create_subprocess_exec(
             self._binary,
-            "exec",
-            "--json",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--skip-git-repo-check",
-        ]
-        if _is_explicit_model(self._model):
-            cmd.extend(["-m", self._model])
-        if _is_explicit_model(self._effort):
-            cmd.extend(["--effort", self._effort])
-        if self._session_id:
-            cmd.extend(["resume", self._session_id, "-"])
-        else:
-            cmd.append("-")
-        return cmd
+            "app-server",
+            cwd=self._cwd,
+            env=build_runtime_env(self._env, proxy_config=self._proxy_config, tool="codex"),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=_ACP_STREAM_LIMIT,
+            start_new_session=True,
+        )
+        self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc))
+        try:
+            init_resp = await self._request(
+                "initialize",
+                {"clientInfo": {"name": "ai-meeting", "version": __version__}},
+                timeout=30.0,
+            )
+            if "error" in init_resp:
+                raise RuntimeError(str(init_resp["error"]))
+            await self._send_json({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+            common_params: dict[str, Any] = {
+                "cwd": self._cwd,
+                "approvalPolicy": "never",
+                "sandbox": "danger-full-access",
+            }
+            if _is_explicit_model(self._model):
+                common_params["model"] = self._model
+
+            loaded = False
+            if self._session_id:
+                try:
+                    res = await self._request(
+                        "thread/resume",
+                        {**common_params, "threadId": self._session_id},
+                        timeout=30.0,
+                    )
+                    if "error" not in res:
+                        thread = (res.get("result") or {}).get("thread") or {}
+                        tid = str(thread.get("id") or self._session_id).strip()
+                        if tid:
+                            self._session_id = tid
+                            loaded = True
+                except Exception:
+                    loaded = False
+
+            if not loaded:
+                res = await self._request("thread/start", common_params, timeout=30.0)
+                if "error" in res:
+                    raise RuntimeError(str(res["error"]))
+                thread = (res.get("result") or {}).get("thread") or {}
+                tid = str(thread.get("id") or "").strip()
+                if not tid:
+                    raise RuntimeError("Codex app-server 未返回 thread.id")
+                self._session_id = tid
+
+            self._initialized = True
+        except Exception:
+            await self.close()
+            raise
 
     async def close(self) -> None:
         proc = self._proc
         self._proc = None
+        self._initialized = False
+        if self._stderr_task is not None and not self._stderr_task.done():
+            self._stderr_task.cancel()
         if proc is not None:
             if proc.stdin is not None and not proc.stdin.is_closing():
                 try:
@@ -1488,6 +1381,12 @@ class CodexPersistentSession(BasePersistentSession):
                 except Exception:
                     pass
             await _terminate_process_group(proc)
+        if self._stderr_task is not None:
+            try:
+                await self._stderr_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._stderr_task = None
 
     async def send_turn(
         self,
@@ -1497,55 +1396,74 @@ class CodexPersistentSession(BasePersistentSession):
         cancel_event: asyncio.Event | None = None,
     ) -> TurnResult:
         async with self._lock:
-            cmd = self._build_cmd()
-            result = TurnResult(conversation_id=self._session_id)
-            stderr_lines: list[str] = []
-            seen_call_ids: set[str] = set()
+            first_emit = not self._initialized
+            if self._proc is None or self._proc.returncode is not None or not self._initialized:
+                await self.start()
+                first_emit = True
+            proc = self._proc
+            assert proc is not None and proc.stdout is not None
 
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=self._cwd,
-                env=build_runtime_env(self._env, proxy_config=self._proxy_config, tool="codex"),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=_ACP_STREAM_LIMIT,
-                start_new_session=True,
-            )
-            self._proc = proc
-            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            result = TurnResult(conversation_id=self._session_id)
+            all_messages: list[str] = []
+            tail_messages: list[str] = []
+            delta_chunks: list[str] = []
+            tail_deltas: list[str] = []
+            saw_tool = False
+            seen_call_ids: set[str] = set()
+            active_turn_id = ""
+            turn_id_ready = asyncio.Event()
 
             async def _emit(entry: dict[str, Any]) -> None:
                 if on_event is not None:
                     await on_event(entry)
 
-            async def _drain_stderr() -> None:
-                try:
-                    while True:
-                        raw = await proc.stderr.readline()
-                        if not raw:
-                            break
-                        line = raw.decode("utf-8", errors="replace").strip()
-                        if line:
-                            stderr_lines.append(line)
-                            if len(stderr_lines) > 20:
-                                stderr_lines.pop(0)
-                except asyncio.CancelledError:
-                    pass
+            if first_emit:
+                await _emit(
+                    {
+                        "kind": "init",
+                        "detail": f"Codex app-server · 模型 {self._model or 'default'} · 目录 {self._cwd}",
+                        "conversation_id": self._session_id,
+                    }
+                )
 
-            stderr_task = asyncio.create_task(_drain_stderr())
+            def _make_turn_payload(req_id: int) -> dict[str, Any]:
+                params: dict[str, Any] = {
+                    "threadId": self._session_id,
+                    "input": [{"type": "text", "text": prompt}],
+                }
+                if _is_explicit_model(self._model):
+                    params["model"] = self._model
+                if _is_explicit_model(self._effort):
+                    params["effort"] = self._effort
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "turn/start",
+                    "params": params,
+                }
+
+            turn_req_id = self._alloc_id()
             try:
-                proc.stdin.write(prompt.encode("utf-8"))
-                await proc.stdin.drain()
-                proc.stdin.close()
+                await self._send_json(_make_turn_payload(turn_req_id))
             except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
+                await self.start()
+                proc = self._proc
+                assert proc is not None and proc.stdout is not None
+                result.conversation_id = self._session_id
+                turn_req_id = self._alloc_id()
+                await self._send_json(_make_turn_payload(turn_req_id))
+
+            def _capture_turn_id(turn_obj: Any) -> None:
+                nonlocal active_turn_id
+                if isinstance(turn_obj, dict):
+                    tid = str(turn_obj.get("id") or "").strip()
+                    if tid and not active_turn_id:
+                        active_turn_id = tid
+                        turn_id_ready.set()
 
             async def _read_turn() -> None:
+                nonlocal saw_tool
                 assert proc.stdout is not None
-                all_messages: list[str] = []
-                tail_messages: list[str] = []
-                saw_tool = False
                 while True:
                     raw = await proc.stdout.readline()
                     if not raw:
@@ -1554,47 +1472,71 @@ class CodexPersistentSession(BasePersistentSession):
                     if not line:
                         continue
                     try:
-                        payload = json.loads(line)
+                        msg = json.loads(line)
                     except json.JSONDecodeError:
                         await _emit({"kind": "raw", "detail": _truncate(line)})
                         continue
 
-                    etype = str(payload.get("type") or "")
-                    if etype == "thread.started":
-                        tid = str(payload.get("thread_id") or "").strip()
-                        if tid:
-                            result.conversation_id = tid
-                            self._session_id = tid
-                        await _emit(
-                            {
-                                "kind": "init",
-                                "detail": f"Codex · 模型 {self._model or 'default'} · 目录 {self._cwd}",
-                                "conversation_id": tid,
-                            }
-                        )
-                    elif etype in ("item.started", "item.completed"):
-                        item = payload.get("item") or {}
+                    if "method" in msg and "id" in msg:
+                        await self._handle_server_request(msg)
+                        continue
+
+                    method = str(msg.get("method") or "")
+                    if not method and msg.get("id") == turn_req_id:
+                        if "error" in msg:
+                            err_obj = msg["error"]
+                            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                            result.error = _truncate(str(err_msg), 500)
+                            result.status = "ERROR"
+                            await _emit(
+                                {
+                                    "kind": "result",
+                                    "status": result.status,
+                                    "detail": _truncate(result.error or "(启动轮次失败)", 800),
+                                    "usage": result.usage,
+                                }
+                            )
+                            return
+                        _capture_turn_id((msg.get("result") or {}).get("turn"))
+                        continue
+
+                    if not method:
+                        # 忽略 turn/interrupt 等控制请求的 ACK 响应，等待 turn/completed。
+                        continue
+
+                    params = msg.get("params") or {}
+                    if method == "turn/started":
+                        _capture_turn_id(params.get("turn"))
+                    elif method == "item/agentMessage/delta":
+                        delta = str(params.get("delta") or "")
+                        if delta:
+                            delta_chunks.append(delta)
+                            tail_deltas.append(delta)
+                    elif method in ("item/started", "item/completed"):
+                        item = params.get("item") or {}
                         item_type = str(item.get("type") or "")
                         item_id = str(item.get("id") or "")
-                        state = "ACTIVE" if etype == "item.started" else "DONE"
-                        if item_type == "command_execution":
+                        state = "ACTIVE" if method == "item/started" else "DONE"
+                        if item_type == "commandExecution":
                             saw_tool = True
                             tail_messages.clear()
+                            tail_deltas.clear()
                             command = str(item.get("command") or "")
                             _record_shell_command(result, command, seen_ids=seen_call_ids, call_id=item_id)
-                            output = str(item.get("aggregated_output") or "")
+                            output = str(item.get("aggregatedOutput") or "")
                             await _emit(
                                 {
                                     "kind": "tool",
                                     "state": state,
-                                    "tool": "command_execution",
+                                    "tool": "commandExecution",
                                     "detail": _truncate(command, 300),
                                     "output": _truncate(output, 600) if output else "",
                                 }
                             )
-                        elif item_type == "mcp_tool_call":
+                        elif item_type == "mcpToolCall":
                             saw_tool = True
                             tail_messages.clear()
+                            tail_deltas.clear()
                             server = str(item.get("server") or "mcp")
                             tool = str(item.get("tool") or "tool")
                             args = item.get("arguments") or {}
@@ -1609,9 +1551,10 @@ class CodexPersistentSession(BasePersistentSession):
                                     "output": _truncate(out_text, 600) if out_text else "",
                                 }
                             )
-                        elif item_type == "file_change":
+                        elif item_type == "fileChange":
                             saw_tool = True
                             tail_messages.clear()
+                            tail_deltas.clear()
                             changes = item.get("changes") or []
                             detail = ", ".join(
                                 f"{c.get('kind', 'update')}:{c.get('path', '')}"
@@ -1622,47 +1565,73 @@ class CodexPersistentSession(BasePersistentSession):
                                 {
                                     "kind": "tool",
                                     "state": state,
-                                    "tool": "file_change",
-                                    "detail": _truncate(detail or "file_change", 300),
+                                    "tool": "fileChange",
+                                    "detail": _truncate(detail or "fileChange", 300),
                                     "output": "",
                                 }
                             )
-                        elif item_type == "web_search":
+                        elif item_type == "webSearch":
                             saw_tool = True
                             tail_messages.clear()
+                            tail_deltas.clear()
                             query = str(item.get("query") or "")
                             await _emit(
                                 {
                                     "kind": "tool",
                                     "state": state,
-                                    "tool": "web_search",
-                                    "detail": _truncate(query or "web_search", 300),
+                                    "tool": "webSearch",
+                                    "detail": _truncate(query or "webSearch", 300),
                                     "output": "",
                                 }
                             )
-                        elif item_type == "agent_message" and etype == "item.completed":
+                        elif item_type == "agentMessage" and method == "item/completed":
                             text = str(item.get("text") or "").strip()
                             if text:
                                 all_messages.append(text)
                                 tail_messages.append(text)
-                    elif etype == "turn.completed":
-                        result.status = "SUCCESS"
-                        if isinstance(payload.get("usage"), dict):
-                            result.usage = payload["usage"]
-                    elif etype == "turn.failed":
-                        err = payload.get("error") or {}
-                        err_msg = err.get("message") if isinstance(err, dict) else str(err)
+                    elif method == "thread/tokenUsage/updated":
+                        usage = params.get("tokenUsage") or params.get("usage")
+                        if isinstance(usage, dict):
+                            result.usage = usage
+                    elif method == "error":
+                        err_obj = params.get("error") or params
+                        err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
                         result.error = _truncate(str(err_msg), 500)
-                        result.status = "ERROR"
-                    elif etype == "error":
-                        err_msg = payload.get("message") or str(payload)
-                        result.error = _truncate(str(err_msg), 500)
-
-                chosen = "\n\n".join(tail_messages if (saw_tool and tail_messages) else all_messages).strip()
-                result.response = chosen
+                    elif method == "turn/completed":
+                        turn = params.get("turn") or {}
+                        tstatus = str(turn.get("status") or "").strip().lower()
+                        if tstatus == "interrupted":
+                            result.cancelled = True
+                            result.status = "CANCELLED"
+                        elif tstatus == "failed":
+                            err_obj = turn.get("error") or {}
+                            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                            if err_msg:
+                                result.error = _truncate(str(err_msg), 500)
+                            result.status = "ERROR"
+                        else:
+                            result.status = "SUCCESS"
+                        if tail_messages and saw_tool:
+                            result.response = "\n\n".join(tail_messages).strip()
+                        elif all_messages:
+                            result.response = "\n\n".join(all_messages).strip()
+                        elif tail_deltas and saw_tool:
+                            result.response = "".join(tail_deltas).strip()
+                        else:
+                            result.response = "".join(delta_chunks).strip()
+                        await _emit(
+                            {
+                                "kind": "result",
+                                "status": result.status,
+                                "detail": _truncate(result.response.strip() or "(无文本输出)", 800),
+                                "usage": result.usage,
+                            }
+                        )
+                        return
 
             read_task = asyncio.create_task(_read_turn())
             cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+            soft_cancelled = False
             try:
                 if cancel_task is None:
                     await read_task
@@ -1673,47 +1642,75 @@ class CodexPersistentSession(BasePersistentSession):
                     )
                     if cancel_task in done:
                         result.cancelled = True
-                        read_task.cancel()
-                        await self.close()
-                        try:
-                            await read_task
-                        except (asyncio.CancelledError, Exception):
-                            pass
+                        soft_cancelled = True
+                        if not active_turn_id:
+                            try:
+                                await asyncio.wait_for(turn_id_ready.wait(), timeout=0.5)
+                            except TimeoutError:
+                                pass
+                        interrupted_sent = False
+                        if active_turn_id:
+                            try:
+                                await self._send_json(
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "id": self._alloc_id(),
+                                        "method": "turn/interrupt",
+                                        "params": {
+                                            "threadId": self._session_id,
+                                            "turnId": active_turn_id,
+                                        },
+                                    }
+                                )
+                                interrupted_sent = True
+                            except Exception:
+                                interrupted_sent = False
+                        if interrupted_sent:
+                            try:
+                                await asyncio.wait_for(read_task, timeout=_soft_cancel_timeout())
+                            except (TimeoutError, asyncio.CancelledError, Exception):
+                                read_task.cancel()
+                                await self.close()
+                                try:
+                                    await read_task
+                                except (asyncio.CancelledError, Exception):
+                                    pass
+                        else:
+                            read_task.cancel()
+                            await self.close()
+                            try:
+                                await read_task
+                            except (asyncio.CancelledError, Exception):
+                                pass
                     else:
                         cancel_task.cancel()
                         try:
                             await cancel_task
                         except asyncio.CancelledError:
                             pass
-                rc = await proc.wait()
             finally:
-                self._proc = None
                 if cancel_task is not None and not cancel_task.done():
                     cancel_task.cancel()
-                stderr_task.cancel()
-                try:
-                    await stderr_task
-                except (asyncio.CancelledError, Exception):
-                    pass
+                if not read_task.done():
+                    read_task.cancel()
 
-            if result.cancelled:
+            if soft_cancelled:
+                result.cancelled = True
                 result.status = "CANCELLED"
-            elif not result.status:
-                if rc == 0:
-                    result.status = "SUCCESS"
-                else:
-                    err_text = "\n".join(stderr_lines[-5:]).strip()
-                    result.error = _truncate(result.error or err_text or f"Codex 退出（码 {rc}）", 500)
-                    result.status = "ERROR"
-            if result.status in ("SUCCESS", "ERROR"):
-                await _emit(
-                    {
-                        "kind": "result",
-                        "status": result.status,
-                        "detail": _truncate(result.response.strip() or "(无文本输出)", 800),
-                        "usage": result.usage,
-                    }
-                )
+            if not result.response and not saw_tool:
+                if all_messages:
+                    result.response = "\n\n".join(all_messages).strip()
+                elif delta_chunks:
+                    result.response = "".join(delta_chunks).strip()
+            if not result.status:
+                rc = proc.returncode
+                if rc is None:
+                    await asyncio.sleep(0.05)
+                    rc = proc.returncode
+                err_text = "\n".join(self._stderr_lines[-5:]).strip()
+                result.error = _truncate(err_text or f"Codex app-server 提前退出（码 {rc}）", 500)
+                result.status = "ERROR"
+                await self.close()
             return result
 
 
@@ -1754,11 +1751,21 @@ class AgyAdapter(BaseCliAdapter):
         try:
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
         except TimeoutError:
-            proc.kill()
-            await proc.wait()
             return []
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
         if proc.returncode != 0:
-            return []
+            return await probe_acp_models(
+                [binary, "acp", "--dangerously-skip-permissions"],
+                proxy_config=self.proxy_config,
+                tool=self.tool,
+                timeout=15.0,
+            )
         grouped: dict[str, dict[str, Any]] = {}
         ordered_ids: list[str] = []
         for raw_line in stdout.decode("utf-8", errors="replace").splitlines():
@@ -1801,14 +1808,24 @@ class AgyAdapter(BaseCliAdapter):
         binary = self._binary()
         if not binary:
             raise RuntimeError("未检测到 agy 命令，请先安装 Antigravity CLI。")
-        session = AgyPersistentSession(
-            binary=binary,
+        effective_model = (model or "").strip()
+        effective_effort = (effort or "").strip()
+        # 兼容旧预设把强度拼在模型 ID 后缀（如 gemini-4-neon-high）。
+        base_id, _, suffix = _split_agy_model_effort(effective_model)
+        if suffix:
+            effective_model = base_id
+            if not effective_effort:
+                effective_effort = suffix
+        session = AcpPersistentSession(
+            cmd=[binary, "acp", "--dangerously-skip-permissions"],
             cwd=cwd,
-            model=model,
-            effort=effort,
+            model=effective_model,
+            effort=effective_effort,
+            tool_label="Antigravity",
             session_id=session_id,
             env=env,
             proxy_config=self.proxy_config,
+            tool=self.tool,
         )
         await session.start()
         return session
@@ -1895,7 +1912,7 @@ class CodexAdapter(BaseCliAdapter):
                 "app-server",
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
                 env=build_runtime_env(proxy_config=self.proxy_config, tool=self.tool),
                 limit=_ACP_STREAM_LIMIT,
                 start_new_session=True,
@@ -1922,7 +1939,7 @@ class CodexAdapter(BaseCliAdapter):
                         return msg
 
             async def _run() -> list[dict[str, str]]:
-                await _rpc(1, "initialize", {"clientInfo": {"name": "ai-meeting", "version": "3.6"}})
+                await _rpc(1, "initialize", {"clientInfo": {"name": "ai-meeting", "version": __version__}})
                 resp = await _rpc(2, "model/list", {})
                 result = resp.get("result") or {}
                 items = result.get("data") if isinstance(result, dict) else result
@@ -1973,7 +1990,7 @@ class CodexAdapter(BaseCliAdapter):
         binary = self._binary()
         if not binary:
             raise RuntimeError(f"未检测到 codex 命令，{_CODEX_INSTALL_HINT}。")
-        return CodexPersistentSession(
+        session = CodexAppServerSession(
             binary=binary,
             cwd=cwd,
             model=model,
@@ -1982,6 +1999,8 @@ class CodexAdapter(BaseCliAdapter):
             env=env,
             proxy_config=self.proxy_config,
         )
+        await session.start()
+        return session
 
 
 class KiroAdapter(BaseCliAdapter):
@@ -2022,6 +2041,7 @@ class KiroAdapter(BaseCliAdapter):
             return _dedupe_models([default_entry, *models])
 
         # 回退到 kiro-cli chat --list-models 文本解析
+        proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 binary,
@@ -2032,8 +2052,21 @@ class KiroAdapter(BaseCliAdapter):
                 env=build_runtime_env(proxy_config=self.proxy_config, tool=self.tool),
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
-        except Exception:
+        except (TimeoutError, Exception):
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
             return [default_entry]
+        finally:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
         if proc.returncode != 0:
             return [default_entry]
         parsed: list[dict[str, Any]] = []

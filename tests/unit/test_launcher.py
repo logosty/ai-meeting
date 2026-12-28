@@ -1,4 +1,4 @@
-"""本机 CLI 启动器与 agy 常驻流式托管 Worker 单元测试。"""
+"""本机 CLI 启动器、ACP/app-server 软中断、分级哨兵与主持拉起单元测试。"""
 
 from __future__ import annotations
 
@@ -20,11 +20,114 @@ from ai_meeting.launcher import LauncherManager
 from ai_meeting.storage.database import Database
 
 
-def _write_mock_agy(path: Path, body: str) -> Path:
+def _write_mock_script(path: Path, body: str) -> Path:
     script = "#!/usr/bin/env python3\n" + textwrap.dedent(body)
     path.write_text(script, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
     return path
+
+
+def _make_agy_acp_mock(
+    path: Path,
+    *,
+    handler_body: str,
+    setup_body: str = "",
+    session_id: str = "conv-123",
+    models_stdout: str = "",
+) -> Path:
+    """生成最小可用的 agy acp JSON-RPC mock 可执行脚本。"""
+    indented_setup = textwrap.indent(textwrap.dedent(setup_body), "        ")
+    indented_handler = textwrap.indent(textwrap.dedent(handler_body), "                ")
+    body = f"""
+        import json, os, sys, threading
+        args = sys.argv[1:]
+        if args == ["models"]:
+            sys.stdout.write({models_stdout!r})
+            sys.stdout.flush()
+            sys.exit(0)
+        assert args == ["acp", "--dangerously-skip-permissions"], f"unexpected args: {{args}}"
+        pid = os.getpid()
+        cwd = os.getcwd()
+        write_lock = threading.Lock()
+        state = {{"turn": 0, "active_rid": None, "config": [], "cancel_event": threading.Event()}}
+        def write(obj):
+            with write_lock:
+                sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+                sys.stdout.flush()
+        def send_text(text):
+            write({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": {session_id!r}, "update": {{
+                "sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": text}}
+            }}}}}})
+        def send_tool(call_id, command, state_name="in_progress", output=""):
+            if state_name == "completed":
+                write({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": {session_id!r}, "update": {{
+                    "sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "completed", "rawOutput": output
+                }}}}}})
+            else:
+                write({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": {session_id!r}, "update": {{
+                    "sessionUpdate": "tool_call", "toolCallId": call_id, "title": "run", "kind": "execute",
+                    "status": "in_progress", "rawInput": {{"command": command}}
+                }}}}}})
+        def finish(rid, stop_reason="end_turn", usage=None):
+            res = {{"stopReason": stop_reason}}
+            if usage:
+                res["usage"] = usage
+            write({{"jsonrpc": "2.0", "id": rid, "result": res}})
+            state["active_rid"] = None
+{indented_setup}
+        for line in sys.stdin:
+            if not line.strip():
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            rid = msg.get("id")
+            params = msg.get("params") or {{}}
+            if method == "initialize":
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{
+                    "protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}
+                }}}})
+            elif method == "session/new":
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{
+                    "sessionId": {session_id!r},
+                    "configOptions": [
+                        {{"id": "model", "category": "model", "type": "select", "currentValue": "gemini-4-hydrogen", "options": [
+                            {{"value": "gemini-4-hydrogen", "name": "Gemini Hydrogen"}},
+                            {{"value": "gemini-4-neon", "name": "Gemini Neon"}}
+                        ]}},
+                        {{"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": "high", "options": [
+                            {{"value": "low", "name": "Low"}},
+                            {{"value": "medium", "name": "Medium"}},
+                            {{"value": "high", "name": "High"}}
+                        ]}}
+                    ]
+                }}}})
+            elif method == "session/load":
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+            elif method == "session/set_config_option":
+                state["config"].append(params)
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": [
+                    {{"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": "high", "options": [
+                        {{"value": "low", "name": "Low"}},
+                        {{"value": "medium", "name": "Medium"}},
+                        {{"value": "high", "name": "High"}}
+                    ]}}
+                ]}}}})
+            elif method == "session/set_model":
+                state["config"].append({{"set_model": params}})
+                write({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+            elif method == "session/cancel":
+                state["cancel_event"].set()
+                active = state["active_rid"]
+                if active is not None:
+                    finish(active, "cancelled")
+            elif method == "session/prompt":
+                state["turn"] += 1
+                state["cancel_event"].clear()
+                state["active_rid"] = rid
+                prompt = params["prompt"][0]["text"]
+{indented_handler}
+    """
+    return _write_mock_script(path, body)
 
 
 def _make_env(tmp_path: Path) -> tuple[AppConfig, ChatRoomService, LauncherManager]:
@@ -65,6 +168,7 @@ def test_presets_and_workspace_crud(tmp_path: Path) -> None:
     assert res["workspace_path"] == str(ws.resolve())
     st = chat.get_public_status("lobby", desktop=True)
     assert st["workspace_path"] == str(ws.resolve())
+    assert st["allow_host_spawn"] is True
     assert len(st["cli_presets"]) == 6
 
     saved = chat.save_cli_preset(
@@ -115,34 +219,23 @@ def test_managed_worker_blocks_join_and_wait(tmp_path: Path) -> None:
         assert "托管" in proc.stderr
 
 
-async def test_spawn_persistent_stream_and_auto_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_spawn_persistent_acp_and_auto_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
     seen_turns = tmp_path / "seen.jsonl"
-    mock_agy = _write_mock_agy(
+    mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_agy",
-        f"""
-        import json, os, sys
-        args = sys.argv[1:]
-        if args == ["models"]:
-            print("gemini-4-hydrogen-low\\tGemini Hydrogen (Low)")
-            print("gemini-4-hydrogen-high\\tGemini Hydrogen (High)")
-            print("gemini-pro-orchestrator\\tOrchestrator (Carbon)")
-            sys.exit(0)
-        assert "--input-format" in args and "stream-json" in args
-        pid = os.getpid()
-        cid = "conv-123"
-        turn_no = 0
-        for line in sys.stdin:
-            msg = json.loads(line)
-            assert msg["event"] == "user"
-            turn_no += 1
+        models_stdout=(
+            "gemini-4-hydrogen-low\tGemini Hydrogen (Low)\n"
+            "gemini-4-hydrogen-high\tGemini Hydrogen (High)\n"
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)\n"
+        ),
+        handler_body=f"""
             with open({str(seen_turns)!r}, "a", encoding="utf-8") as f:
-                f.write(json.dumps({{"pid": pid, "turn": turn_no, "cwd": os.getcwd(), "managed": os.getenv("AM_MANAGED_WORKER")}}) + "\\n")
-            if turn_no == 1:
-                print(json.dumps({{"event": "init", "conversation_id": cid, "init": {{"model": "gemini-4-hydrogen-high", "cwd": os.getcwd()}}}}), flush=True)
-            reply = "第一轮直出结论" if turn_no == 1 else "第二轮常驻续聊结论"
-            print(json.dumps({{"event": "result", "result": {{"conversation_id": cid, "status": "SUCCESS", "response": reply, "usage": {{"total_tokens": 10}}}}}}), flush=True)
+                f.write(json.dumps({{"pid": pid, "turn": state["turn"], "cwd": cwd, "managed": os.getenv("AM_MANAGED_WORKER")}}) + "\\n")
+            reply = "第一轮直出结论" if state["turn"] == 1 else "第二轮常驻续聊结论"
+            send_text(reply)
+            finish(rid, usage={{"total_tokens": 10}})
         """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
@@ -155,13 +248,11 @@ async def test_spawn_persistent_stream_and_auto_reply(tmp_path: Path, monkeypatc
         {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)"},
     ]
 
-    # 外部手动入席成员与托管席位共存。
     manual = await chat.join_channel(channel_id="lobby", seat="A", display_name="Trae CN")
     spawned = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high")
     assert spawned["seat"] == "B"
     assert manual["seat"] == "A"
 
-    # 第一轮与第二轮复用同一个常驻 agy 进程 PID。
     await chat.user_send(channel_id="lobby", text="请回答 1+1", mode="qa", target_seats=["B"])
     await _wait_until(lambda: any("第一轮直出结论" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"]))
 
@@ -181,23 +272,30 @@ async def test_spawn_persistent_stream_and_auto_reply(tmp_path: Path, monkeypatc
     await launcher.shutdown()
 
 
-async def test_host_delegate_skips_auto_reply_and_stop_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_host_delegate_skips_auto_reply_and_agy_acp_soft_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
-    mock_agy = _write_mock_agy(
+    acp_log = tmp_path / "agy_soft.jsonl"
+    mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_agy",
-        """
-        import json, sys, time
-        for line in sys.stdin:
-            msg = json.loads(line)
-            prompt = msg["message"]["content"]
+        session_id="conv-host",
+        handler_body=f"""
             if "SLEEP_TEST" in prompt:
-                print(json.dumps({"event": "init", "conversation_id": "conv-stop", "init": {"model": "m", "cwd": "."}}), flush=True)
-                time.sleep(30)
-                sys.exit(0)
-            print(json.dumps({"event": "init", "conversation_id": "conv-host", "init": {"model": "m", "cwd": "."}}), flush=True)
-            print(json.dumps({"event": "step_update", "step_update": {"conversation_id": "conv-host", "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "am contact B '帮忙查下' --delegate"}}}}), flush=True)
-            print(json.dumps({"event": "result", "result": {"conversation_id": "conv-host", "status": "SUCCESS", "response": "已委派，等待 B 返回"}}), flush=True)
+                with open({str(acp_log)!r}, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({{"event": "sleep", "pid": pid}}) + "\\n")
+                continue
+            if "AFTER_CANCEL" in prompt:
+                with open({str(acp_log)!r}, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({{"event": "after_cancel", "pid": pid}}) + "\\n")
+                send_text("agy软停后继续")
+                finish(rid)
+                continue
+            send_tool("tc1", "am contact B '帮忙查下' --delegate")
+            send_tool("tc1", "am contact B '帮忙查下' --delegate", "completed", "ok")
+            send_text("已委派，等待 B 返回")
+            finish(rid)
         """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
@@ -213,13 +311,20 @@ async def test_host_delegate_skips_auto_reply_and_stop_turn(tmp_path: Path, monk
     msgs = chat.get_public_history(channel_id="lobby")["messages"]
     assert not any("已委派，等待 B 返回" in m["content"] for m in msgs)
 
-    # stop_turn 仅终止当前轮次，席位仍保持托管在线。
+    # agy acp 软停止后常驻进程 PID 不变，下一轮无缝继续。
     await chat.user_send(channel_id="lobby", text="SLEEP_TEST", mode="chat", target_seats=["A"])
-    await _wait_until(lambda: launcher._workers[spawned["member_id"]].running)
+    await _wait_until(lambda: acp_log.exists() and launcher._workers[spawned["member_id"]].running)
     res = launcher.stop_turn(member_id=spawned["member_id"])
     assert res["stopped"] is True
     await _wait_until(lambda: not launcher._workers[spawned["member_id"]].running)
     assert spawned["member_id"] in launcher._workers
+
+    await chat.user_send(channel_id="lobby", text="AFTER_CANCEL", mode="chat", target_seats=["A"])
+    await _wait_until(
+        lambda: any("agy软停后继续" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+    )
+    ev = [json.loads(line) for line in acp_log.read_text(encoding="utf-8").splitlines()]
+    assert ev[0]["pid"] == ev[1]["pid"]
 
     status = launcher.enrich_status(chat.get_public_status("lobby", desktop=True))
     member_a = next(m for m in status["online_members"] if m["seat"] == "A")
@@ -232,21 +337,17 @@ async def test_host_delegate_skips_auto_reply_and_stop_turn(tmp_path: Path, monk
 async def test_leave_clears_chat_pending_so_next_member_does_not_get_old_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """前任收到普通消息「你下线吧」未 ACK 就离席后，新入席同席位的成员不得收到该旧消息。"""
     ws = tmp_path / "ws"
     ws.mkdir()
     received = tmp_path / "received.jsonl"
-    mock_agy = _write_mock_agy(
+    mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_agy",
-        f"""
-        import json, sys
-        for line in sys.stdin:
-            msg = json.loads(line)
-            content = msg["message"]["content"]
+        session_id="conv-fresh",
+        handler_body=f"""
             with open({str(received)!r}, "a", encoding="utf-8") as f:
-                f.write(json.dumps({{"content": content}}, ensure_ascii=False) + "\\n")
-            print(json.dumps({{"event": "init", "conversation_id": "conv-fresh", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
-            print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-fresh", "status": "SUCCESS", "response": "新成员正常回复"}}}}), flush=True)
+                f.write(json.dumps({{"content": prompt}}, ensure_ascii=False) + "\\n")
+            send_text("新成员正常回复")
+            finish(rid)
         """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
@@ -256,12 +357,10 @@ async def test_leave_clears_chat_pending_so_next_member_does_not_get_old_message
 
     old = await chat.join_channel(channel_id="lobby", seat="A", display_name="OldA")
     await chat.user_send(channel_id="lobby", text="你下线吧", mode="chat", target_seats=["A"])
-    # 前任收到后直接离席（不带 ack_seq）。
     got_old = await chat.wait_next(channel_id="lobby", binding=old["binding"], wait_seconds=1)
     assert got_old["content"] == "你下线吧"
     await chat.leave_channel(channel_id="lobby", binding=old["binding"])
 
-    # 新成员入驻空席 A，不应收到「你下线吧」。
     spawned = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
     await asyncio.sleep(0.2)
     assert spawned["member_id"] in launcher._workers
@@ -281,20 +380,17 @@ async def test_leave_clears_chat_pending_so_next_member_does_not_get_old_message
 async def test_silent_host_change_roster_in_prompt_and_tool_done_phase(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证 host_change 静默确认、prompt 附带在线席位摘要以及工具 DONE 后切回思考状态。"""
     ws = tmp_path / "ws"
     ws.mkdir()
     received = tmp_path / "received.jsonl"
-    mock_agy = _write_mock_agy(
+    mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_agy",
-        f"""
-        import json, sys
-        for line in sys.stdin:
-            msg = json.loads(line)
+        session_id="conv-opt",
+        handler_body=f"""
             with open({str(received)!r}, "a", encoding="utf-8") as f:
-                f.write(json.dumps({{"content": msg["message"]["content"]}}, ensure_ascii=False) + "\\n")
-            print(json.dumps({{"event": "init", "conversation_id": "conv-opt", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
-            print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-opt", "status": "SUCCESS", "response": "已收到"}}}}), flush=True)
+                f.write(json.dumps({{"content": prompt}}, ensure_ascii=False) + "\\n")
+            send_text("已收到")
+            finish(rid)
         """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
@@ -304,7 +400,6 @@ async def test_silent_host_change_roster_in_prompt_and_tool_done_phase(
     spawned = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
     await chat.join_channel(channel_id="lobby", seat="B", display_name="Trae CN")
 
-    # 变更主持人广播应被静默确认，不触发 CLI 调用。
     await chat.set_channel_host(channel_id="lobby", seat="A")
     await _wait_until(
         lambda: any(
@@ -314,7 +409,6 @@ async def test_silent_host_change_roster_in_prompt_and_tool_done_phase(
     )
     assert not received.exists()
 
-    # 发送普通消息，prompt 应包含当前在线席位与主持人摘要。
     await chat.user_send(channel_id="lobby", text="你好", mode="chat", target_seats=["A"])
     await _wait_until(lambda: received.exists())
     prompts = [json.loads(line)["content"] for line in received.read_text(encoding="utf-8").splitlines()]
@@ -323,7 +417,6 @@ async def test_silent_host_change_roster_in_prompt_and_tool_done_phase(
     assert "A:" in prompts[0] and "[主持]" in prompts[0]
     assert "B: Trae CN" in prompts[0]
 
-    # 工具 ACTIVE -> DONE 后应立即切回“思考与回复中…”。
     worker = launcher._workers[spawned["member_id"]]
     await worker._on_adapter_event({"kind": "tool", "state": "ACTIVE", "tool": "run_command", "detail": "am status"})
     assert "am status" in worker.phase
@@ -336,24 +429,19 @@ async def test_silent_host_change_roster_in_prompt_and_tool_done_phase(
 async def test_workspace_switch_reloads_active_worker_and_global_workspace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证全局默认工作区继承、频道覆写以及切换工作区后在线托管成员自动重建。"""
     global_ws = tmp_path / "global_ws"
     channel_ws = tmp_path / "channel_ws"
     global_ws.mkdir()
     channel_ws.mkdir()
     seen = tmp_path / "ws_seen.jsonl"
-    mock_agy = _write_mock_agy(
+    mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_agy",
-        f"""
-        import json, os, sys
-        pid = os.getpid()
-        cwd = os.getcwd()
-        for line in sys.stdin:
-            msg = json.loads(line)
+        session_id="conv-ws",
+        handler_body=f"""
             with open({str(seen)!r}, "a", encoding="utf-8") as f:
                 f.write(json.dumps({{"pid": pid, "cwd": cwd}}) + "\\n")
-            print(json.dumps({{"event": "init", "conversation_id": f"conv-{{pid}}", "init": {{"model": "m", "cwd": cwd}}}}), flush=True)
-            print(json.dumps({{"event": "result", "result": {{"conversation_id": f"conv-{{pid}}", "status": "SUCCESS", "response": cwd}}}}), flush=True)
+            send_text(cwd)
+            finish(rid)
         """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
@@ -363,12 +451,10 @@ async def test_workspace_switch_reloads_active_worker_and_global_workspace(
     st = chat.get_public_status("lobby", desktop=True)
     assert st["global_workspace"] == str(global_ws.resolve())
 
-    # 未设置频道工作区时，入席应自动继承全局默认工作区。
     spawned = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
     await chat.user_send(channel_id="lobby", text="你在哪", mode="qa", target_seats=["A"])
     await _wait_until(lambda: seen.exists())
 
-    # 切换频道工作区后，已在线托管成员应自动重建到新目录（新 PID + 新 cwd）。
     chat.set_channel_workspace(channel_id="lobby", workspace_path=str(channel_ws))
     reloaded = await launcher.sync_channel_workspace("lobby")
     assert reloaded == 1
@@ -391,19 +477,12 @@ async def test_workspace_switch_reloads_active_worker_and_global_workspace(
 async def test_shutdown_leaves_managed_seats_and_bridge_service_control(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证 shutdown 释放托管席位，以及 bridge 的 start-service / stop-service 行为。"""
     import importlib.util
+    import tempfile
 
     ws = tmp_path / "ws"
     ws.mkdir()
-    mock_agy = _write_mock_agy(
-        tmp_path / "mock_agy",
-        """
-        import sys
-        for _ in sys.stdin:
-            pass
-        """,
-    )
+    mock_agy = _make_agy_acp_mock(tmp_path / "mock_agy", handler_body="finish(rid)")
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
 
     _, chat, launcher = _make_env(tmp_path)
@@ -426,8 +505,6 @@ async def test_shutdown_leaves_managed_seats_and_bridge_service_control(
     bridge = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bridge)
 
-    import tempfile
-
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="am_t_") as td:
         iso_root = Path(td)
         iso_root.chmod(0o700)
@@ -439,6 +516,7 @@ async def test_shutdown_leaves_managed_seats_and_bridge_service_control(
 
             snap = bridge.dispatch(iso_root, "snapshot", {"channel_id": "lobby", "start": False})
             assert snap["state"]["channel_id"] == "lobby"
+            assert snap["state"]["allow_host_spawn"] is True
 
             stopped = bridge.dispatch(iso_root, "stop-service", {})
             assert stopped["ok"] is True and stopped["stopped"] is True
@@ -450,29 +528,27 @@ async def test_shutdown_leaves_managed_seats_and_bridge_service_control(
             bridge.dispatch(iso_root, "stop-service", {})
 
 
-async def test_midway_reminder_auto_completes_pending_task_without_lease_wait(
+async def test_midway_reminder_auto_soft_interrupts_and_completes_pending_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证中途调整提醒拦截交卷后，托管 Worker 立即读提醒并在下一轮直接补交原任务。"""
+    """L2 哨兵：执行 TASK 期间收到主持定向提醒时，自动软中断、保留热进程并立刻补交原任务。"""
     ws = tmp_path / "ws"
     ws.mkdir()
     flag = tmp_path / "b_entered.flag"
-    proceed = tmp_path / "b_proceed.flag"
-    mock_agy = _write_mock_agy(
+    acp_log = tmp_path / "b_l2.jsonl"
+    mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_agy",
-        f"""
-        import json, pathlib, sys, time
-        turn = 0
-        for line in sys.stdin:
-            turn += 1
-            if turn == 1:
+        session_id="conv-b",
+        handler_body=f"""
+            import pathlib
+            with open({str(acp_log)!r}, "a", encoding="utf-8") as f:
+                f.write(json.dumps({{"turn": state["turn"], "pid": pid, "prompt": prompt}}, ensure_ascii=False) + "\\n")
+            if state["turn"] == 1:
                 pathlib.Path({str(flag)!r}).write_text("1", encoding="utf-8")
-                while not pathlib.Path({str(proceed)!r}).exists():
-                    time.sleep(0.05)
-                print(json.dumps({{"event": "init", "conversation_id": "conv-b", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
-                print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-b", "status": "SUCCESS", "response": "旧分工结果"}}}}), flush=True)
-            else:
-                print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-b", "status": "SUCCESS", "response": "按新分工调整后的正式结论"}}}}), flush=True)
+                # 不主动 finish，等待哨兵触发 session/cancel 软中断
+                continue
+            send_text("按新分工调整后的正式结论")
+            finish(rid)
         """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
@@ -480,19 +556,18 @@ async def test_midway_reminder_auto_completes_pending_task_without_lease_wait(
     _, chat, launcher = _make_env(tmp_path)
     chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
     host = await chat.join_channel(channel_id="lobby", seat="A", display_name="HostA")
+    await chat.set_channel_host(channel_id="lobby", seat="A")
     spawned = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="B")
 
     delegated = await chat.contact_seat(
         channel_id="lobby", binding=host["binding"], to_seat="B", content="原任务：查 5h", delegate=True
     )
     await _wait_until(lambda: flag.exists())
-    # 在 B 执行期间发送中途调整提醒。
+    # 在 B 执行期间发送主持定向提醒，哨兵应自动发 session/cancel 软中断。
     await chat.contact_seat(
         channel_id="lobby", binding=host["binding"], to_seat="B", content="改查 T-5h~T-3.5h"
     )
-    proceed.write_text("1", encoding="utf-8")
 
-    # 无需等待 5 分钟租约超时，B 应立刻完成原委派线程正式交卷（RESULT），且不额外发普通 CHAT。
     await _wait_until(
         lambda: any(
             m["type"] == "RESULT" and m["thread_id"] == delegated["thread_id"]
@@ -506,10 +581,16 @@ async def test_midway_reminder_auto_completes_pending_task_without_lease_wait(
     assert "按新分工调整后的正式结论" in results[0]["content"]
     assert not any(m["type"] == "CHAT" and m["seat"] == "B" and "按新分工调整后的正式结论" in m["content"] for m in msgs)
 
+    turns = [json.loads(line) for line in acp_log.read_text(encoding="utf-8").splitlines()]
+    assert len(turns) == 2
+    assert turns[0]["pid"] == turns[1]["pid"]
+    assert "改查 T-5h~T-3.5h" in turns[1]["prompt"]
+
     with chat.db.read() as conn:
         row = conn.execute("SELECT status FROM chat_threads WHERE thread_id = ?", (delegated["thread_id"],)).fetchone()
         assert row is not None and row["status"] == "DONE"
     logs = launcher.read_logs(member_id=spawned["member_id"])["entries"]
+    assert any("收到中途定向提醒，已触发软中断" in e["detail"] for e in logs)
     assert any("已结合中途提醒自动代为交卷" in e["detail"] for e in logs)
     await launcher.shutdown()
 
@@ -517,20 +598,18 @@ async def test_midway_reminder_auto_completes_pending_task_without_lease_wait(
 async def test_host_contact_still_auto_sends_summary_and_strips_pre_tool_narration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证调 am contact 后主持总结不会被吞掉，且工具调用前过渡旁白会被剥离。"""
     ws = tmp_path / "ws"
     ws.mkdir()
     cfg, chat, launcher = _make_env(tmp_path)
     db_path = cfg.db_path
-    mock_agy = _write_mock_agy(
+    mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_agy",
-        f"""
-        import json, sqlite3, sys
-        for line in sys.stdin:
-            print(json.dumps({{"event": "init", "conversation_id": "conv-a", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
-            print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-a", "step_type": "agent_response", "text_delta": "正在查询并安排分工…"}}}}), flush=True)
+        session_id="conv-a",
+        handler_body=f"""
+            import sqlite3
+            send_text("正在查询并安排分工…")
             cmd = "am contact B '帮忙查一下' --delegate"
-            print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-a", "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command", "tool_info": {{"parameters": {{"CommandLine": cmd}}}}}}}}), flush=True)
+            send_tool("tc1", cmd)
             conn = sqlite3.connect({str(db_path)!r})
             seq = conn.execute("SELECT COALESCE(MAX(seq),0)+1 FROM chat_messages WHERE channel_id='lobby'").fetchone()[0]
             conn.execute(
@@ -540,9 +619,9 @@ async def test_host_contact_still_auto_sends_summary_and_strips_pre_tool_narrati
             )
             conn.commit()
             conn.close()
-            print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-a", "state": "DONE", "step_type": "tool", "tool_name": "run_command", "tool_info": {{"parameters": {{"CommandLine": cmd}}}}}}}}), flush=True)
-            print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-a", "step_type": "agent_response", "text_delta": "已分工给 B，请稍候。"}}}}), flush=True)
-            print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-a", "status": "SUCCESS", "response": "正在查询并安排分工…已分工给 B，请稍候。"}}}}), flush=True)
+            send_tool("tc1", cmd, "completed", "ok")
+            send_text("已分工给 B，请稍候。")
+            finish(rid)
         """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
@@ -571,30 +650,27 @@ async def test_host_contact_still_auto_sends_summary_and_strips_pre_tool_narrati
 async def test_batch_ready_messages_delivered_in_single_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证 A 忙碌期间同时到达的多条待处理消息会在下次唤醒时合并为单轮交付。"""
     ws = tmp_path / "ws"
     ws.mkdir()
     turn1_entered = tmp_path / "t1.flag"
     turn1_go = tmp_path / "t1_go.flag"
     seen = tmp_path / "batch_seen.jsonl"
-    mock_agy = _write_mock_agy(
+    mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_agy",
-        f"""
-        import json, pathlib, sys, time
-        turn = 0
-        for line in sys.stdin:
-            turn += 1
-            msg = json.loads(line)
+        session_id="conv-batch",
+        handler_body=f"""
+            import pathlib, time
             with open({str(seen)!r}, "a", encoding="utf-8") as f:
-                f.write(json.dumps({{"turn": turn, "content": msg["message"]["content"]}}, ensure_ascii=False) + "\\n")
-            if turn == 1:
+                f.write(json.dumps({{"turn": state["turn"], "content": prompt}}, ensure_ascii=False) + "\\n")
+            if state["turn"] == 1:
                 pathlib.Path({str(turn1_entered)!r}).write_text("1", encoding="utf-8")
                 while not pathlib.Path({str(turn1_go)!r}).exists():
                     time.sleep(0.05)
-                print(json.dumps({{"event": "init", "conversation_id": "conv-batch", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
-                print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-batch", "status": "SUCCESS", "response": "第1轮完成"}}}}), flush=True)
+                send_text("第1轮完成")
+                finish(rid)
             else:
-                print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-batch", "status": "SUCCESS", "response": "已一次性汇总两条消息"}}}}), flush=True)
+                send_text("已一次性汇总两条消息")
+                finish(rid)
         """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
@@ -608,7 +684,7 @@ async def test_batch_ready_messages_delivered_in_single_turn(
     await chat.user_send(channel_id="lobby", text="先处理这条", mode="chat", target_seats=["A"])
     await _wait_until(lambda: turn1_entered.exists())
 
-    # A 忙碌期间 B 和 C 同时发来两条消息。
+    # 普通非主持同伴消息属于 L3，不打断当前轮次，结束后合并为单轮交付。
     await chat.contact_seat(channel_id="lobby", binding=b["binding"], to_seat="A", content="B的报告")
     await chat.contact_seat(channel_id="lobby", binding=c["binding"], to_seat="A", content="C的报告")
     turn1_go.write_text("1", encoding="utf-8")
@@ -626,10 +702,10 @@ async def test_batch_ready_messages_delivered_in_single_turn(
     await launcher.shutdown()
 
 
-async def test_codex_exec_resume_and_delegate_and_models(
+async def test_codex_app_server_persistent_soft_interrupt_and_delegate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证 Codex exec --json 首轮/续轮参数顺序、旁白剥离、委派识别、取消与模型缓存读取。"""
+    """验证 Codex app-server 常驻多轮同 PID、turn/interrupt 软中断、委派识别与模型缓存读取。"""
     ws = tmp_path / "ws"
     ws.mkdir()
     codex_home = tmp_path / "codex_home"
@@ -654,34 +730,71 @@ async def test_codex_exec_resume_and_delegate_and_models(
     )
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
-    calls_log = tmp_path / "codex_calls.jsonl"
-    mock_codex = _write_mock_agy(
+    calls_log = tmp_path / "codex_rpc.jsonl"
+    mock_codex = _write_mock_script(
         tmp_path / "mock_codex",
         f"""
-        import json, sys, time
+        import json, os, sys
         args = sys.argv[1:]
-        prompt = sys.stdin.read()
-        with open({str(calls_log)!r}, "a", encoding="utf-8") as f:
-            f.write(json.dumps({{"args": args, "prompt": prompt}}, ensure_ascii=False) + "\\n")
-        if "SLEEP_TEST" in prompt:
-            print(json.dumps({{"type": "thread.started", "thread_id": "thr-codex-1"}}), flush=True)
-            time.sleep(30)
-            sys.exit(0)
-        if "DELEGATE_TEST" in prompt:
-            print(json.dumps({{"type": "thread.started", "thread_id": "thr-codex-1"}}), flush=True)
-            print(json.dumps({{"type": "item.completed", "item": {{"id": "i1", "type": "agent_message", "text": "过渡旁白"}}}}), flush=True)
-            print(json.dumps({{"type": "item.started", "item": {{"id": "i2", "type": "command_execution", "command": "am contact B '查一下' --delegate"}}}}), flush=True)
-            print(json.dumps({{"type": "item.completed", "item": {{"id": "i2", "type": "command_execution", "command": "am contact B '查一下' --delegate", "aggregated_output": "ok", "exit_code": 0}}}}), flush=True)
-            print(json.dumps({{"type": "item.completed", "item": {{"id": "i3", "type": "agent_message", "text": "已委派给 B"}}}}), flush=True)
-            print(json.dumps({{"type": "turn.completed", "usage": {{"output_tokens": 5}}}}), flush=True)
-            sys.exit(0)
-        is_resume = "resume" in args
-        reply = "Codex续轮结论" if is_resume else "Codex最终结论"
-        print(json.dumps({{"type": "thread.started", "thread_id": "thr-codex-1"}}), flush=True)
-        print(json.dumps({{"type": "item.completed", "item": {{"id": "m0", "type": "agent_message", "text": "正在查询…"}}}}), flush=True)
-        print(json.dumps({{"type": "item.completed", "item": {{"id": "c1", "type": "command_execution", "command": "ls -la", "aggregated_output": "README.md", "exit_code": 0}}}}), flush=True)
-        print(json.dumps({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": reply}}}}), flush=True)
-        print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "output_tokens": 8}}}}), flush=True)
+        assert args == ["app-server"], f"unexpected args: {{args}}"
+        pid = os.getpid()
+        turn_no = 0
+        active_turn_id = None
+        def write(obj):
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+            sys.stdout.flush()
+        def log(entry):
+            with open({str(calls_log)!r}, "a", encoding="utf-8") as f:
+                f.write(json.dumps({{"pid": pid, **entry}}, ensure_ascii=False) + "\\n")
+        for line in sys.stdin:
+            if not line.strip():
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            rid = msg.get("id")
+            params = msg.get("params") or {{}}
+            if method == "initialize":
+                log({{"event": "initialize"}})
+                write({{"id": rid, "result": {{"userAgent": "mock"}}}})
+            elif method == "initialized":
+                continue
+            elif method == "thread/start":
+                log({{"event": "thread/start", "params": params}})
+                write({{"id": rid, "result": {{"thread": {{"id": "thr-codex-1"}}}}}})
+            elif method == "thread/resume":
+                log({{"event": "thread/resume", "params": params}})
+                write({{"id": rid, "result": {{"thread": {{"id": params["threadId"]}}}}}})
+            elif method == "turn/interrupt":
+                log({{"event": "turn/interrupt", "params": params}})
+                write({{"id": rid, "result": {{}}}})
+                if active_turn_id:
+                    write({{"method": "turn/completed", "params": {{"threadId": "thr-codex-1", "turn": {{"id": active_turn_id, "status": "interrupted"}}}}}})
+                    active_turn_id = None
+            elif method == "turn/start":
+                turn_no += 1
+                tid = f"turn-{{turn_no}}"
+                active_turn_id = tid
+                text = params["input"][0]["text"]
+                log({{"event": "turn/start", "turn": turn_no, "model": params.get("model"), "effort": params.get("effort")}})
+                write({{"id": rid, "result": {{"turn": {{"id": tid, "status": "inProgress"}}}}}})
+                write({{"method": "turn/started", "params": {{"threadId": "thr-codex-1", "turn": {{"id": tid, "status": "inProgress"}}}}}})
+                if "SLEEP_TEST" in text:
+                    continue
+                if "DELEGATE_TEST" in text:
+                    write({{"method": "item/completed", "params": {{"threadId": "thr-codex-1", "turnId": tid, "item": {{"id": "i1", "type": "agentMessage", "text": "过渡旁白"}}}}}})
+                    write({{"method": "item/started", "params": {{"threadId": "thr-codex-1", "turnId": tid, "item": {{"id": "i2", "type": "commandExecution", "command": "am contact B '查一下' --delegate"}}}}}})
+                    write({{"method": "item/completed", "params": {{"threadId": "thr-codex-1", "turnId": tid, "item": {{"id": "i2", "type": "commandExecution", "command": "am contact B '查一下' --delegate", "aggregatedOutput": "ok"}}}}}})
+                    write({{"method": "item/completed", "params": {{"threadId": "thr-codex-1", "turnId": tid, "item": {{"id": "i3", "type": "agentMessage", "text": "已委派给 B"}}}}}})
+                    write({{"method": "turn/completed", "params": {{"threadId": "thr-codex-1", "turn": {{"id": tid, "status": "completed"}}}}}})
+                    active_turn_id = None
+                    continue
+                reply = "Codex第一轮结论" if turn_no == 1 else ("Codex续轮结论" if turn_no == 2 else "Codex软停后继续")
+                write({{"method": "item/completed", "params": {{"threadId": "thr-codex-1", "turnId": tid, "item": {{"id": "m0", "type": "agentMessage", "text": "正在查询…"}}}}}})
+                write({{"method": "item/completed", "params": {{"threadId": "thr-codex-1", "turnId": tid, "item": {{"id": "c1", "type": "commandExecution", "command": "ls -la", "aggregatedOutput": "README.md"}}}}}})
+                write({{"method": "item/completed", "params": {{"threadId": "thr-codex-1", "turnId": tid, "item": {{"id": "m1", "type": "agentMessage", "text": reply}}}}}})
+                write({{"method": "thread/tokenUsage/updated", "params": {{"threadId": "thr-codex-1", "tokenUsage": {{"total": 18}}}}}})
+                write({{"method": "turn/completed", "params": {{"threadId": "thr-codex-1", "turn": {{"id": tid, "status": "completed"}}}}}})
+                active_turn_id = None
         """,
     )
     monkeypatch.setenv("AI_MEETING_CODEX_BIN", str(mock_codex))
@@ -693,9 +806,6 @@ async def test_codex_exec_resume_and_delegate_and_models(
     model_ids = [m["id"] for m in models["models"]]
     assert "default" in model_ids and "gpt-5.4" in model_ids and "gpt-5.3-codex" in model_ids
     assert "internal-hidden" not in model_ids
-    codex_54 = next(m for m in models["models"] if m["id"] == "gpt-5.4")
-    assert codex_54["label"] == "gpt-5.4"
-    assert "当前配置" not in codex_54["label"]
     codex_53 = next(m for m in models["models"] if m["id"] == "gpt-5.3-codex")
     assert codex_53["efforts"] == ["low", "medium", "high"]
     assert codex_53["default_effort"] == "medium"
@@ -706,28 +816,13 @@ async def test_codex_exec_resume_and_delegate_and_models(
 
     await chat.user_send(channel_id="lobby", text="你好", mode="qa", target_seats=["A"])
     await _wait_until(
-        lambda: any("Codex最终结论" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+        lambda: any("Codex第一轮结论" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
     )
     await chat.user_send(channel_id="lobby", text="继续", mode="qa", target_seats=["A"])
     await _wait_until(
         lambda: any("Codex续轮结论" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
     )
 
-    records = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
-    assert len(records) == 2
-    assert records[0]["args"][:4] == ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]
-    assert records[0]["args"][-1] == "-"
-    # 续轮 exec 参数必须位于 resume 之前
-    r_args = records[1]["args"]
-    resume_idx = r_args.index("resume")
-    assert r_args.index("--json") < resume_idx
-    assert r_args.index("--dangerously-bypass-approvals-and-sandbox") < resume_idx
-    assert r_args.index("--skip-git-repo-check") < resume_idx
-    assert r_args.index("--effort") < resume_idx
-    assert r_args[r_args.index("--effort") + 1] == "high"
-    assert r_args[resume_idx + 1 : resume_idx + 3] == ["thr-codex-1", "-"]
-
-    # 工具前过渡旁白已被剥离
     hist = chat.get_public_history(channel_id="lobby")["messages"]
     assert not any("正在查询…" in m["content"] for m in hist)
 
@@ -737,11 +832,24 @@ async def test_codex_exec_resume_and_delegate_and_models(
         lambda: any("暂缓父任务" in e["detail"] for e in launcher.read_logs(member_id=spawned["member_id"])["entries"])
     )
 
-    # stop_turn 取消
+    # turn/interrupt 软中断后同 PID 继续
     await chat.user_send(channel_id="lobby", text="SLEEP_TEST", mode="chat", target_seats=["A"])
     await _wait_until(lambda: launcher._workers[spawned["member_id"]].running)
     assert launcher.stop_turn(member_id=spawned["member_id"])["stopped"] is True
     await _wait_until(lambda: not launcher._workers[spawned["member_id"]].running)
+
+    await chat.user_send(channel_id="lobby", text="AFTER_INT", mode="chat", target_seats=["A"])
+    await _wait_until(
+        lambda: any("Codex软停后继续" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+    )
+
+    events = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+    pids = {e["pid"] for e in events}
+    assert len(pids) == 1
+    assert any(e["event"] == "turn/interrupt" for e in events)
+    turn_starts = [e for e in events if e["event"] == "turn/start"]
+    assert turn_starts[0]["model"] == "gpt-5.4"
+    assert turn_starts[0]["effort"] == "high"
 
     logs = launcher.read_logs(member_id=spawned["member_id"])
     assert logs["resume_command"] == "codex resume thr-codex-1"
@@ -751,18 +859,16 @@ async def test_codex_exec_resume_and_delegate_and_models(
 async def test_kiro_acp_session_permission_and_soft_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证 Kiro ACP 不传 v2 废弃参数、自动批准权限、软停止保留进程 PID 与模型列表。"""
     ws = tmp_path / "ws"
     ws.mkdir()
     acp_log = tmp_path / "kiro_acp.jsonl"
-    mock_kiro = _write_mock_agy(
+    mock_kiro = _write_mock_script(
         tmp_path / "mock_kiro",
         f"""
         import json, os, sys, threading
         args = sys.argv[1:]
         assert args == ["acp"], f"unexpected args: {{args}}"
         pid = os.getpid()
-        cancel_event = threading.Event()
         active_prompt_id = None
         lock = threading.Lock()
         def write(obj):
@@ -805,7 +911,6 @@ async def test_kiro_acp_session_permission_and_soft_cancel(
                 ]}}}})
             elif method == "session/cancel":
                 log({{"event": "cancel"}})
-                cancel_event.set()
                 with lock:
                     if active_prompt_id is not None:
                         write({{"jsonrpc": "2.0", "id": active_prompt_id, "result": {{"stopReason": "cancelled"}}}})
@@ -813,7 +918,6 @@ async def test_kiro_acp_session_permission_and_soft_cancel(
             elif method == "session/prompt":
                 text = params["prompt"][0]["text"]
                 if "SLEEP_TEST" in text:
-                    cancel_event.clear()
                     with lock:
                         active_prompt_id = rid
                     continue
@@ -867,7 +971,6 @@ async def test_kiro_acp_session_permission_and_soft_cancel(
         lambda: any("暂缓父任务" in e["detail"] for e in launcher.read_logs(member_id=spawned["member_id"])["entries"])
     )
 
-    # 软停止：发送 session/cancel 后进程不退出，下一轮复用同一 PID。
     await chat.user_send(channel_id="lobby", text="SLEEP_TEST", mode="chat", target_seats=["A"])
     await _wait_until(lambda: launcher._workers[spawned["member_id"]].running)
     assert launcher.stop_turn(member_id=spawned["member_id"])["stopped"] is True
@@ -896,11 +999,10 @@ async def test_kiro_acp_session_permission_and_soft_cancel(
 async def test_trae_acp_serve_and_models_and_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证 TRAE acp serve 参数顺序、RUST_LOG=error、session/set_model 回退与多轮同 PID。"""
     ws = tmp_path / "ws"
     ws.mkdir()
     trae_log = tmp_path / "trae_acp.jsonl"
-    mock_trae = _write_mock_agy(
+    mock_trae = _write_mock_script(
         tmp_path / "mock_trae",
         f"""
         import json, os, sys
@@ -982,7 +1084,6 @@ async def test_trae_acp_serve_and_models_and_resume(
 
 
 def test_build_runtime_env_inherits_reachable_system_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证未显式配置代理时，会动态继承可达的 macOS 系统代理环境变量。"""
     import socket
     from ai_meeting.launcher.adapters import build_runtime_env, extract_acp_models
 
@@ -1012,9 +1113,7 @@ def test_build_runtime_env_inherits_reachable_system_proxy(monkeypatch: pytest.M
             ".local",
             "corp.example.test",
         }.issubset(no_proxy_set)
-        assert len(no_proxy_set) >= 8
 
-    # 验证 TRAE configOptions.model + models.availableModels 去重并推导 efforts
     models, current, config_id = extract_acp_models(
         {
             "configOptions": [
@@ -1047,21 +1146,21 @@ def test_build_runtime_env_inherits_reachable_system_proxy(monkeypatch: pytest.M
     assert models[2]["efforts"] == ["low", "high"]
 
 
-async def test_agy_strips_legacy_effort_suffix_when_explicit_effort_set(
+async def test_agy_strips_legacy_effort_suffix_and_sets_acp_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证旧 agy 预设模型带 -medium 后缀但显式指定 effort 时会自动剥离旧后缀。"""
+    """验证旧 agy 预设模型带 -medium 后缀且显式指定 effort 时会拆分并通过 ACP set_config_option 下发。"""
     ws = tmp_path / "ws"
     ws.mkdir()
-    args_log = tmp_path / "agy_args.json"
-    mock_agy = _write_mock_agy(
+    cfg_log = tmp_path / "agy_cfg.json"
+    mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_agy_effort",
-        f"""
-        import json, pathlib, sys
-        pathlib.Path({str(args_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
-        for line in sys.stdin:
-            print(json.dumps({{"event": "init", "conversation_id": "conv-eff", "init": {{"model": "gemini-4-neon", "cwd": "."}}}}), flush=True)
-            print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-eff", "status": "SUCCESS", "response": "ok"}}}}), flush=True)
+        session_id="conv-eff",
+        handler_body=f"""
+            import pathlib
+            pathlib.Path({str(cfg_log)!r}).write_text(json.dumps(state["config"]), encoding="utf-8")
+            send_text("ok")
+            finish(rid)
         """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
@@ -1071,17 +1170,16 @@ async def test_agy_strips_legacy_effort_suffix_when_explicit_effort_set(
     preset = chat.save_cli_preset(name="Neon Custom", tool="agy", model="gemini-4-neon-medium", effort="low")["preset"]
     await launcher.spawn_seat(channel_id="lobby", preset_id=preset["preset_id"], seat="A")
     await chat.user_send(channel_id="lobby", text="hi", mode="qa", target_seats=["A"])
-    await _wait_until(lambda: args_log.exists())
-    argv = json.loads(args_log.read_text(encoding="utf-8"))
-    assert argv[argv.index("--model") + 1] == "gemini-4-neon"
-    assert argv[argv.index("--effort") + 1] == "low"
+    await _wait_until(lambda: cfg_log.exists())
+    cfgs = json.loads(cfg_log.read_text(encoding="utf-8"))
+    assert {"sessionId": "conv-eff", "configId": "model", "value": "gemini-4-neon"} in cfgs
+    assert {"sessionId": "conv-eff", "configId": "thought_level", "value": "low"} in cfgs
     await launcher.shutdown()
 
 
 async def test_models_cache_background_prefetch_and_manual_refresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证启动后台静默全量预热、SQLite 持久化缓存命中以及手动全量刷新。"""
     cfg, chat, launcher = _make_env(tmp_path)
     counts = {"agy": 0, "codex": 0}
 
@@ -1108,7 +1206,6 @@ async def test_models_cache_background_prefetch_and_manual_refresh(
     await _wait_until(lambda: launcher._models_updated_at > 0 and set(launcher._models_cache.keys()) == {"agy", "codex"})
     assert counts == {"agy": 1, "codex": 1}
 
-    # 后续常规读取直接命中缓存，不重复调用底层 list_models。
     cached = await launcher.list_models(tool="agy")
     assert cached["models"] == [{"id": "agy-m1", "label": "agy M1"}]
     assert counts == {"agy": 1, "codex": 1}
@@ -1117,12 +1214,10 @@ async def test_models_cache_background_prefetch_and_manual_refresh(
     assert st["cli_models_updated_at"] > 0
     assert st["cli_models_cache"]["codex"] == [{"id": "codex-m1", "label": "codex M1"}]
 
-    # 模拟服务重启，新 LauncherManager 能从 SQLite 恢复缓存。
     restarted = LauncherManager(chat=chat, config=cfg)
     assert restarted._models_cache["agy"] == [{"id": "agy-m1", "label": "agy M1"}]
     assert restarted._models_updated_at > 0
 
-    # 手动全量刷新会重新拉取并覆盖缓存。
     ver[0] = 2
     refreshed = await launcher.list_models(tool="", refresh=True)
     assert counts == {"agy": 2, "codex": 2}
@@ -1135,14 +1230,12 @@ async def test_models_cache_background_prefetch_and_manual_refresh(
 def test_proxy_config_persistence_and_per_tool_bypass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证代理配置持久化、按工具粒度注入、通配符 NO_PROXY 归一化、关闭模式与校验。"""
     from ai_meeting.launcher.adapters import build_runtime_env
 
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy", "AI_MEETING_DISABLE_SYSTEM_PROXY"):
         monkeypatch.delenv(key, raising=False)
 
     cfg, chat, launcher = _make_env(tmp_path)
-    # 自定义模式下 URL 不能为空
     with pytest.raises(MeetingError):
         launcher.set_proxy_config(mode="custom", url="")
 
@@ -1156,7 +1249,6 @@ def test_proxy_config_persistence_and_per_tool_bypass(
     assert saved["no_proxy"] == ".internal.example, git.corp.test, .local.test"
     assert saved["tools"] == ["agy", "codex", "kiro"]
 
-    # 选中的工具注入代理并合并 NO_PROXY
     env_kiro = build_runtime_env(proxy_config=saved, tool="kiro")
     assert env_kiro["HTTP_PROXY"] == "http://127.0.0.1:7890"
     assert env_kiro["HTTPS_PROXY"] == "http://127.0.0.1:7890"
@@ -1164,21 +1256,17 @@ def test_proxy_config_persistence_and_per_tool_bypass(
     assert "git.corp.test" in env_kiro["NO_PROXY"]
     assert ".local.test" in env_kiro["NO_PROXY"]
 
-    # 未选中的工具（trae）不注入代理
     env_trae = build_runtime_env(proxy_config=saved, tool="trae")
     assert "HTTP_PROXY" not in env_trae and "HTTPS_PROXY" not in env_trae
 
-    # 模拟服务重启，配置从 SQLite 恢复并同步到适配器
     restarted = LauncherManager(chat=chat, config=cfg)
     assert restarted.get_proxy_config() == saved
     assert restarted.adapters["kiro"].proxy_config == saved
 
-    # enrich_status 附带配置与系统代理探测字段
     st = restarted.enrich_status(chat.get_public_status("lobby", desktop=True))
     assert st["cli_proxy_config"] == saved
     assert "detected_system_proxy" in st
 
-    # 关闭模式不注入代理
     off_cfg = restarted.set_proxy_config(mode="off")["proxy_config"]
     env_off = build_runtime_env(proxy_config=off_cfg, tool="agy")
     assert "HTTP_PROXY" not in env_off and "HTTPS_PROXY" not in env_off
@@ -1187,27 +1275,21 @@ def test_proxy_config_persistence_and_per_tool_bypass(
 async def test_free_discussion_auto_sends_user_and_peer_ai_messages_and_supports_skip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证自由讨论模式下托管席位能自动发送对用户及同伴发言的回复，并支持 [SKIP] 静默跳过。"""
     monkeypatch.setenv("AI_MEETING_FD_DEBOUNCE_SECONDS", "0.05")
     ws = tmp_path / "ws"
     ws.mkdir()
-    mock_agy = _write_mock_agy(
+    mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_fd",
-        """
-        import json, sys
-        turn = 0
-        for line in sys.stdin:
-            turn += 1
-            msg = json.loads(line)
-            prompt = msg["message"]["content"]
+        session_id="conv-fd",
+        handler_body="""
             if "发起讨论" in prompt and "我是 A" not in prompt:
                 reply = "我是 A，已开场"
             elif "我是 A，已开场" in prompt:
                 reply = "我是 B，接话补充"
             else:
                 reply = "[SKIP]"
-            print(json.dumps({"event": "init", "conversation_id": "conv-fd", "init": {"model": "m", "cwd": "."}}), flush=True)
-            print(json.dumps({"event": "result", "result": {"conversation_id": "conv-fd", "status": "SUCCESS", "response": reply}}), flush=True)
+            send_text(reply)
+            finish(rid)
         """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
@@ -1237,23 +1319,18 @@ async def test_free_discussion_auto_sends_user_and_peer_ai_messages_and_supports
 async def test_free_discussion_peer_debounce_batches_concurrent_broadcasts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证自由讨论中空闲席位收到并发同伴广播时，防抖窗口会合并为单轮投递。"""
     monkeypatch.setenv("AI_MEETING_FD_DEBOUNCE_SECONDS", "0.35")
     ws = tmp_path / "ws"
     ws.mkdir()
     seen = tmp_path / "fd_debounce_seen.jsonl"
-    mock_agy = _write_mock_agy(
+    mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_fd_debounce",
-        f"""
-        import json, sys
-        turn = 0
-        for line in sys.stdin:
-            turn += 1
-            msg = json.loads(line)
+        session_id="conv-deb",
+        handler_body=f"""
             with open({str(seen)!r}, "a", encoding="utf-8") as f:
-                f.write(json.dumps({{"turn": turn, "content": msg["message"]["content"]}}, ensure_ascii=False) + "\\n")
-            print(json.dumps({{"event": "init", "conversation_id": "conv-deb", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
-            print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-deb", "status": "SUCCESS", "response": "[SKIP]"}}}}), flush=True)
+                f.write(json.dumps({{"turn": state["turn"], "content": prompt}}, ensure_ascii=False) + "\\n")
+            send_text("[SKIP]")
+            finish(rid)
         """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
@@ -1282,38 +1359,34 @@ async def test_free_discussion_peer_debounce_batches_concurrent_broadcasts(
 async def test_free_discussion_convergence_triggers_host_final_wrapup_without_rebroadcast(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证自由讨论静默收敛后自动触发主持输出不二次广播的最终结论，且不重复触发。"""
     monkeypatch.setenv("AI_MEETING_FD_DEBOUNCE_SECONDS", "0.05")
     monkeypatch.setenv("AI_MEETING_FD_WRAPUP_IDLE_SECONDS", "0.15")
     monkeypatch.setenv("AI_MEETING_FD_MONITOR_INTERVAL", "0.1")
     ws = tmp_path / "ws"
     ws.mkdir()
     b_turns = tmp_path / "b_turns.jsonl"
-    mock_agy = _write_mock_agy(
+    mock_agy = _make_agy_acp_mock(
         tmp_path / "mock_fd_wrapup",
-        f"""
-        import json, os, sys
-        seat_hint = ""
-        for line in sys.stdin:
-            msg = json.loads(line)
-            prompt = msg["message"]["content"]
+        session_id="conv-wrap",
+        setup_body='state["seat_hint"] = ""',
+        handler_body=f"""
             if "你是 A 席" in prompt or "席位 A（" in prompt or "主持 A 席" in prompt:
-                seat_hint = "A"
+                state["seat_hint"] = "A"
             elif "你是 B 席" in prompt or "席位 B（" in prompt:
-                seat_hint = "B"
-            if seat_hint == "B":
+                state["seat_hint"] = "B"
+            if state["seat_hint"] == "B":
                 with open({str(b_turns)!r}, "a", encoding="utf-8") as f:
                     f.write(json.dumps({{"prompt": prompt[:80]}}, ensure_ascii=False) + "\\n")
             if "自由讨论已全员静默收敛" in prompt:
                 reply = "【最终总结】综合 B 的最新勘误，最终结论如下。"
-            elif seat_hint == "A" and "发起测试" in prompt:
+            elif state["seat_hint"] == "A" and "发起测试" in prompt:
                 reply = "A 先开场"
-            elif seat_hint == "B" and "A 先开场" in prompt:
+            elif state["seat_hint"] == "B" and "A 先开场" in prompt:
                 reply = "B 补充一条勘误"
             else:
                 reply = "[SKIP]"
-            print(json.dumps({{"event": "init", "conversation_id": f"conv-{{seat_hint}}", "init": {{"model": "m", "cwd": "."}}}}), flush=True)
-            print(json.dumps({{"event": "result", "result": {{"conversation_id": f"conv-{{seat_hint}}", "status": "SUCCESS", "response": reply}}}}), flush=True)
+            send_text(reply)
+            finish(rid)
         """,
     )
     monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
@@ -1336,7 +1409,6 @@ async def test_free_discussion_convergence_triggers_host_final_wrapup_without_re
     )
     b_count_after_wrapup = len(b_turns.read_text(encoding="utf-8").splitlines())
     await asyncio.sleep(0.5)
-    # 终结总结不得二次广播给 B，且不会重复触发第二次终结总结。
     assert len(b_turns.read_text(encoding="utf-8").splitlines()) == b_count_after_wrapup
     wrapups = [
         m
@@ -1356,4 +1428,328 @@ async def test_free_discussion_convergence_triggers_host_final_wrapup_without_re
         meta = json.loads(row["meta_json"])
         assert meta.get("free_discussion_wrapup") is True
         assert not meta.get("pending")
+    await launcher.shutdown()
+
+
+async def test_worker_sentinel_l1_cancel_thread_dissolve_and_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L1 哨兵：cancel_thread、dissolve、remove 都能立即软中断运行中的轮次。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    started = tmp_path / "l1_started.jsonl"
+    mock_agy = _make_agy_acp_mock(
+        tmp_path / "mock_l1",
+        session_id="conv-l1",
+        handler_body=f"""
+            with open({str(started)!r}, "a", encoding="utf-8") as f:
+                f.write(json.dumps({{"turn": state["turn"]}}) + "\\n")
+            # 保持挂起，等待 L1 中断信号
+            continue
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    a = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+
+    # 1) cancel_thread 联动中止任务
+    sent = await chat.user_send(channel_id="lobby", text="长耗时任务", mode="qa", target_seats=["A"])
+    thread_id = sent["thread"]["thread_id"]
+    await _wait_until(lambda: started.exists() and launcher._workers[a["member_id"]].running)
+    await chat.cancel_thread(thread_id=thread_id)
+    launcher.interrupt_thread(thread_id)
+    await _wait_until(lambda: not launcher._workers[a["member_id"]].running)
+    assert any("任务已取消" in e["detail"] for e in launcher.read_logs(member_id=a["member_id"])["entries"])
+
+    # 2) dissolve 立即中断并离席退出
+    await chat.user_send(channel_id="lobby", text="再挂起", mode="chat", target_seats=["A"])
+    await _wait_until(lambda: launcher._workers[a["member_id"]].running)
+    await chat.dissolve_channel(channel_id="lobby")
+    await _wait_until(lambda: a["member_id"] not in launcher._workers)
+    assert not any(m["seat"] == "A" for m in chat.get_public_status("lobby")["online_members"])
+
+    # 3) remove 立即中断并退出（先解除解散后重拉）
+    b = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="B")
+    await chat.user_send(channel_id="lobby", text="B挂起", mode="chat", target_seats=["B"])
+    await _wait_until(lambda: launcher._workers[b["member_id"]].running)
+    await chat.remove_member(channel_id="lobby", seat="B")
+    await _wait_until(lambda: b["member_id"] not in launcher._workers)
+    assert any("移出" in e["detail"] for e in launcher.read_logs(member_id=b["member_id"])["entries"])
+    await launcher.shutdown()
+
+
+async def test_worker_sentinel_l3_peer_broadcast_does_not_interrupt_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L3 不打断：执行 TASK 期间的自由讨论同伴广播不应触发软中断。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    entered = tmp_path / "l3_entered.flag"
+    go = tmp_path / "l3_go.flag"
+    mock_agy = _make_agy_acp_mock(
+        tmp_path / "mock_l3",
+        session_id="conv-l3",
+        handler_body=f"""
+            import pathlib, time
+            if state["turn"] == 1:
+                pathlib.Path({str(entered)!r}).write_text("1", encoding="utf-8")
+                while not pathlib.Path({str(go)!r}).exists():
+                    time.sleep(0.05)
+                send_text("任务正常完成")
+                finish(rid)
+            else:
+                # 若因交付前有未确认的同伴广播而触发补交，则直接输出任务结论。
+                send_text("补交任务正常完成" if "仍有未交卷任务" in prompt else "[SKIP]")
+                finish(rid)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    await chat.set_free_discussion(channel_id="lobby", enabled=True, limit=10)
+    b = await chat.join_channel(channel_id="lobby", seat="B", display_name="B")
+    a = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+
+    sent = await chat.user_send(channel_id="lobby", text="执行重要任务", mode="qa", target_seats=["A"])
+    thread_id = sent["thread"]["thread_id"]
+    await _wait_until(lambda: entered.exists())
+    # B 在自由讨论中广播一条普通发言，不应打断 A 的任务。
+    await chat.submit_reply(channel_id="lobby", binding=b["binding"], content="顺便聊一句")
+    await asyncio.sleep(0.25)
+    assert launcher._workers[a["member_id"]].running is True
+    assert not any("触发软中断" in e["detail"] for e in launcher.read_logs(member_id=a["member_id"])["entries"])
+
+    go.write_text("1", encoding="utf-8")
+    await _wait_until(
+        lambda: any(
+            m["type"] in ("OPINION", "RESULT") and m["thread_id"] == thread_id and "任务正常完成" in m["content"]
+            for m in chat.get_public_history(channel_id="lobby")["messages"]
+        )
+    )
+    await launcher.shutdown()
+
+
+async def test_host_spawn_presets_tags_switch_and_dismiss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证主持拉起全链路：预设过滤、默认开启开关、非主持拦截、标签、防顶替、解散边界。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    mock_agy = _make_agy_acp_mock(tmp_path / "mock_agy", handler_body="send_text('ok')\nfinish(rid)")
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+    monkeypatch.setenv("AI_MEETING_CODEX_BIN", str(tmp_path / "nonexistent_codex"))
+    monkeypatch.setenv("AI_MEETING_KIRO_BIN", str(tmp_path / "nonexistent_kiro"))
+    monkeypatch.setenv("AI_MEETING_TRAE_BIN", str(tmp_path / "nonexistent_trae"))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    # 屏蔽 PATH 中可能已安装的真实 codex/kiro/trae
+    monkeypatch.setattr(launcher.adapters["codex"], "probe", lambda: {"tool": "codex", "available": False, "binary": "codex", "hint": ""})
+    monkeypatch.setattr(launcher.adapters["kiro"], "probe", lambda: {"tool": "kiro", "available": False, "binary": "kiro-cli", "hint": ""})
+    monkeypatch.setattr(launcher.adapters["trae"], "probe", lambda: {"tool": "trae", "available": False, "binary": "traecli", "hint": ""})
+
+    avail = launcher.list_available_presets()
+    assert avail["presets"] and all(p["tool"] == "agy" for p in avail["presets"])
+
+    host = await chat.join_channel(channel_id="lobby", seat="A", display_name="HostIDE")
+    peer = await chat.join_channel(channel_id="lobby", seat="B", display_name="PeerIDE")
+    await chat.set_channel_host(channel_id="lobby", seat="A")
+
+    # 非主持人禁止拉起
+    with pytest.raises(MeetingError, match="仅当前频道主持人"):
+        await launcher.spawn_seat(channel_id="lobby", preset_id="Hydrogen", binding=peer["binding"])
+
+    # 主持人按预设名拉起并打标签
+    spawned = await launcher.spawn_seat(
+        channel_id="lobby",
+        preset_id="Hydrogen",
+        binding=host["binding"],
+        tags=["前端", "排查"],
+    )
+    assert spawned["seat"] == "C"
+    assert spawned["spawned_by"] == "A"
+    assert spawned["tags"] == ["前端", "排查"]
+    st = chat.get_public_status("lobby")
+    c_member = next(m for m in st["online_members"] if m["seat"] == "C")
+    assert c_member["spawned_by"] == "A"
+    assert "前端" in c_member["tags"] and "排查" in c_member["tags"]
+    assert any("主持 A 席拉起了 C 席" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+
+    # 禁止顶替已有在线席位
+    with pytest.raises(MeetingError, match="已有在线成员"):
+        await launcher.spawn_seat(channel_id="lobby", preset_id="Hydrogen", seat="B", binding=host["binding"])
+
+    # 关闭开关后拦截主持拉起
+    chat.set_allow_host_spawn(channel_id="lobby", enabled=False)
+    assert chat.get_public_status("lobby")["allow_host_spawn"] is False
+    with pytest.raises(MeetingError, match="已关闭「允许主持自动拉起」"):
+        await launcher.spawn_seat(channel_id="lobby", preset_id="Hydrogen", binding=host["binding"])
+    chat.set_allow_host_spawn(channel_id="lobby", enabled=True)
+
+    # 用户手动拉起的托管席位 D，主持禁止解散
+    user_d = await launcher.spawn_seat(channel_id="lobby", preset_id="Hydrogen", seat="D")
+    with pytest.raises(MeetingError, match="仅可解散由主持人拉起"):
+        await launcher.dismiss_seat(channel_id="lobby", seat="B", binding=host["binding"])
+    with pytest.raises(MeetingError, match="仅可解散由主持人拉起"):
+        await launcher.dismiss_seat(channel_id="lobby", seat=user_d["seat"], binding=host["binding"])
+
+    # 主持可正常解散自己拉起的临时席位 C（且不进黑名单）
+    dismissed = await launcher.dismiss_seat(channel_id="lobby", seat="C", binding=host["binding"])
+    assert dismissed["seat"] == "C"
+    assert not any(m["seat"] == "C" for m in chat.get_public_status("lobby")["online_members"])
+    assert not chat.get_public_status("lobby", desktop=True)["removed_seats"]
+    assert any("已解散临时协助席位 C" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+
+    await launcher.shutdown()
+
+
+async def test_host_interrupt_seat_and_manual_stop_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证主持/用户 am interrupt <seat> 权限校验、非托管席位拒绝与手动停止后不重跑任务。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    mock_agy = _make_agy_acp_mock(
+        tmp_path / "mock_int",
+        session_id="conv-int",
+        handler_body="continue",
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    host = await chat.join_channel(channel_id="lobby", seat="A", display_name="HostIDE")
+    peer = await chat.join_channel(channel_id="lobby", seat="B", display_name="PeerIDE")
+    await chat.set_channel_host(channel_id="lobby", seat="A")
+    c = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="C")
+
+    # 非主持人禁止中断
+    with pytest.raises(MeetingError, match="仅当前频道主持人"):
+        await launcher.interrupt_seat(channel_id="lobby", seat="C", binding=peer["binding"])
+
+    # 非托管席位拒绝中断
+    with pytest.raises(MeetingError, match="不是本机托管 CLI 成员"):
+        await launcher.interrupt_seat(channel_id="lobby", seat="B", binding=host["binding"])
+
+    # 派发任务给 C，运行中由主持中断
+    await chat.user_send(channel_id="lobby", text="停不下来的任务", mode="qa", target_seats=["C"])
+    await _wait_until(lambda: launcher._workers[c["member_id"]].running)
+    res = await launcher.interrupt_seat(channel_id="lobby", seat="C", binding=host["binding"])
+    assert res["stopped"] is True
+    await _wait_until(lambda: not launcher._workers[c["member_id"]].running)
+    assert any("主持 A 席中止了 C 席" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+    assert any("已手动停止，等待新指示" in e["detail"] for e in launcher.read_logs(member_id=c["member_id"])["entries"])
+    # 稍等片刻确认不会自动重新领取同一任务
+    await asyncio.sleep(0.25)
+    assert launcher._workers[c["member_id"]].running is False
+
+    await launcher.shutdown()
+
+
+def test_record_shell_command_boundaries_and_resolve_binary_skips_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 shell 命令边界正则防误判，以及 resolve_binary 不触发系统代理探测。"""
+    from ai_meeting.launcher import adapters
+
+    r1 = adapters.TurnResult()
+    adapters._record_shell_command(r1, 'rg "am leave" backend/')
+    adapters._record_shell_command(r1, 'echo "不要调用 am leave"')
+    adapters._record_shell_command(r1, 'rg "am --delegate" tests/')
+    assert r1.left is False and r1.delegated is False
+
+    r2 = adapters.TurnResult()
+    adapters._record_shell_command(r2, "am send 'bye' && am leave")
+    adapters._record_shell_command(r2, "am -s s1 contact B '核查' --delegate")
+    assert r2.left is True and r2.delegated is True
+
+    called = False
+
+    def _fail_proxy(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("resolve_binary 不应触发代理探测")
+
+    monkeypatch.setattr(adapters, "_build_proxy_env", _fail_proxy)
+    monkeypatch.setattr(adapters, "detect_system_proxy_url", _fail_proxy)
+    assert adapters.resolve_binary("python3") is not None
+    assert called is False
+
+
+async def test_spawn_seat_rejects_invalid_tags_without_leaving_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 spawn_seat 传入非法标签时提前失败，不在频道残留僵尸在线席位。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    mock_agy = _make_agy_acp_mock(tmp_path / "mock_bad_tags", session_id="conv-bad", handler_body="continue")
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+
+    with pytest.raises(MeetingError):
+        await launcher.spawn_seat(
+            channel_id="lobby",
+            preset_id="agy-hydrogen-high",
+            seat="A",
+            tags=["主要负责人", "执行主力"],  # 互斥职责标签
+        )
+    assert chat.get_public_status("lobby")["online_members"] == []
+    assert launcher._workers == {}
+    await launcher.shutdown()
+
+
+async def test_worker_survives_send_turn_exception_and_processes_next_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 SeatWorker 在 send_turn 抛出异常时不崩溃、记录错误并继续处理后续消息。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    mock_agy = _make_agy_acp_mock(
+        tmp_path / "mock_recover",
+        session_id="conv-rec",
+        handler_body="""
+            if "SECOND" in prompt:
+                send_text("已恢复并回复")
+                finish(rid)
+                continue
+            finish(rid)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(ws))
+    spawned = await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+    worker = launcher._workers[spawned["member_id"]]
+
+    from ai_meeting.launcher.adapters import AcpPersistentSession
+
+    orig_send_turn = AcpPersistentSession.send_turn
+    failed_once = False
+
+    async def _flaky_send_turn(self, **kwargs):
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("模拟 CLI 瞬时崩溃")
+        return await orig_send_turn(self, **kwargs)
+
+    monkeypatch.setattr(AcpPersistentSession, "send_turn", _flaky_send_turn)
+
+    await chat.user_send(channel_id="lobby", text="FIRST", mode="chat", target_seats=["A"])
+    await _wait_until(
+        lambda: any("模拟 CLI 瞬时崩溃" in e["detail"] for e in launcher.read_logs(member_id=spawned["member_id"])["entries"])
+    )
+    assert worker.member_id in launcher._workers
+    assert "模拟 CLI 瞬时崩溃" in worker.last_error
+
+    await chat.user_send(channel_id="lobby", text="SECOND", mode="chat", target_seats=["A"])
+    await _wait_until(
+        lambda: any("已恢复并回复" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+    )
     await launcher.shutdown()

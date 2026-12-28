@@ -249,7 +249,7 @@ def parse_user_intent(
     # 5. 解析参与席位
     if explicit_targets:
         participants = [t.strip().upper() for t in explicit_targets if t and t.strip()]
-    elif directed := list(dict.fromkeys(m[1].upper() for m in _MENTION_RE.finditer(text) if m[1])):
+    elif directed := list(dict.fromkeys(m[1].upper() for m in _MENTION_RE.finditer(text) if m[1] and len(m[1]) == 1)):
         participants = directed
     elif kind == "QA" and mentioned:
         participants = mentioned
@@ -429,6 +429,115 @@ class ChatRoomService:
             "SELECT host_seat FROM chat_channels WHERE channel_id = ?", (channel_id,)
         ).fetchone()
         return (row["host_seat"] or "").strip().upper() if row else ""
+
+    @staticmethod
+    def _get_allow_host_spawn(conn: sqlite3.Connection, channel_id: str) -> bool:
+        """读取频道是否允许主持人自动拉起临时 CLI 席位（默认开启）。"""
+        row = conn.execute(
+            "SELECT allow_host_spawn FROM chat_channels WHERE channel_id = ?", (channel_id,)
+        ).fetchone()
+        if row is None:
+            return True
+        return bool(row["allow_host_spawn"])
+
+    def set_allow_host_spawn(self, *, channel_id: str, enabled: bool) -> dict[str, Any]:
+        """设置频道是否允许主持人自动拉起临时 CLI 席位。"""
+        if not isinstance(enabled, bool):
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "enabled 必须为布尔值。", http_status=400)
+        with self.db.write() as conn:
+            ch = conn.execute(
+                "SELECT channel_id FROM chat_channels WHERE channel_id = ?", (channel_id,)
+            ).fetchone()
+            if ch is None:
+                raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "聊天室不存在。", http_status=404)
+            conn.execute(
+                "UPDATE chat_channels SET allow_host_spawn = ? WHERE channel_id = ?",
+                (1 if enabled else 0, channel_id),
+            )
+        return {"ok": True, "channel_id": channel_id, "allow_host_spawn": enabled}
+
+    def verify_host_binding(self, *, channel_id: str, binding: str) -> dict[str, Any]:
+        """校验调用方 binding 是否属于当前频道的主持人席位。"""
+        with self.db.read() as conn:
+            member = self._auth_member(conn, channel_id, binding)
+            host_seat = self._channel_host_seat(conn, channel_id)
+            if not host_seat or member["seat"].strip().upper() != host_seat:
+                raise MeetingError(
+                    ErrorCode.FORBIDDEN,
+                    "仅当前频道主持人可执行此操作。",
+                    retryable=False,
+                    http_status=403,
+                )
+            return {
+                "member_id": member["member_id"],
+                "seat": member["seat"].strip().upper(),
+                "display_name": member["display_name"],
+            }
+
+    def get_online_member_by_seat(self, *, channel_id: str, seat: str) -> dict[str, Any] | None:
+        """查询指定频道某席位的当前在线成员信息。"""
+        norm_seat = (seat or "").strip().upper()
+        if not norm_seat:
+            return None
+        with self.db.read() as conn:
+            row = conn.execute(
+                """
+                SELECT member_id, seat, display_name, adapter_type, binding_hash, spawned_by
+                FROM chat_members
+                WHERE channel_id = ? AND seat = ? AND left_at IS NULL
+                ORDER BY joined_at DESC LIMIT 1
+                """,
+                (channel_id, norm_seat),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "member_id": row["member_id"],
+            "seat": row["seat"],
+            "display_name": row["display_name"],
+            "adapter_type": row["adapter_type"] or "cli",
+            "spawned_by": (row["spawned_by"] or "").strip().upper(),
+        }
+
+    async def force_leave_member(
+        self, *, channel_id: str, member_id: str, reason: str = "DISMISSED"
+    ) -> bool:
+        """在不写入移除黑名单的前提下强制结束指定在线成员记录。"""
+        now = self.clock.now().isoformat()
+        seat = ""
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT seat FROM chat_members WHERE channel_id = ? AND member_id = ? AND left_at IS NULL",
+                (channel_id, member_id),
+            ).fetchone()
+            if row is None:
+                return False
+            seat = row["seat"]
+            conn.execute(
+                "UPDATE chat_members SET left_at = ?, leave_reason = ? WHERE member_id = ?",
+                (now, reason, member_id),
+            )
+            self._clear_seat_pending(conn, channel_id, [seat], dissolve_only=False)
+            self._pending_floor.pop((channel_id, seat), None)
+        self._release_member_state(member_id)
+        await self._after_commit(channel_id)
+        return True
+
+    async def append_system_notice(self, *, channel_id: str, content: str) -> int:
+        """写入一条公开系统审计通知（不推送待处理提醒）。"""
+        now = self.clock.now().isoformat()
+        with self.db.write() as conn:
+            self._ensure_channel_in_tx(conn, channel_id)
+            seq = self._append_msg(
+                conn,
+                channel_id=channel_id,
+                sender_type="SYSTEM",
+                msg_type="SYSTEM",
+                content=content.strip(),
+                created_at=now,
+            )
+        await self._after_commit(channel_id)
+        return seq
 
     async def set_channel_host(self, *, channel_id: str, seat: str) -> dict[str, Any]:
         """设置或清空频道独立主持人标识，并在变更时通知全体在线席位。"""
@@ -1039,10 +1148,15 @@ class ChatRoomService:
         role_hint: str = "",
         adapter_type: str = "cli",
         invite_code: str = "",
+        spawned_by: str = "",
+        reject_occupied: bool = False,
     ) -> dict[str, Any]:
         """连入常驻聊天室并获取专属 binding（未传 seat 时按 A-Z 自动分配空席；被移除席位须凭一次性 invite_code 才可再入）。"""
         requested_seat = (seat or "").strip().upper()
         cleaned_invite = (invite_code or "").strip()
+        norm_spawned_by = (spawned_by or "").strip().upper()
+        if norm_spawned_by and (len(norm_spawned_by) != 1 or norm_spawned_by not in string.ascii_uppercase):
+            norm_spawned_by = ""
         now = self.clock.now().isoformat()
         binding = generate_binding()
         b_hash = hash_secret(binding)
@@ -1109,6 +1223,13 @@ class ChatRoomService:
                     (channel_id, norm_seat),
                 ).fetchall()
             ]
+            if reject_occupied and requested_seat and replaced_ids:
+                raise MeetingError(
+                    ErrorCode.REQUEST_CONFLICT,
+                    f"{norm_seat} 席已有在线成员，请指定其他空席或省略 --seat 自动分配。",
+                    retryable=False,
+                    http_status=409,
+                )
             conn.execute(
                 "UPDATE chat_members SET left_at = ?, leave_reason = 'REPLACED' WHERE channel_id = ? AND seat = ? AND left_at IS NULL",
                 (now, channel_id, norm_seat),
@@ -1128,8 +1249,8 @@ class ChatRoomService:
                 """
                 INSERT INTO chat_members(
                     member_id, channel_id, seat, display_name, role_hint, adapter_type,
-                    binding_hash, last_delivered_seq, empty_waits, last_seen, joined_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    binding_hash, last_delivered_seq, empty_waits, last_seen, joined_at, spawned_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                 """,
                 (
                     member_id,
@@ -1142,6 +1263,7 @@ class ChatRoomService:
                     cur_seq,
                     now,
                     now,
+                    norm_spawned_by,
                 ),
             )
             seq = self._append_msg(
@@ -2395,7 +2517,7 @@ class ChatRoomService:
                 if target_seats:
                     targets = self._validate_targets(target_seats, online)
                 else:
-                    mentions = {match[1].upper() for match in _MENTION_RE.finditer(body) if match[1]}
+                    mentions = {match[1].upper() for match in _MENTION_RE.finditer(body) if match[1] and len(match[1]) == 1}
                     # 未点名时默认提醒全体在线席位；显式 @ 了离线席位时保持空列表，避免误唤醒全员。
                     targets = [seat for seat in online if seat in mentions] if mentions else online
                 seq = self._append_msg(
@@ -2927,7 +3049,7 @@ class ChatRoomService:
         now = self.clock.now()
         with self.db.read() as conn:
             ch = conn.execute(
-                "SELECT channel_id, name, description, created_at, free_discussion, free_discussion_limit, host_seat, seat_limit, cleared_before_seq, workspace_path FROM chat_channels WHERE channel_id = ?",
+                "SELECT channel_id, name, description, created_at, free_discussion, free_discussion_limit, host_seat, seat_limit, cleared_before_seq, workspace_path, allow_host_spawn FROM chat_channels WHERE channel_id = ?",
                 (channel_id,),
             ).fetchone()
             if ch is None:
@@ -2957,6 +3079,7 @@ class ChatRoomService:
                         "online_status": status,
                         "listening": self._is_listening(m["member_id"]),
                         "idle_seconds": idle_s,
+                        "spawned_by": (m["spawned_by"] or "").strip().upper(),
                     }
                 )
             removed_rows = conn.execute(
@@ -2983,6 +3106,7 @@ class ChatRoomService:
                     "host_seat": host_seat,
                     "seat_limit": ch["seat_limit"],
                     "workspace_path": ch["workspace_path"] or "",
+                    "allow_host_spawn": bool(ch["allow_host_spawn"]),
                 },
                 "free_discussion": bool(ch["free_discussion"]),
                 "seat_tags": seat_tags,
@@ -3019,6 +3143,7 @@ class ChatRoomService:
                 else {}
             ),
             "free_discussion": bool(st["free_discussion"]),
+            "allow_host_spawn": bool(st["channel"].get("allow_host_spawn", True)),
             "online_members": [
                 {
                     "seat": m["seat"],
@@ -3027,6 +3152,7 @@ class ChatRoomService:
                     "idle_s": m["idle_seconds"],
                     "is_host": m["is_host"],
                     "tags": m["tags"],
+                    **({"spawned_by": m["spawned_by"]} if m.get("spawned_by") else {}),
                     **(
                         {
                             "member_id": m["member_id"],
@@ -3211,6 +3337,109 @@ class ChatRoomService:
                 (now, member_id),
             )
 
+    def latest_channel_seq(self, channel_id: str) -> int:
+        """返回指定频道当前最大消息序号。"""
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM chat_messages WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+        return int(row["max_seq"]) if row is not None else 0
+
+    def is_task_active(self, task_id: str) -> bool:
+        """判断任务及其所属线程当前是否仍处于有效进行中状态。"""
+        tid = (task_id or "").strip()
+        if not tid:
+            return False
+        with self.db.read() as conn:
+            row = conn.execute(
+                """
+                SELECT t.state, th.status
+                FROM chat_thread_tasks t
+                JOIN chat_threads th ON th.thread_id = t.thread_id
+                WHERE t.task_id = ?
+                """,
+                (tid,),
+            ).fetchone()
+        if row is None:
+            return False
+        return row["status"] == "ACTIVE" and row["state"] in ("PENDING", "DELIVERED")
+
+    def inspect_interrupt_signal(
+        self,
+        *,
+        channel_id: str,
+        binding: str,
+        active_thread_id: str = "",
+        active_task_id: str = "",
+        since_seq: int = 0,
+    ) -> dict[str, Any] | None:
+        """只读窥探当前托管席位是否收到 L1/L2 中断信号（不消费消息、不改状态）。"""
+        with self.db.read() as conn:
+            try:
+                member, removed_resp = self._auth_member_or_removed(conn, channel_id, binding)
+            except MeetingError:
+                return {"level": "L1", "reason": "removed"}
+            if removed_resp is not None or member is None:
+                return {"level": "L1", "reason": "removed"}
+            seat = member["seat"].strip().upper()
+            if self._has_pending_dissolve(conn, channel_id, seat):
+                return {"level": "L1", "reason": "dissolve"}
+            if active_thread_id:
+                th = conn.execute(
+                    "SELECT status FROM chat_threads WHERE thread_id = ?",
+                    (active_thread_id,),
+                ).fetchone()
+                if th is None or th["status"] != "ACTIVE":
+                    return {"level": "L1", "reason": "task_cancelled"}
+            if active_task_id:
+                trow = conn.execute(
+                    "SELECT state FROM chat_thread_tasks WHERE task_id = ?",
+                    (active_task_id,),
+                ).fetchone()
+                if trow is None or trow["state"] == "CANCELLED":
+                    return {"level": "L1", "reason": "task_cancelled"}
+
+            # L2：仅对来自用户或当前主持人的定向中途提醒触发软中断，避免旁听/同伴广播打断。
+            host_seat = self._channel_host_seat(conn, channel_id)
+            rows = conn.execute(
+                """
+                SELECT seq, sender_type, sender_seat, target_seats_json, meta_json
+                FROM chat_messages
+                WHERE channel_id = ? AND visibility = 'PUBLIC' AND seq > ?
+                  AND EXISTS (SELECT 1 FROM json_each(meta_json, '$.pending') WHERE UPPER(value) = ?)
+                ORDER BY seq DESC LIMIT 10
+                """,
+                (channel_id, int(since_seq or 0), seat),
+            ).fetchall()
+            for row in rows:
+                try:
+                    meta = json.loads(row["meta_json"] or "{}")
+                    if not isinstance(meta, dict):
+                        meta = {}
+                except (json.JSONDecodeError, TypeError):
+                    meta = {}
+                if meta.get("host_change") or meta.get("free_discussion_broadcast") or meta.get("dissolve"):
+                    continue
+                sender_type = (row["sender_type"] or "").strip().upper()
+                sender_seat = (row["sender_seat"] or "").strip().upper()
+                if sender_type == "SYSTEM":
+                    continue
+                try:
+                    targets = [str(s).strip().upper() for s in json.loads(row["target_seats_json"] or "[]")]
+                except (json.JSONDecodeError, TypeError):
+                    targets = []
+                is_user = sender_type == "USER"
+                is_host = bool(host_seat) and sender_type == "AI" and sender_seat == host_seat and sender_seat != seat
+                if is_user or (is_host and seat in targets):
+                    return {
+                        "level": "L2",
+                        "reason": "redirect",
+                        "seq": int(row["seq"]),
+                        "from": "USER" if is_user else sender_seat,
+                    }
+        return None
+
     def latest_member_activity(self, channel_id: str, seat: str) -> tuple[int, int]:
         """查询该席位最新公开聊天序号（不含 am contact 委派/定向提醒）及发起中的委派子线程数量。"""
         with self.db.read() as conn:
@@ -3283,11 +3512,8 @@ class ChatRoomService:
                     """SELECT meta_json
                        FROM chat_messages
                        WHERE channel_id = ? AND seq > ? AND visibility = 'PUBLIC'
-                         AND NOT (
-                             msg_type = 'CHAT' AND thread_id IS NULL AND seq <= ?
-                             AND COALESCE(json_extract(meta_json, '$.dissolve'), 0) != 1
-                         )""",
-                    (channel_id, cleared_before, cleared_before),
+                         AND json_array_length(COALESCE(json_extract(meta_json, '$.pending'), '[]')) > 0""",
+                    (channel_id, cleared_before),
                 ).fetchall()
                 for row in pending_rows:
                     try:

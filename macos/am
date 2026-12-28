@@ -2,7 +2,7 @@
 set -eu
 launcher="$0"
 if [ -L "$launcher" ]; then
-    launcher="$(/usr/bin/readlink "$launcher")"
+    launcher="$(/usr/bin/readlink -f "$launcher")"
 fi
 root="$(/usr/bin/dirname "$launcher")"
 exec "$root/runtime/bin/python3.12" -I -B -m ai_meeting.cli "$@"
