@@ -1,5 +1,6 @@
 """管理窗口的本机客户端，复用 CLI 的启动锁和 Unix 套接字协议。"""
 
+import asyncio
 import json
 import os
 import sys
@@ -29,6 +30,10 @@ def ensure_server_version(root):
 
 
 def dispatch(root, op, args):
+    if op == "cli-quotas":
+        from ai_meeting.launcher.quota import read_quotas
+
+        return asyncio.run(read_quotas(args["tools"], args["proxy"]))
     if op == "stop-service":
         if (root / "am.sock").exists():
             try:

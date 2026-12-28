@@ -2,23 +2,17 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import tomllib
 from pathlib import Path
 from typing import Any
 
-from ai_meeting import __version__
 from ai_meeting.launcher.acp_models import _dedupe_models
 from ai_meeting.launcher.codex_session import CodexAppServerSession
-from ai_meeting.launcher.runtime import _resolve_override_binary, build_runtime_env
-from ai_meeting.launcher.session import (
-    BaseCliAdapter,
-    BasePersistentSession,
-    _ACP_STREAM_LIMIT,
-    _terminate_process_group,
-)
+from ai_meeting.launcher.runtime import _resolve_override_binary
+from ai_meeting.launcher.app_server import read_app_server
+from ai_meeting.launcher.session import BaseCliAdapter, BasePersistentSession
 from ai_meeting.launcher.tools import TOOL_DISPLAY_NAMES
 
 _DEFAULT_CODEX_EFFORTS = ["low", "medium", "high", "xhigh"]
@@ -102,66 +96,21 @@ class CodexAdapter(BaseCliAdapter):
         return deduped
 
     async def _probe_app_server_models(self, binary: str) -> list[dict[str, str]]:
-        proc: asyncio.subprocess.Process | None = None
         try:
-            proc = await asyncio.create_subprocess_exec(
-                binary,
-                "app-server",
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                env=build_runtime_env(proxy_config=self.proxy_config, tool=self.tool),
-                limit=_ACP_STREAM_LIMIT,
-                start_new_session=True,
-            )
-            assert proc.stdin is not None and proc.stdout is not None
-
-            async def _rpc(req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
-                proc.stdin.write(
-                    (json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n").encode("utf-8")
-                )
-                await proc.stdin.drain()
-                while True:
-                    raw = await proc.stdout.readline()
-                    if not raw:
-                        return {}
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    if not line:
+            result = await read_app_server(binary, self.tool, self.proxy_config, "model/list", 5)
+            items = result.get("data") if isinstance(result, dict) else result
+            models: list[dict[str, str]] = []
+            if isinstance(items, list):
+                for entry in items:
+                    if not isinstance(entry, dict):
                         continue
-                    try:
-                        msg = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if msg.get("id") == req_id:
-                        return msg
-
-            async def _run() -> list[dict[str, str]]:
-                await _rpc(1, "initialize", {"clientInfo": {"name": "ai-meeting", "version": __version__}})
-                resp = await _rpc(2, "model/list", {})
-                result = resp.get("result") or {}
-                items = result.get("data") if isinstance(result, dict) else result
-                models: list[dict[str, str]] = []
-                if isinstance(items, list):
-                    for entry in items:
-                        if not isinstance(entry, dict):
-                            continue
-                        mid = str(entry.get("id") or entry.get("slug") or entry.get("model") or "").strip()
-                        label = str(entry.get("displayName") or entry.get("display_name") or entry.get("name") or mid).strip()
-                        if mid:
-                            models.append({"id": mid, "label": label})
-                return _dedupe_models(models)
-
-            return await asyncio.wait_for(_run(), timeout=5.0)
+                    mid = str(entry.get("id") or entry.get("slug") or entry.get("model") or "").strip()
+                    label = str(entry.get("displayName") or entry.get("display_name") or entry.get("name") or mid).strip()
+                    if mid:
+                        models.append({"id": mid, "label": label})
+            return _dedupe_models(models)
         except Exception:
             return []
-        finally:
-            if proc is not None:
-                if proc.stdin is not None and not proc.stdin.is_closing():
-                    try:
-                        proc.stdin.close()
-                    except Exception:
-                        pass
-                await _terminate_process_group(proc)
 
     async def list_models(self) -> list[dict[str, Any]]:
         default_entry = {"id": "default", "label": "默认模型（遵循 Codex 配置）", "efforts": list(_DEFAULT_CODEX_EFFORTS)}

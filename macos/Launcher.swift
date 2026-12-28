@@ -234,14 +234,19 @@ struct PresetsEditor: View {
             }
             Divider()
             VStack(alignment: .leading, spacing: 10) {
-                Picker("CLI 工具", selection: $tool) {
-                    ForEach(Meeting.toolOrder, id: \.self) { key in
-                        Text(m.toolDisplayName(key)).tag(key)
+                HStack(spacing: 8) {
+                    Picker("CLI 工具", selection: $tool) {
+                        ForEach(Meeting.toolOrder, id: \.self) { key in
+                            Text(m.toolDisplayName(key)).tag(key)
+                        }
                     }
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: tool) { newTool in
-                    handleToolChanged(newTool)
+                    .pickerStyle(.segmented)
+                    .onChange(of: tool) { newTool in
+                        handleToolChanged(newTool)
+                    }
+                    if currentToolAvailable && Meeting.quotaTools.contains(tool) {
+                        QuotaBadge(tool: tool, model: model)
+                    }
                 }
                 if !currentToolAvailable, let hint = currentToolInfo?.hint, !hint.isEmpty {
                     Text(hint)
@@ -341,6 +346,7 @@ struct PresetsEditor: View {
             }
         }
         .onAppear {
+            m.refreshQuotas()
             if let first = m.cliPresets.first { load(first) }
         }
     }
@@ -502,6 +508,7 @@ struct PresetsEditor: View {
     }
 
     private func refreshAllModels() {
+        m.refreshQuotas(force: true)
         loadingModels = true
         Task {
             do {

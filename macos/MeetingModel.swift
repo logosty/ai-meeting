@@ -292,6 +292,11 @@ struct Draft {
 
 @MainActor final class Meeting: ObservableObject {
     private let client = Client()
+    // 额度查询可能等待外部 CLI，避免占用聊天与派单的串行通道。
+    let quotaClient = Client()
+    @Published var quotaCache: [String: QuotaSnapshot] = [:]
+    @Published var quotaLoading = Set<String>()
+    var quotaAttempts: [String: Date] = [:]
     private var refreshing = false
     private var drafts: [String: Draft] = [:]
     @Published var room = "lobby"

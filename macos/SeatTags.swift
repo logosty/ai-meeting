@@ -181,7 +181,7 @@ struct MembersSection: View {
                                 ForEach(m.presetsByTool, id: \.tool) { group in
                                     Section(group.available ? group.label : "\(group.label)（未安装）") {
                                         ForEach(group.presets) { preset in
-                                            Button(preset.name) {
+                                            Button(m.quotaMenuTitle(preset)) {
                                                 m.spawn(presetId: preset.preset_id, seat: seat)
                                             }
                                             .disabled(!group.available)
@@ -199,6 +199,7 @@ struct MembersSection: View {
                         .menuIndicator(.hidden)
                         .fixedSize()
                         .disabled(!m.anyToolAvailable || m.availablePresets.isEmpty)
+                        .onHover { if $0 { m.refreshQuotas() } }
                         .help("选择 CLI 模型唤起入驻 \(seat) 席")
                     }
                     Button("邀请") { m.invite(seat) }.help("复制 \(seat) 席邀请指令").foregroundColor(ink)

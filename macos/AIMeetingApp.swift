@@ -282,7 +282,7 @@ struct Workspace: View {
                     ForEach(m.presetsByTool, id: \.tool) { group in
                         Section(group.available ? group.label : "\(group.label)（未安装）") {
                             ForEach(group.presets) { preset in
-                                Button(preset.name) {
+                                Button(m.quotaMenuTitle(preset)) {
                                     m.spawn(presetId: preset.preset_id)
                                 }
                                 .disabled(!group.available)
@@ -298,6 +298,10 @@ struct Workspace: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
+            .task(id: m.connected) {
+                if m.connected { m.refreshQuotas() }
+            }
+            .onHover { if $0 { m.refreshQuotas() } }
             .help(m.anyToolAvailable ? "选择 CLI 模型直接唤起并自动分配空席" : "未检测到可用的 CLI 工具（agy / codex / kiro-cli / traecli）")
             .disabled(!m.connected || m.busy || m.vacant.isEmpty || !m.anyToolAvailable || m.availablePresets.isEmpty)
             Button { m.invite() } label: { ActionLabel(icon:"person.badge.plus",title:"邀请 AI") }
