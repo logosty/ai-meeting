@@ -27,48 +27,88 @@ class IncomingFeishuMessage:
     create_time_ms: int
 
 
-def _extract_text(message_type: str, content_raw: str) -> str:
-    if not content_raw:
-        return ""
-    try:
-        parsed = json.loads(content_raw)
-    except (json.JSONDecodeError, TypeError):
-        return ""
-    if not isinstance(parsed, dict):
-        return ""
-
-    if message_type == "text":
-        text = str(parsed.get("text") or "")
-    elif message_type == "post":
-        parts: list[str] = []
-        title = str(parsed.get("title") or "").strip()
-        if title:
-            parts.append(title)
-        content_blocks = parsed.get("content")
-        if isinstance(content_blocks, list):
-            for line in content_blocks:
-                if not isinstance(line, list):
-                    continue
-                line_text = "".join(
-                    str(node.get("text") or "")
-                    for node in line
-                    if isinstance(node, dict) and node.get("tag") in ("text", "a")
-                )
-                if line_text.strip():
-                    parts.append(line_text.strip())
-        text = "\n".join(parts)
-    else:
-        return ""
-
-    # 剥离飞书 @ 占位符（如 @_user_1）并规整空白。
-    cleaned = re.sub(r"@_user_\d+", "", text)
+def _clean_mentions(text: str, mentions: Any) -> str:
+    cleaned = re.sub(r"@_user_\d+", "", text or "")
+    if isinstance(mentions, list):
+        for item in mentions:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if key:
+                cleaned = cleaned.replace(key, "")
+            if name:
+                cleaned = cleaned.replace(f"@{name}", "")
     return cleaned.strip()
 
 
+def _extract_text(message_type: str, content_raw: str, mentions: Any = None) -> str:
+    if not content_raw:
+        return ""
+    stripped = content_raw.strip()
+    # lark-cli event consume 输出的 content 默认已是预渲染后的可读文本；若为原始 JSON 则按类型解包。
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            if message_type == "text" and "text" in parsed:
+                return _clean_mentions(str(parsed.get("text") or ""), mentions)
+            if message_type == "post" and ("content" in parsed or "title" in parsed):
+                parts: list[str] = []
+                title = str(parsed.get("title") or "").strip()
+                if title:
+                    parts.append(title)
+                content_blocks = parsed.get("content")
+                if isinstance(content_blocks, list):
+                    for line in content_blocks:
+                        if not isinstance(line, list):
+                            continue
+                        line_text = "".join(
+                            str(node.get("text") or "")
+                            for node in line
+                            if isinstance(node, dict) and node.get("tag") in ("text", "a")
+                        )
+                        if line_text.strip():
+                            parts.append(line_text.strip())
+                return _clean_mentions("\n".join(parts), mentions)
+    return _clean_mentions(content_raw, mentions)
+
+
 def parse_event_message(payload: dict[str, Any]) -> IncomingFeishuMessage | None:
-    """从 lark-cli event consume 输出的一行 JSON 解析 im.message.receive_v1 消息。"""
+    """从 lark-cli event consume 输出的一行 JSON 解析 im.message.receive_v1 消息（兼容扁平与嵌套结构）。"""
     if not isinstance(payload, dict):
         return None
+
+    # 1. lark-cli event consume 扁平格式（顶层直接含 message_id / sender_id / content）
+    if "message_id" in payload or ("id" in payload and "sender_id" in payload):
+        sender_type = str(payload.get("sender_type") or "").strip().lower()
+        if sender_type in ("app", "bot"):
+            return None
+        message_id = str(payload.get("message_id") or payload.get("id") or "").strip()
+        open_id = str(payload.get("sender_id") or "").strip()
+        if not message_id or not open_id:
+            return None
+        msg_type = str(payload.get("message_type") or "text").strip().lower()
+        text = _extract_text(msg_type, str(payload.get("content") or ""), payload.get("mentions"))
+        try:
+            create_time_ms = int(payload.get("create_time") or payload.get("timestamp") or 0)
+        except (TypeError, ValueError):
+            create_time_ms = 0
+        return IncomingFeishuMessage(
+            message_id=message_id,
+            root_id=str(payload.get("root_id") or "").strip(),
+            parent_id=str(payload.get("reply_to") or payload.get("parent_id") or "").strip(),
+            chat_id=str(payload.get("chat_id") or "").strip(),
+            chat_type=str(payload.get("chat_type") or "").strip().lower() or "p2p",
+            sender_open_id=open_id,
+            message_type=msg_type,
+            text=text,
+            create_time_ms=create_time_ms,
+        )
+
+    # 2. 兼容飞书原始嵌套结构（event.message / event.sender）
     event = payload.get("event") if isinstance(payload.get("event"), dict) else payload
     if not isinstance(event, dict):
         return None
@@ -76,7 +116,7 @@ def parse_event_message(payload: dict[str, Any]) -> IncomingFeishuMessage | None
     sender = event.get("sender")
     if not isinstance(msg, dict) or not isinstance(sender, dict):
         return None
-    if str(sender.get("sender_type") or "").strip().lower() == "app":
+    if str(sender.get("sender_type") or "").strip().lower() in ("app", "bot"):
         return None
 
     sender_id = sender.get("sender_id")
@@ -86,7 +126,7 @@ def parse_event_message(payload: dict[str, Any]) -> IncomingFeishuMessage | None
         return None
 
     msg_type = str(msg.get("message_type") or "").strip().lower()
-    text = _extract_text(msg_type, str(msg.get("content") or ""))
+    text = _extract_text(msg_type, str(msg.get("content") or ""), msg.get("mentions"))
     try:
         create_time_ms = int(msg.get("create_time") or 0)
     except (TypeError, ValueError):
@@ -219,21 +259,26 @@ async def bind_lark_credentials(
 def _extract_reply_message_id(stdout: str) -> str:
     if not stdout:
         return ""
-    for line in reversed(stdout.splitlines()):
-        line = line.strip()
-        if not line.startswith("{"):
+    # 优先整体解析（支持 pretty-printed 多行 JSON），失败再按行兜底。
+    candidates: list[Any] = []
+    try:
+        candidates.append(json.loads(stdout))
+    except json.JSONDecodeError:
+        for line in reversed(stdout.splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    candidates.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    for data in candidates:
+        if not isinstance(data, dict):
             continue
-        try:
-            data = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(data, dict):
-            mid = data.get("message_id")
-            if mid:
-                return str(mid)
-            inner = data.get("data")
-            if isinstance(inner, dict) and inner.get("message_id"):
-                return str(inner["message_id"])
+        if data.get("message_id"):
+            return str(data["message_id"])
+        inner = data.get("data")
+        if isinstance(inner, dict) and inner.get("message_id"):
+            return str(inner["message_id"])
     return ""
 
 

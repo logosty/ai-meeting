@@ -415,9 +415,12 @@ class FeishuBotManager:
                     if not text:
                         continue
                     lower = text.lower()
-                    if "connected" in lower or "feishu-websocket" in lower and "ready" in lower:
+                    if "[event] ready" in lower or "connected" in lower:
                         self._ready = True
                         self._last_error = ""
+                    elif "skipped console precheck" in lower:
+                        # 最小权限模式下跳过开放平台后台预检属于正常行为，不视为错误。
+                        continue
                     elif "error" in lower or "failed" in lower or "denied" in lower:
                         self._last_error = text[:240]
 
@@ -584,7 +587,8 @@ class FeishuBotManager:
     async def _process_message(self, msg: IncomingFeishuMessage, *, is_readonly_user: bool) -> None:
         lark_bin = str(self._bot_config.get("lark_cli_bin") or "").strip()
         profile = str(self._bot_config.get("profile") or "ai-bot").strip()
-        reply_in_thread = bool(self._bot_config.get("reply_in_thread", False))
+        # 话题内回复仅对群聊生效，避免单聊每条消息在飞书左侧对话栏裂变出独立话题。
+        reply_in_thread = bool(self._bot_config.get("reply_in_thread", False)) and msg.chat_type == "group"
         max_chars = int(self._bot_config.get("max_reply_chars") or 3500)
 
         channels = self.chat.list_channels(desktop=True)
@@ -688,7 +692,8 @@ class FeishuBotManager:
                 target_seats=[seat],
                 strategy="queue",
             )
-            thread_id = str(send_res.get("thread_id") or "")
+            thread_obj = send_res.get("thread") if isinstance(send_res.get("thread"), dict) else {}
+            thread_id = str(send_res.get("thread_id") or thread_obj.get("thread_id") or "")
             start_seq = int(send_res.get("seq") or 0)
             event_record["thread_id"] = thread_id
             self._save_state()
@@ -714,7 +719,7 @@ class FeishuBotManager:
                 t_state = snap["task_state"]
                 exec_state = snap["execution_state"]
 
-                if t_status in ("COMPLETED", "CANCELLED") or t_state in ("DONE", "CANCELLED") or exec_state == "FAILED":
+                if t_status in ("DONE", "COMPLETED", "CANCELLED") or t_state in ("DONE", "CANCELLED") or exec_state == "FAILED":
                     final_answer = snap["reply_content"]
                     if not final_answer:
                         if t_status == "CANCELLED" or t_state == "CANCELLED":

@@ -284,7 +284,7 @@ struct FeishuBotView: View {
                             .frame(width: 110)
                             .onChange(of: binding.max_reply_chars.wrappedValue) { _ in dirty = true }
                         }
-                        Toggle("在飞书话题内回复", isOn: binding.reply_in_thread)
+                        Toggle("群聊中在话题内回复", isOn: binding.reply_in_thread)
                             .padding(.top, 16)
                             .onChange(of: binding.reply_in_thread.wrappedValue) { _ in dirty = true }
                         Spacer()

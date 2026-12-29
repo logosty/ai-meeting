@@ -112,6 +112,27 @@ def test_inline_tool_and_preset_override_and_thread_resume() -> None:
 
 
 def test_parse_event_and_normalize_and_chunk() -> None:
+    # lark-cli event consume 实际输出的扁平格式
+    flat_payload = {
+        "type": "im.message.receive_v1",
+        "message_id": "om_flat_1",
+        "chat_id": "oc_1",
+        "chat_type": "p2p",
+        "message_type": "text",
+        "sender_id": "ou_test_flat",
+        "sender_type": "user",
+        "content": "你是谁",
+        "reply_to": "om_parent_0",
+        "create_time": "1798535000000",
+    }
+    flat_msg = parse_event_message(flat_payload)
+    assert flat_msg is not None
+    assert flat_msg.message_id == "om_flat_1"
+    assert flat_msg.sender_open_id == "ou_test_flat"
+    assert flat_msg.text == "你是谁"
+    assert flat_msg.parent_id == "om_parent_0"
+
+    # 兼容飞书原始嵌套格式
     payload = {
         "event": {
             "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_test123"}},
