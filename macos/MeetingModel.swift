@@ -390,6 +390,7 @@ struct FeishuBotConfig: Codable, Equatable {
     var default_channel_id: String
     var default_preset_id: String
     var default_timeout_sec: Int
+    var seat_idle_timeout_min: Int
     var max_reply_chars: Int
     var max_message_age_sec: Int
     var reply_in_thread: Bool

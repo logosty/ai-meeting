@@ -68,8 +68,10 @@ class FeishuBotManager:
         self._load_state()
 
         self._supervisor_task: asyncio.Task[None] | None = None
+        self._reaper_task: asyncio.Task[None] | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._active_tasks: set[asyncio.Task[None]] = set()
+        self._seat_last_active: dict[tuple[str, str], float] = {}
         self._running: bool = False
         self._ready: bool = False
         self._last_error: str = ""
@@ -164,8 +166,10 @@ class FeishuBotManager:
         return bool(shutil.which(path))
 
     def start_if_enabled(self) -> None:
-        """本地服务启动时，刷新一次凭据状态；若开启自动启动则拉起飞书长连接。"""
+        """本地服务启动时，刷新一次凭据状态并启动空闲席位回收器；若开启自动启动则拉起飞书长连接。"""
         asyncio.create_task(self._refresh_profile_probe(force=True))
+        if self._reaper_task is None or self._reaper_task.done():
+            self._reaper_task = asyncio.create_task(self._idle_reaper_loop())
         if self._bot_config.get("enabled"):
             self._start_supervisor()
 
@@ -298,8 +302,12 @@ class FeishuBotManager:
         return self.get_status()
 
     async def shutdown(self) -> None:
-        """AI Meeting 本地服务退出时优雅关闭飞书长连接。"""
+        """AI Meeting 本地服务退出时优雅关闭飞书长连接与空闲回收器。"""
         self._stopping = True
+        if self._reaper_task and not self._reaper_task.done():
+            self._reaper_task.cancel()
+            await asyncio.gather(self._reaper_task, return_exceptions=True)
+            self._reaper_task = None
         await self._stop_supervisor()
         for task in list(self._active_tasks):
             task.cancel()
@@ -497,6 +505,88 @@ class FeishuBotManager:
         self._active_tasks.add(task)
         task.add_done_callback(self._active_tasks.discard)
 
+    def _seat_has_active_task(self, st: dict[str, Any], seat: str) -> bool:
+        for th in st.get("active_threads") or []:
+            for t in th.get("tasks") or []:
+                if str(t.get("seat") or "").upper() == seat and str(t.get("state") or "") not in ("DONE", "CANCELLED"):
+                    return True
+        return False
+
+    def _clear_seat_tracking(self, channel_id: str, seat: str) -> None:
+        self._seat_last_active.pop((channel_id, seat), None)
+        changed = False
+        for ctx in self._thread_map.values():
+            if ctx.get("channel_id") == channel_id and str(ctx.get("seat") or "").upper() == seat:
+                ctx["seat"] = ""
+                changed = True
+        if changed:
+            self._save_state()
+
+    async def _evict_lru_idle_seat_if_full(self, channel_id: str) -> str:
+        """目标频道满席时，自动淘汰最久空闲的托管席位以腾出空席。"""
+        st = self.chat.get_public_status(channel_id=channel_id, desktop=True)
+        self.launcher.enrich_status(st)
+        seat_limit = int(st.get("seat_limit") or 5)
+        online = st.get("online_members") or []
+        removed = st.get("removed_seats") or []
+        occupied = {str(m.get("seat") or "").upper() for m in online} | {
+            str(r.get("seat") or "").upper() for r in removed
+        }
+        if len(occupied) < seat_limit:
+            return ""
+
+        candidates: list[tuple[float, str]] = []
+        for m in online:
+            seat = str(m.get("seat") or "").upper()
+            managed = m.get("managed")
+            if not seat or not isinstance(managed, dict):
+                continue
+            if managed.get("running") or self._seat_has_active_task(st, seat):
+                continue
+            last_ts = self._seat_last_active.get((channel_id, seat), 0.0)
+            candidates.append((last_ts, seat))
+
+        if not candidates:
+            return ""
+        candidates.sort(key=lambda item: item[0])
+        victim_seat = candidates[0][1]
+        try:
+            await self.launcher.dismiss_seat(channel_id=channel_id, seat=victim_seat)
+            self._clear_seat_tracking(channel_id, victim_seat)
+            return victim_seat
+        except Exception:
+            return ""
+
+    async def _idle_reaper_loop(self) -> None:
+        """定时回收超过空闲阈值的飞书托管席位，防止上下文长期膨胀或占席。"""
+        while not self._stopping:
+            await asyncio.sleep(30.0)
+            if self._stopping:
+                break
+            idle_min = int(self._bot_config.get("seat_idle_timeout_min") or 0)
+            if idle_min <= 0 or not self._seat_last_active:
+                continue
+            cutoff = time.monotonic() - float(idle_min * 60)
+            stale = [(cid, seat) for (cid, seat), ts in list(self._seat_last_active.items()) if ts <= cutoff]
+            for cid, seat in stale:
+                try:
+                    st = self.chat.get_public_status(channel_id=cid, desktop=True)
+                    self.launcher.enrich_status(st)
+                    member = next(
+                        (m for m in (st.get("online_members") or []) if str(m.get("seat") or "").upper() == seat),
+                        None,
+                    )
+                    if member is None or not isinstance(member.get("managed"), dict):
+                        self._clear_seat_tracking(cid, seat)
+                        continue
+                    if member["managed"].get("running") or self._seat_has_active_task(st, seat):
+                        self._seat_last_active[(cid, seat)] = time.monotonic()
+                        continue
+                    await self.launcher.dismiss_seat(channel_id=cid, seat=seat)
+                    self._clear_seat_tracking(cid, seat)
+                except Exception:
+                    pass
+
     def _find_channel_seat_for_preset(
         self,
         *,
@@ -650,19 +740,21 @@ class FeishuBotManager:
             return
 
         try:
-            # 1. 查找或自动拉起托管席位
+            # 1. 查找或自动拉起托管席位（满席时自动淘汰最久空闲的托管席位）
             seat = self._find_channel_seat_for_preset(
                 channel_id=decision.channel_id,
                 preset_id=decision.preset_id,
                 seat_hint=decision.seat_hint,
             )
             if not seat:
+                await self._evict_lru_idle_seat_if_full(decision.channel_id)
                 spawned = await self.launcher.spawn_seat(
                     channel_id=decision.channel_id,
                     preset_id=decision.preset_id,
                 )
                 seat = str(spawned.get("seat") or "").upper()
             event_record["seat"] = seat
+            self._seat_last_active[(decision.channel_id, seat)] = time.monotonic()
 
             # 记录映射，便于飞书引用回复继续同一频道和席位的多轮对话。
             ctx_entry = {
@@ -797,6 +889,7 @@ class FeishuBotManager:
                 )
 
             event_record["status"] = "DONE"
+            self._seat_last_active[(decision.channel_id, seat)] = time.monotonic()
             self._save_state()
         except Exception as exc:
             err_msg = str(exc) or exc.__class__.__name__

@@ -64,6 +64,7 @@ def default_feishu_config() -> dict[str, Any]:
         "default_channel_id": "bot",
         "default_preset_id": "",
         "default_timeout_sec": 300,
+        "seat_idle_timeout_min": 30,
         "max_reply_chars": 3500,
         "max_message_age_sec": 300,
         "reply_in_thread": False,
@@ -140,6 +141,8 @@ def normalize_feishu_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         merged["default_preset_id"] = str(raw.get("default_preset_id") or "").strip()
     if "default_timeout_sec" in raw:
         merged["default_timeout_sec"] = _clean_int(raw.get("default_timeout_sec"), 300, minimum=30, maximum=3600)
+    if "seat_idle_timeout_min" in raw:
+        merged["seat_idle_timeout_min"] = _clean_int(raw.get("seat_idle_timeout_min"), 30, minimum=0, maximum=1440)
     if "max_reply_chars" in raw:
         merged["max_reply_chars"] = _clean_int(raw.get("max_reply_chars"), 3500, minimum=500, maximum=15000)
     if "max_message_age_sec" in raw:

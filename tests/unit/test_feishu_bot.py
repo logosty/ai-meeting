@@ -151,8 +151,9 @@ def test_parse_event_and_normalize_and_chunk() -> None:
     assert msg.text == "#打包 feat/a"
     assert msg.sender_open_id == "ou_test123"
 
-    norm = normalize_feishu_config({"default_timeout_sec": 5, "admin_open_ids": ["ou_1", "ou_1", ""]})
+    norm = normalize_feishu_config({"default_timeout_sec": 5, "seat_idle_timeout_min": -3, "admin_open_ids": ["ou_1", "ou_1", ""]})
     assert norm["default_timeout_sec"] == 30
+    assert norm["seat_idle_timeout_min"] == 0
     assert norm["admin_open_ids"] == ["ou_1"]
 
     chunks = split_markdown_chunks("A" * 600 + "\n\n" + "B" * 600, max_chars=700)

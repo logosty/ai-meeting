@@ -271,8 +271,18 @@ struct FeishuBotView: View {
                                 format: .number
                             )
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 110)
+                            .frame(width: 96)
                             .onChange(of: binding.default_timeout_sec.wrappedValue) { _ in dirty = true }
+                        }
+                        labeledField("空闲自动下线（分，0=关闭）") {
+                            TextField(
+                                "30",
+                                value: binding.seat_idle_timeout_min,
+                                format: .number
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 96)
+                            .onChange(of: binding.seat_idle_timeout_min.wrappedValue) { _ in dirty = true }
                         }
                         labeledField("单条回复上限（字）") {
                             TextField(
@@ -281,7 +291,7 @@ struct FeishuBotView: View {
                                 format: .number
                             )
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 110)
+                            .frame(width: 96)
                             .onChange(of: binding.max_reply_chars.wrappedValue) { _ in dirty = true }
                         }
                         Toggle("群聊中在话题内回复", isOn: binding.reply_in_thread)
@@ -289,6 +299,9 @@ struct FeishuBotView: View {
                             .onChange(of: binding.reply_in_thread.wrappedValue) { _ in dirty = true }
                         Spacer()
                     }
+                    Text("频道席位已满且需切换新预设时，会自动淘汰该频道最久空闲的托管席位。")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
 
                     Divider()
 
