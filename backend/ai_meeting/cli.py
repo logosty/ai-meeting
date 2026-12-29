@@ -122,11 +122,17 @@ def parse():
     contact.add_argument("to_seat")
     contact.add_argument("content")
     contact.add_argument("--delegate", dest="delegate", action="store_true")
+    source = contact.add_mutually_exclusive_group()
+    source.add_argument("--parent-task", dest="parent_task_id", help="关联已领取的父任务")
+    source.add_argument("--independent", action="store_true", help="明确发起独立委派")
     history = sub.add_parser("history")
     history.add_argument("--after", dest="after_seq", type=int, default=0)
     history.add_argument("--limit", type=int, default=10)
     post = sub.add_parser("post", help="用户从终端发言或派任务")
     post.add_argument("text")
+    post.add_argument("--strategy", choices=("queue", "append", "priority", "replace"), default="queue",
+                      help="排队、追加要求、优先执行或替换任务")
+    sub.add_parser("resume-task", help="恢复暂停或失败的任务").add_argument("task_id")
     post.add_argument("--mode", choices=("chat", "qa", "discuss", "review", "blind"), default="chat")
     post.add_argument("--to", dest="target_seats", nargs="+")
     post.add_argument("--host", dest="host_seat")
@@ -195,6 +201,8 @@ def emit(result):
 def run():
     args = parse()
     op = args.pop("op")
+    if op == "post" and args["strategy"] == "queue":
+        args.pop("strategy")
     if op == "progress":
         op = "send"
         args["msg_type"] = "PROGRESS"
@@ -266,6 +274,14 @@ def run():
                 raise ValueError("找不到本会话的入席记录，请检查 -s 和 -c")
             args["binding"] = state["binding"]
             tasks = state["tasks"]
+            if op == "contact":
+                independent = args.pop("independent")
+                if not args["delegate"] and (independent or args["parent_task_id"]):
+                    raise ValueError("关联父任务或独立委派需要 --delegate")
+                if not independent and args["delegate"] and not args["parent_task_id"]:
+                    args["parent_task_id"] = state.get("active_task_id", "") if managed else ""
+                if not args["parent_task_id"]:
+                    args.pop("parent_task_id")
             if op == "wait":
                 result = wait_for_event(root, args, state)
                 if result.get("action") == "MESSAGE":
@@ -277,6 +293,8 @@ def run():
             else:
                 if op == "reply":
                     task = args["task_id"]
+                    if managed and not task:
+                        raise ValueError("托管席位手动交卷须用 --task 指定原任务编号")
                     if not task and len(tasks) == 1:
                         task = next(iter(tasks))
                     if task not in tasks:

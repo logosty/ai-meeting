@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from ai_meeting.application.chatroom import ChatRoomService
+from ai_meeting.domain.enums import ErrorCode
+from ai_meeting.launcher.command_guard import wait_workspace_idle, workspace_busy
 from ai_meeting.domain.errors import MeetingError
 from ai_meeting.storage.logs import rotate_if_needed
 from ai_meeting.launcher.adapters import BaseCliAdapter, BasePersistentSession, TurnResult
@@ -108,6 +110,7 @@ class SeatWorker:
     _CANCEL_PRIORITY: dict[str, int] = {
         "redirect": 10,
         "manual": 20,
+        "switch": 25,
         "task_cancelled": 30,
         "dissolve": 40,
         "removed": 50,
@@ -153,6 +156,8 @@ class SeatWorker:
             if reason == "redirect":
                 self.phase = "收到新指令，正在切换…"
                 self._append_log("worker", "收到中途定向提醒，已触发软中断准备切换")
+            elif reason == "switch":
+                self.phase = "正在切换任务…"
             elif reason == "task_cancelled":
                 self.phase = "任务已取消，正在中止…"
                 self._append_log("worker", "当前任务已取消，已触发中断")
@@ -519,6 +524,12 @@ class SeatWorker:
             if cancel_event.is_set():
                 self._last_sent_roster = ""
                 return TurnResult(cancelled=True, status="CANCELLED"), self._cancel_reason
+            if workspace_busy(self.cwd):
+                self.phase = "旧轮次外部命令可能仍在写入，等待工作区空闲"
+                self._append_log("worker", self.phase)
+                if not await wait_workspace_idle(self.cwd, cancel_event=cancel_event):
+                    return TurnResult(cancelled=True, status="CANCELLED"), self._cancel_reason
+                self.phase = phase
             turn = await session.send_turn(
                 prompt=prompt, on_event=self._on_adapter_event, cancel_event=cancel_event,
             )
@@ -691,7 +702,6 @@ class SeatWorker:
         ack_seq: int | None = None
         skip_task_id: str | None = None
         pending_task_retry: tuple[str, str, str] | None = None
-        stopped_task_ids: set[str] = set()
         if self._warmup_task is None:
             self._warmup_task = asyncio.create_task(self._warm_up())
         try:
@@ -703,10 +713,9 @@ class SeatWorker:
                         wait_seconds=_WAIT_SLICE_SECONDS,
                         ack_seq=ack_seq,
                         skip_task_id=skip_task_id,
-                        stopped_task_ids=stopped_task_ids,
                     )
                 except MeetingError as exc:
-                    if "已退出聊天室" in exc.message:
+                    if exc.code in (ErrorCode.BINDING_INVALID, ErrorCode.FORBIDDEN):
                         self._append_log("worker", "已主动退出聊天室，托管结束")
                     else:
                         self.last_error = exc.message
@@ -783,6 +792,9 @@ class SeatWorker:
                             event["thread_id"],
                             event.get("reply_type", "OPINION"),
                         ]
+                    # 托管 CLI 仅将本轮正在处理的任务作为默认委派来源。
+                    state["active_task_id"] = (event["task_id"] if action == "TASK"
+                                               else pending_task_retry[0] if pending_task_retry else "")
                     self._write_session(state)
 
                     prev_msg_seq, prev_delegates = self.chat.latest_member_activity(self.channel_id, self.seat)
@@ -829,8 +841,45 @@ class SeatWorker:
                     )
                 if self.stopped:
                     break
+                after_msg_seq, after_delegates = self.chat.latest_member_activity(self.channel_id, self.seat)
+                if active_task_id:
+                    # 即使模型与中断同时返回，也由库内状态决定能否交卷。
+                    outcome = ""
+                    if turn is None:
+                        outcome = "FAILED"
+                    elif cancel_reason == "manual" or (turn.cancelled and not cancel_reason):
+                        outcome = "PAUSED"
+                    elif turn.delegated and after_delegates <= prev_delegates:
+                        # CLI 上报委派但没有对应子任务时，不把过程说明误当最终答案。
+                        outcome = "PAUSED"
+                        self._append_log("worker", f"委派结果待确认，暂缓父任务 {active_task_id} 交卷")
+                    elif not turn.cancelled and not turn.response.strip():
+                        outcome = "FAILED"
+                    execution = self.chat.settle_turn(active_task_id, outcome)
+                    state = self._read_session()
+                    state.pop("active_task_id", None)
+                    if execution != "RUNNING":
+                        state.pop("ack", None)
+                        state.get("tasks", {}).pop(active_task_id, None)
+                        if pending_task_retry and pending_task_retry[0] == active_task_id:
+                            pending_task_retry = None
+                        if skip_task_id == active_task_id:
+                            skip_task_id = None
+                    self._write_session(state)
+                    if execution != "RUNNING":
+                        if execution == "WAITING":
+                            self._append_log("worker", f"等待子任务结果，暂缓父任务 {active_task_id} 交卷")
+                        if action == "MESSAGE" and not self._safe_ack_messages(batch_seqs):
+                            break
+                        if cancel_reason == "manual" and execution == "PAUSED":
+                            self._append_log("worker", f"本轮任务 {active_task_id} 已手动停止，等待新指示")
+                        else:
+                            self._append_log("worker", f"任务 {active_task_id} 状态为 {execution}")
+                        await self.chat._after_commit(self.channel_id)
+                        if cancel_reason not in ("removed", "dissolve"):
+                            continue
                 if turn is None:
-                    # 失败不确认消息、不交卷，由原有消息重投和任务租约机制重试。
+                    # 普通消息仍由未确认消息重投机制重试。
                     await asyncio.sleep(1.0)
                     continue
                 if turn.cancelled:
@@ -884,21 +933,7 @@ class SeatWorker:
                             ack_seq = batch_seqs[-1]
                             self._append_log("worker", "收到新的定向指令，已软中断当前轮次并准备接续")
                         continue
-                    # 手动停止只阻止本席重领，后续消息不能代替旧任务交卷。
-                    tid = event["task_id"] if action == "TASK" else active_task_id
-                    if tid:
-                        stopped_task_ids.add(tid)
-                        state = self._read_session()
-                        state.get("tasks", {}).pop(tid, None)
-                        if pending_task_retry and pending_task_retry[0] == tid:
-                            pending_task_retry = None
-                            skip_task_id = None
-                        if action == "MESSAGE":
-                            state.pop("ack", None)
-                        self._write_session(state)
-                        self._append_log("worker", f"本轮任务 {tid} 已手动停止，等待新指示")
-                    else:
-                        self._append_log("worker", "本轮执行已手动停止，继续在线待命")
+                    self._append_log("worker", "本轮执行已手动停止，继续在线待命")
                     if action == "MESSAGE":
                         if len(batch_seqs) > 1:
                             if not self._safe_ack_messages(batch_seqs[:-1]):
@@ -917,15 +952,11 @@ class SeatWorker:
                     and self._is_skip_reply(turn.response)
                 )
                 turn_usage = self._record_turn_usage(turn, skipped=is_skip)
-                after_msg_seq, after_delegates = self.chat.latest_member_activity(self.channel_id, self.seat)
                 state = self._read_session()
                 if action == "TASK":
                     task_id = event["task_id"]
                     if task_id in state.get("tasks", {}):
-                        if turn.delegated or after_delegates > prev_delegates:
-                            skip_task_id = task_id
-                            self._append_log("worker", f"检测到已委派子任务，暂缓父任务 {task_id} 交卷")
-                        elif turn.response.strip():
+                        if turn.response.strip():
                             thread_id, reply_type = state["tasks"][task_id]
                             try:
                                 await self.chat.submit_reply(
@@ -945,10 +976,15 @@ class SeatWorker:
                                     skip_task_id = None
                                 self._append_log("reply", f"已自动代为交卷 {task_id}")
                             except MeetingError as exc:
-                                if "已退出聊天室" in exc.message:
+                                if exc.code in (ErrorCode.BINDING_INVALID, ErrorCode.FORBIDDEN):
                                     self._append_log("worker", "已主动退出聊天室，托管结束")
                                     break
-                                if "交付前尚有" in exc.message:
+                                if exc.code == ErrorCode.TASK_INACTIVE:
+                                    state["tasks"].pop(task_id, None)
+                                    self._write_session(state)
+                                    self._append_log("worker", f"忽略已失效任务的迟到回复 {task_id}")
+                                    continue
+                                if exc.code == ErrorCode.REMINDERS_PENDING:
                                     pending_task_retry = (task_id, thread_id, reply_type)
                                     skip_task_id = task_id
                                     self._append_log("worker", f"交付前存在中途提醒，先处理提醒后自动补交 {task_id}")
@@ -980,12 +1016,6 @@ class SeatWorker:
                             skip_task_id = None
                             self._write_session(state)
                             self._append_log("worker", f"原任务 {p_task_id} 已结束或取消，按普通消息处理")
-                        elif turn.delegated or after_delegates > prev_delegates:
-                            skip_task_id = p_task_id
-                            pending_task_retry = None
-                            handled_as_task_retry = True
-                            state.pop("ack", None)
-                            self._write_session(state)
                         elif turn.response.strip():
                             try:
                                 await self.chat.submit_reply(
@@ -1007,10 +1037,18 @@ class SeatWorker:
                                 handled_as_task_retry = True
                                 self._append_log("reply", f"已结合中途提醒自动代为交卷 {p_task_id}")
                             except MeetingError as exc:
-                                if "已退出聊天室" in exc.message:
+                                if exc.code in (ErrorCode.BINDING_INVALID, ErrorCode.FORBIDDEN):
                                     self._append_log("worker", "已主动退出聊天室，托管结束")
                                     break
-                                if "交付前尚有" in exc.message:
+                                if exc.code == ErrorCode.TASK_INACTIVE:
+                                    state["tasks"].pop(p_task_id, None)
+                                    state.pop("ack", None)
+                                    self._write_session(state)
+                                    pending_task_retry = None
+                                    skip_task_id = None
+                                    self._append_log("worker", f"忽略已失效任务的补交回复 {p_task_id}")
+                                    continue
+                                if exc.code == ErrorCode.REMINDERS_PENDING:
                                     skip_task_id = p_task_id
                                     handled_as_task_retry = True
                                     state.pop("ack", None)
@@ -1049,7 +1087,7 @@ class SeatWorker:
                                 self._write_session(state)
                                 self._append_log("reply", "已自动代为发送回复")
                             except MeetingError as exc:
-                                if "已退出聊天室" in exc.message:
+                                if exc.code in (ErrorCode.BINDING_INVALID, ErrorCode.FORBIDDEN):
                                     self._append_log("worker", "已主动退出聊天室，托管结束")
                                     break
                                 self.last_error = exc.message

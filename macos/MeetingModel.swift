@@ -168,8 +168,9 @@ struct Member: Decodable, Equatable, Identifiable {
     var isRunningTurn: Bool { managed?.running == true }
     var active: Bool { status != "STALE" || isListening }
     var statusLabel: String {
-        if let managed, managed.running {
-            return managed.phase.isEmpty ? "执行中 · 托管" : managed.phase
+        if let managed {
+            if !managed.phase.isEmpty { return managed.phase }
+            if managed.running { return "执行中 · 托管" }
         }
         if isListening {
             return status == "WORKING" ? "执行中 · 已连接" : (managed != nil ? "托管待命" : "在线待命")
@@ -179,6 +180,7 @@ struct Member: Decodable, Equatable, Identifiable {
         return "已断开 · 心跳超时"
     }
     var statusColor: Color {
+        if let managed, !managed.running, !managed.phase.isEmpty { return .orange }
         if status == "WORKING" || isRunningTurn { return ink }
         if isListening { return mint }
         if status == "ONLINE" { return .orange }
@@ -192,7 +194,27 @@ struct RemovedSeat: Decodable, Equatable, Identifiable {
     var id: String { seat }
 }
 
+struct SeatTask: Decodable, Equatable, Identifiable {
+    let task_id, seat, execution_state: String
+    var id: String { task_id }
+    var canResume: Bool { execution_state == "PAUSED" || execution_state == "FAILED" }
+    var title: String {
+        switch execution_state {
+        case "QUEUED": return "排队中"
+        case "RUNNING": return "执行中"
+        case "WAITING": return "等待子任务"
+        case "INTERRUPTING": return "中断中"
+        case "PAUSED": return "已暂停"
+        case "DONE": return "已完成"
+        case "CANCELLED": return "已取消"
+        case "FAILED": return "执行失败"
+        default: return execution_state
+        }
+    }
+}
+
 struct Job: Decodable, Equatable, Identifiable {
+    let tasks: [SeatTask]?
     let thread_id, topic, kind, phase: String
     var id: String { thread_id }
     var stage: String {
@@ -366,7 +388,32 @@ enum Mode: String, CaseIterable {
     }
 }
 
+enum SendStrategy: String, CaseIterable {
+    case queue, append, priority, replace
+
+    func title(for mode: Mode) -> String {
+        switch self {
+        case .queue: return mode == .chat ? "普通消息" : "排队执行"
+        case .append: return "追加要求"
+        case .priority: return "优先执行"
+        case .replace: return "替换任务"
+        }
+    }
+
+    func hint(for mode: Mode) -> String {
+        switch self {
+        case .queue: return mode == .chat ? "聊天提醒可能中断当前轮次" : "当前任务完成后再执行"
+        case .append: return "补充选中席位正在执行的任务"
+        case .priority: return "暂停当前任务，稍后可在频道详情恢复"
+        case .replace: return "取消当前任务，再执行新任务"
+        }
+    }
+
+    var requiresManagedSeat: Bool { self == .priority || self == .replace }
+}
+
 struct Draft {
+    var strategy = SendStrategy.queue
     var text = ""
     var mode = Mode.chat
     var target = ""
@@ -731,16 +778,31 @@ struct Draft {
         }
     }
 
+    func resume(_ task: SeatTask) {
+        guard task.canResume, connected else { return }
+        perform("resume-task", ["task_id": task.id]) { result in
+            self.toast(result.warning ?? "\(task.seat) 席任务已重新排队")
+        }
+    }
+
     func send() {
         let body = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty, connected, !busy else { return }
         if draft.mode != .chat && online.isEmpty { error = "请先邀请 AI 入席，再派发任务。"; return }
-        var args: [String:Any] = ["text":body, "mode":draft.mode.rawValue]
+        let strategy = draft.strategy
+        if strategy == .append && draft.target.isEmpty {
+            error = "请先选择要追加要求的席位。"
+            return
+        }
+        let mode: Mode = strategy == .append ? .chat : draft.mode
+        var args: [String:Any] = ["text": body, "mode": mode.rawValue, "strategy": strategy.rawValue]
         if !draft.target.isEmpty { args["target_seats"] = [draft.target] }
-        if draft.mode == .review { args["target_path"] = draft.path }
+        if mode == .review { args["target_path"] = draft.path }
         let original = draft.text
         perform("post", args) { result in
             if self.draft.text == original { self.draft.text = "" }
+            // 切换策略仅影响本次发送，避免下一次无意取消正在执行的任务。
+            if self.draft.strategy == strategy { self.draft.strategy = .queue }
             if let warning = result.warning { self.toast(warning) }
             else if result.notified?.isEmpty == true { self.toast("已记录，当前没有可通知的席位") }
         }

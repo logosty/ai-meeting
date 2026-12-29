@@ -77,7 +77,7 @@ async def test_delegate_ignores_prior_reminders_and_blocks_midway_reminders(tmp_
             content="忽略提醒直接交卷",
         )
     err = exc_info.value
-    assert err.code == ErrorCode.REQUEST_CONFLICT
+    assert err.code == ErrorCode.REMINDERS_PENDING
     assert err.http_status == 409
     assert err.retryable is True
     assert str(mid_msg["seq"]) in err.message

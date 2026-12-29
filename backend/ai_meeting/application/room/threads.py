@@ -8,13 +8,14 @@ import sqlite3
 import uuid
 from typing import Any
 
+from ai_meeting.application.room.delegations import DelegationsMixin
 from ai_meeting.application.room.intent import _seat_mentions, parse_user_intent
 from ai_meeting.application.room.rules import DEFAULT_CHANNEL_ID
 from ai_meeting.domain.enums import ErrorCode
 from ai_meeting.domain.errors import MeetingError
 
 
-class ThreadsMixin:
+class ThreadsMixin(DelegationsMixin):
     """派发任务、席位协作与线程控制。
 
     @author ganyingle
@@ -23,7 +24,7 @@ class ThreadsMixin:
 
     async def contact_seat(
         self, *, binding: str, to_seat: str, content: str,
-        channel_id: str = DEFAULT_CHANNEL_ID, delegate: bool = False,
+        channel_id: str = DEFAULT_CHANNEL_ID, delegate: bool = False, parent_task_id: str = "",
     ) -> dict[str, Any]:
         """向同频道席位发送公开提醒，或委派一项单轮任务。"""
         body = content.strip()
@@ -39,6 +40,8 @@ class ThreadsMixin:
                 raise MeetingError(ErrorCode.INVALID_PAYLOAD, "请指定其他席位。", http_status=400)
             thread_id = None
             if delegate:
+                if parent_task_id:
+                    self._wait_for_child(conn, channel_id, seat, parent_task_id)
                 # 沿未完成的委派关系检查目标是否已在等待发送人。
                 cycle = conn.execute(
                     """WITH RECURSIVE downstream(seat) AS (
@@ -48,7 +51,7 @@ class ThreadsMixin:
                          JOIN chat_threads h ON h.host_seat = d.seat
                          JOIN chat_thread_tasks t ON t.thread_id = h.thread_id AND t.round_num = h.round_num
                          WHERE h.channel_id = ? AND h.kind = 'DELEGATE' AND h.status = 'ACTIVE'
-                           AND t.state IN ('PENDING', 'DELIVERED')
+                           AND t.state IN ('PENDING', 'DELIVERED') AND t.execution_state != 'FAILED'
                        ) SELECT 1 FROM downstream WHERE seat = ? LIMIT 1""",
                     (target, channel_id, seat),
                 ).fetchone()
@@ -58,9 +61,9 @@ class ThreadsMixin:
                 conn.execute(
                     """INSERT INTO chat_threads(
                         thread_id, channel_id, kind, topic, target_path, host_seat,
-                        participants_json, phase, status, round_num, created_by, created_at
-                    ) VALUES (?, ?, 'DELEGATE', ?, '', ?, ?, 'QA', 'ACTIVE', 1, ?, ?)""",
-                    (thread_id, channel_id, body, seat, json.dumps(targets), seat, now),
+                        participants_json, phase, status, round_num, created_by, created_at, parent_task_id
+                    ) VALUES (?, ?, 'DELEGATE', ?, '', ?, ?, 'QA', 'ACTIVE', 1, ?, ?, ?)""",
+                    (thread_id, channel_id, body, seat, json.dumps(targets), seat, now, parent_task_id),
                 )
                 self._create_task_in_tx(
                     conn, channel_id=channel_id, thread_id=thread_id, assignee_seat=target,
@@ -93,6 +96,7 @@ class ThreadsMixin:
         host_seat: str | None = None,
         target_seats: list[str] | None = None,
         target_path: str = "",
+        strategy: str = "queue",
     ) -> dict[str, Any]:
         """默认自由聊天，仅显式任务模式进入派发流程。"""
         body = (text or "").strip()
@@ -102,8 +106,16 @@ class ThreadsMixin:
         mode = mode.strip().lower()
         # 仅完整的离席指令覆盖输入框保留的任务模式，保留用户选中的接收范围。
         leaving = re.fullmatch(r"(?:请)?(?:大家|全员|全部)?(?:下线|离席)[。！!]*", body) is not None
+        if strategy not in ("queue", "append", "priority", "replace"):
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "未知调度策略。")
         if leaving:
+            mode, strategy = "chat", "queue"
+        elif strategy == "append":
+            if not target_seats or len(target_seats) != 1:
+                raise MeetingError(ErrorCode.INVALID_PAYLOAD, "追加要求需指定一个正在执行任务的席位。")
             mode = "chat"
+        elif mode in ("chat", "auto", "") and strategy != "queue":
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "优先执行或替换任务请选择任务模式。")
         if mode in ("chat", "auto", ""):
             with self.db.write() as conn:
                 self._ensure_channel_in_tx(conn, channel_id)
@@ -117,8 +129,10 @@ class ThreadsMixin:
                 seq = self._append_msg(
                     conn, channel_id=channel_id, sender_type="USER", sender_name="我",
                     msg_type="CHAT", target_seats=targets, content=body,
-                    meta={"pending": targets, "dissolve": leaving}, created_at=now,
+                    meta={"pending": [] if strategy == "append" else targets, "dissolve": leaving}, created_at=now,
                 )
+                if strategy == "append":
+                    self._schedule_in_tx(conn, channel_id, targets, strategy, seq, now, text=body)
             await self._after_commit(channel_id)
             return {"ok": True, "thread": None, "seq": seq, "notified": targets}
         if mode not in ("qa", "review", "discuss", "blind"):
@@ -306,6 +320,9 @@ class ThreadsMixin:
                         now=now,
                     )
 
+            if strategy != "queue":
+                seats = [host_seat_target] if use_host_flow else intent.participants
+                self._schedule_in_tx(conn, channel_id, seats, strategy, user_seq, now, thread_id=thread_id)
 
         await self._after_commit(channel_id)
         return {
@@ -408,22 +425,7 @@ class ThreadsMixin:
             channel_id = th["channel_id"]
             if th["status"] != "ACTIVE":
                 raise MeetingError(ErrorCode.REQUEST_CONFLICT, "只能结束进行中的线程。", http_status=409)
-            cancelled_ids = [
-                r["task_id"]
-                for r in conn.execute(
-                    "SELECT task_id FROM chat_thread_tasks WHERE thread_id = ? AND state IN ('PENDING', 'DELIVERED')",
-                    (thread_id,),
-                ).fetchall()
-            ]
-            conn.execute(
-                "UPDATE chat_thread_tasks SET state = 'CANCELLED' WHERE thread_id = ? AND state IN ('PENDING', 'DELIVERED')",
-                (thread_id,),
-            )
-            self._release_task_leases(cancelled_ids)
-            conn.execute(
-                "UPDATE chat_threads SET status = 'CANCELLED', phase = 'DONE', closed_at = ? WHERE thread_id = ?",
-                (now, thread_id),
-            )
+            self._cancel_tree_in_tx(conn, thread_id, now)
             dissolving = self._has_pending_dissolve(conn, channel_id)
             cancel_msg = (
                 "已手动结束本任务；已收到下线指令的席位请执行 am leave 离席。"
@@ -646,7 +648,7 @@ class ThreadsMixin:
         with self.db.read() as conn:
             row = conn.execute(
                 """
-                SELECT t.state, th.status
+                SELECT t.state, t.execution_state, th.status
                 FROM chat_thread_tasks t
                 JOIN chat_threads th ON th.thread_id = t.thread_id
                 WHERE t.task_id = ?
@@ -655,4 +657,4 @@ class ThreadsMixin:
             ).fetchone()
         if row is None:
             return False
-        return row["status"] == "ACTIVE" and row["state"] in ("PENDING", "DELIVERED")
+        return row["status"] == "ACTIVE" and row["execution_state"] in ("QUEUED", "RUNNING", "WAITING", "INTERRUPTING")

@@ -12,6 +12,7 @@ from ai_meeting.launcher.acp_models import (
     _extract_effort_option,
     extract_acp_models,
 )
+from ai_meeting.launcher.command_guard import CommandGuard
 from ai_meeting.launcher.runtime import build_runtime_env
 from ai_meeting.launcher.session import (
     BasePersistentSession,
@@ -285,7 +286,7 @@ class AcpPersistentSession(BasePersistentSession):
         on_event: EventCallback | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> TurnResult:
-        async with self._lock:
+        async with self._lock, CommandGuard(self._cwd) as commands:
             first_emit = not self._initialized
             if self._proc is None or self._proc.returncode is not None or not self._initialized:
                 await self.start()
@@ -293,6 +294,9 @@ class AcpPersistentSession(BasePersistentSession):
             proc = self._proc
             assert proc is not None and proc.stdout is not None
 
+            await commands.begin(proc.pid)
+            if cancel_event is not None and cancel_event.is_set():
+                return TurnResult(cancelled=True, status="CANCELLED")
             result = TurnResult(conversation_id=self._session_id)
             text_chunks: list[str] = []
             final_chunks: list[str] = []
@@ -330,6 +334,7 @@ class AcpPersistentSession(BasePersistentSession):
                 await self.start()
                 proc = self._proc
                 assert proc is not None and proc.stdout is not None
+                await commands.begin(proc.pid)
                 result.conversation_id = self._session_id
                 req_id = self._alloc_id()
                 prompt_payload["id"] = req_id
@@ -457,6 +462,7 @@ class AcpPersistentSession(BasePersistentSession):
                     if cancel_task in done:
                         result.cancelled = True
                         soft_cancelled = True
+                        await commands.capture()
                         # 优先发送 ACP 原生 session/cancel 通知，保留常驻进程与上下文缓存。
                         try:
                             await self._send_json(

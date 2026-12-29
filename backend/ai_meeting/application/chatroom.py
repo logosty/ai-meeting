@@ -31,6 +31,7 @@ from ai_meeting.application.room.rules import (
     normalize_seat_tags,
 )
 from ai_meeting.application.room.seats import SeatsMixin
+from ai_meeting.application.room.scheduling import SchedulingMixin
 from ai_meeting.application.room.settings import SettingsMixin
 from ai_meeting.application.room.threads import ThreadsMixin
 from ai_meeting.clock import Clock, SystemClock
@@ -76,6 +77,7 @@ class _TaskLease:
 
 
 class ChatRoomService(
+    SchedulingMixin,
     SeatsMixin,
     DiscussionMixin,
     DeliveryMixin,
@@ -152,7 +154,6 @@ class ChatRoomService(
         wait_seconds: int | None = None,
         ack_seq: int | None = None,
         skip_task_id: str | None = None,
-        stopped_task_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         """常驻心跳长轮询：有任务立刻返回，无任务时返回超短 WAIT 响应以极致节省 Token。"""
         notify_key = self._notify_key(channel_id)
@@ -207,17 +208,16 @@ class ChatRoomService(
                         JOIN chat_threads th ON th.thread_id = t.thread_id
                         WHERE t.channel_id = ? AND t.assignee_seat = ? AND th.status = 'ACTIVE'
                           AND t.state IN ('PENDING', 'DELIVERED')
+                          AND t.execution_state IN ('QUEUED', 'RUNNING')
                           AND t.phase = th.phase AND t.round_num = th.round_num
                           AND NOT (t.state = 'DELIVERED' AND t.task_id = COALESCE(?, ''))
-                        ORDER BY t.created_at ASC
+                        ORDER BY t.priority_seq DESC, t.created_at ASC, t.rowid ASC
                         """,
                         (channel_id, m["seat"], skip_task_id),
                     ).fetchall()
 
                     task = None
                     for cand in candidates:
-                        if stopped_task_ids and cand["task_id"] in stopped_task_ids:
-                            continue
                         lease = self._task_leases.get(cand["task_id"])
                         if lease is None or now_ts >= lease.expires_at:
                             task = cand
@@ -234,7 +234,7 @@ class ChatRoomService(
                     if task is not None:
                         redelivered = task["state"] == "DELIVERED"
                         conn.execute(
-                            "UPDATE chat_thread_tasks SET state = 'DELIVERED' WHERE task_id = ?",
+                            "UPDATE chat_thread_tasks SET state = 'DELIVERED', execution_state = 'RUNNING', priority_seq = 0 WHERE task_id = ?",
                             (task["task_id"],),
                         )
                         conn.execute(

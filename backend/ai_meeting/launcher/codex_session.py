@@ -7,6 +7,7 @@ import json
 from typing import Any
 
 from ai_meeting import __version__
+from ai_meeting.launcher.command_guard import CommandGuard
 from ai_meeting.launcher.runtime import build_runtime_env
 from ai_meeting.launcher.session import (
     BasePersistentSession,
@@ -222,7 +223,7 @@ class CodexAppServerSession(BasePersistentSession):
         on_event: EventCallback | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> TurnResult:
-        async with self._lock:
+        async with self._lock, CommandGuard(self._cwd) as commands:
             first_emit = not self._initialized
             if self._proc is None or self._proc.returncode is not None or not self._initialized:
                 await self.start()
@@ -230,6 +231,9 @@ class CodexAppServerSession(BasePersistentSession):
             proc = self._proc
             assert proc is not None and proc.stdout is not None
 
+            await commands.begin(proc.pid)
+            if cancel_event is not None and cancel_event.is_set():
+                return TurnResult(cancelled=True, status="CANCELLED")
             result = TurnResult(conversation_id=self._session_id)
             all_messages: list[str] = []
             tail_messages: list[str] = []
@@ -277,6 +281,7 @@ class CodexAppServerSession(BasePersistentSession):
                 await self.start()
                 proc = self._proc
                 assert proc is not None and proc.stdout is not None
+                await commands.begin(proc.pid)
                 result.conversation_id = self._session_id
                 turn_req_id = self._alloc_id()
                 await self._send_json(_make_turn_payload(turn_req_id))
@@ -477,6 +482,7 @@ class CodexAppServerSession(BasePersistentSession):
                     if cancel_task in done:
                         result.cancelled = True
                         soft_cancelled = True
+                        await commands.capture()
                         if not active_turn_id:
                             try:
                                 await asyncio.wait_for(turn_id_ready.wait(), timeout=0.5)

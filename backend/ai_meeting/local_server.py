@@ -19,7 +19,7 @@ from ai_meeting.launcher import LauncherManager
 from ai_meeting.storage.database import Database
 from ai_meeting.storage.logs import rotate_if_needed
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 
 async def rotate_server_log(path: Path) -> None:
@@ -49,6 +49,7 @@ async def serve() -> None:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     log_task = asyncio.create_task(rotate_server_log(root / "server.log"))
     chat = ChatRoomService(db=Database(cfg.db_path), config=cfg)
+    chat.recover_interruptions()
     launcher = LauncherManager(chat=chat, config=cfg)
     launcher.start_background_tasks()
     async def update_channel_workspace(channel_id: str, workspace_path: str = ""):
@@ -72,7 +73,7 @@ async def serve() -> None:
         "remove": chat.remove_member, "reinvite": chat.reinvite_seat,
         "release": chat.release_removed_seat,
         "status": chat.get_public_status, "history": chat.get_public_history,
-        "post": chat.user_send, "host": chat.set_channel_host,
+        "post": chat.user_send, "resume-task": chat.resume_task, "host": chat.set_channel_host,
         "ide-tags": chat.set_ide_default_tags,
         "tags": chat.set_seat_tags, "discussion": chat.set_free_discussion,
         "host-spawn": chat.set_allow_host_spawn,

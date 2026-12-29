@@ -76,7 +76,7 @@ def dispatch(root, op, args):
         return dict(rooms=rooms, state=state, history=history)
     if op not in {
         "create", "clear", "purge-history", "seats", "delete", "ide-tags", "host", "tags",
-        "discussion", "host-spawn", "end", "post", "cancel", "remove", "reinvite", "release",
+        "discussion", "host-spawn", "end", "post", "cancel", "resume-task", "remove", "reinvite", "release",
         "workspace", "global-workspace", "cli-presets", "presets", "cli-models", "save-preset", "delete-preset",
         "spawn", "dismiss", "interrupt", "stop-turn", "member-logs", "proxy-config",
     }:

@@ -180,7 +180,7 @@ class RepliesMixin:
                 ).fetchone():
                     raise MeetingError(ErrorCode.REQUEST_CONFLICT, "疑似重复提交，请携带本次 task_id 确认。", http_status=409)
                 if th["status"] != "ACTIVE" or seat not in participants:
-                    raise MeetingError(ErrorCode.REQUEST_CONFLICT, "线程已结束或当前席位未参与。", http_status=409)
+                    raise MeetingError(ErrorCode.TASK_INACTIVE, "线程已结束或当前席位未参与。", http_status=409)
                 expected = "OPINION"
                 if cur_phase == "SYNTHESIZING":
                     if seat != th["host_seat"]:
@@ -195,11 +195,11 @@ class RepliesMixin:
                 task = conn.execute(
                     """SELECT task_id FROM chat_thread_tasks
                        WHERE thread_id = ? AND assignee_seat = ? AND phase = ? AND round_num = ?
-                         AND state = 'DELIVERED' AND (? IS NULL OR task_id = ?)""",
+                         AND state = 'DELIVERED' AND execution_state = 'RUNNING' AND (? IS NULL OR task_id = ?)""",
                     (thread_id, seat, cur_phase, th["round_num"], task_id, task_id),
                 ).fetchone()
                 if not task:
-                    raise MeetingError(ErrorCode.REQUEST_CONFLICT, "任务已失效或未领取，请重新 am wait。", http_status=409)
+                    raise MeetingError(ErrorCode.TASK_INACTIVE, "任务已失效或未领取，请重新 am wait。", http_status=409)
                 task_id = task["task_id"]
                 # DELEGATE 交付前强制先看完并确认本轮派发后的中途提醒，避免忽略最新要求。
                 if th["kind"] == "DELEGATE":
@@ -230,7 +230,7 @@ class RepliesMixin:
                         seq_list = ", ".join(str(s) for s in pending_seqs)
                         more_txt = f"（仅展示前 5 条，共 {len(pending_rows)} 条）" if len(pending_rows) > 5 else ""
                         raise MeetingError(
-                            ErrorCode.REQUEST_CONFLICT,
+                            ErrorCode.REMINDERS_PENDING,
                             f"交付前尚有 {len(pending_rows)} 条中途提醒未处理（seq: {seq_list}）{more_txt}："
                             + "；".join(previews),
                             retryable=True,
@@ -459,7 +459,7 @@ class RepliesMixin:
                 meta = {"task_id": task_id, "submitted_type": norm_type, "receipt": receipt}
                 if isinstance(usage, dict) and usage:
                     meta["usage"] = dict(usage)
-                if is_result:
+                if is_result and self._record_child_outcome(conn, th, text):
                     meta["pending"] = [th["host_seat"]]
                 conn.execute(
                     "UPDATE chat_messages SET meta_json = ? WHERE channel_id = ? AND seq = ?",

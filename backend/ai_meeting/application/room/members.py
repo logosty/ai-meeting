@@ -139,6 +139,7 @@ class MembersMixin:
                 FROM chat_thread_tasks t
                 JOIN chat_threads th ON th.thread_id = t.thread_id
                 WHERE t.channel_id = ? AND th.status = 'ACTIVE' AND t.state IN ('PENDING', 'DELIVERED')
+                  AND t.execution_state NOT IN ('PAUSED', 'FAILED')
                 """,
                 (channel_id,),
             ).fetchall()

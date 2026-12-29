@@ -340,7 +340,43 @@ struct Bubble: View {
 struct Composer: View {
     @EnvironmentObject var m: Meeting
     @FocusState private var typing: Bool
-    var canSend: Bool { m.connected && !m.busy && !m.draft.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
+    var canSend: Bool {
+        m.connected && !m.busy && !m.draft.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+            && (m.draft.strategy != .append || !m.draft.target.isEmpty)
+    }
+
+    private var strategyMenu: some View {
+        Menu {
+            ForEach(SendStrategy.allCases, id: \.self) { strategy in
+                if !strategy.requiresManagedSeat || m.draft.mode != .chat {
+                    Button {
+                        m.draft.strategy = strategy
+                        typing = true
+                    } label: {
+                        Label(strategy.title(for: m.draft.mode),
+                              systemImage: strategy == m.draft.strategy ? "checkmark" : "circle")
+                    }
+                }
+            }
+        } label: {
+            Text(m.draft.strategy.title(for: m.draft.mode))
+                .foregroundColor(m.draft.strategy == .replace ? .red : ink)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(m.busy)
+        .help(m.draft.strategy.hint(for: m.draft.mode))
+    }
+
+    private var strategyHint: String {
+        let strategy = m.draft.strategy
+        if strategy == .append && m.draft.target.isEmpty { return "请先选择一个席位，再追加要求" }
+        if strategy.requiresManagedSeat {
+            return strategy.hint(for: m.draft.mode) + "（仅限托管席位）"
+        }
+        return strategy.hint(for: m.draft.mode)
+    }
+
     func recipient(_ seat: String, _ title: String, ide: IdeKind? = nil, tooltip: String? = nil) -> some View {
         Button { m.draft.target = seat } label: {
             Group {
@@ -364,7 +400,13 @@ struct Composer: View {
         VStack(alignment:.leading, spacing:10) {
             HStack(spacing:3) {
                 ForEach(Mode.allCases,id:\.self) { mode in
-                    Button { m.draft.mode = mode; typing = true } label: {
+                    Button {
+                        if mode != m.draft.mode {
+                            m.draft.mode = mode
+                            m.draft.strategy = .queue
+                        }
+                        typing = true
+                    } label: {
                         HStack(spacing:4) {
                             Image(systemName:mode.icon)
                             Text(mode.title)
@@ -397,12 +439,18 @@ struct Composer: View {
                     }.frame(height:25)
                 }
             }
-            if m.draft.mode == .review {
+            if m.draft.strategy != .queue {
+                Text(strategyHint).font(.caption)
+                    .foregroundColor(m.draft.strategy == .replace ? .red : .secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if m.draft.mode == .review && m.draft.strategy != .append {
                 TextField("审查路径（可选）",text:$m.draft.path).textFieldStyle(.roundedBorder)
             }
             ZStack(alignment: .topLeading) {
                 if m.draft.text.isEmpty {
-                    Text(m.draft.mode == .chat ? "输入消息，使用 @A 提醒指定成员" : "输入\(m.draft.mode.title)任务的目标和要求")
+                    Text(m.draft.strategy == .append ? "输入当前任务的补充要求" :
+                        (m.draft.mode == .chat ? "输入消息，使用 @A 提醒指定成员" : "输入\(m.draft.mode.title)任务的目标和要求"))
                         .font(.system(size: 14))
                         .foregroundColor(.secondary.opacity(0.65))
                         .padding(.top, 2)
@@ -417,8 +465,9 @@ struct Composer: View {
             HStack(spacing:12) {
                 Text("↵ 发送 · ⇧↵ 换行").font(.system(size:11)).foregroundColor(.secondary)
                 Spacer()
+                strategyMenu
                 Button { m.send(); typing = true } label: {
-                    Label(m.draft.mode == .chat ? "发送" : "派发", systemImage:"paperplane.fill")
+                    Label(m.draft.mode == .chat || m.draft.strategy == .append ? "发送" : "派发", systemImage:"paperplane.fill")
                         .font(.system(size:13,weight:.semibold)).foregroundColor(.white)
                         .padding(.horizontal,14).frame(height:32).background(ink.opacity(canSend ? 1 : 0.45),in:RoundedRectangle(cornerRadius:8))
                 }.buttonStyle(.plain).keyboardShortcut(.return,modifiers:.command).disabled(!canSend)

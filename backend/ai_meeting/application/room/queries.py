@@ -78,6 +78,14 @@ class QueriesMixin:
                 "WHERE channel_id = ? AND status = 'ACTIVE' ORDER BY created_at DESC",
                 (channel_id,),
             ).fetchall()
+            task_map = {}
+            for task in conn.execute(
+                """SELECT t.thread_id, t.task_id, t.assignee_seat AS seat, t.execution_state
+                   FROM chat_thread_tasks t JOIN chat_threads h ON t.thread_id = h.thread_id
+                   WHERE h.channel_id = ? AND h.status = 'ACTIVE' AND t.round_num = h.round_num
+                   AND t.phase = h.phase ORDER BY t.rowid""", (channel_id,)
+            ):
+                task_map.setdefault(task["thread_id"], []).append(dict(task))
             return {
                 "channel": {
                     "host_seat": host_seat,
@@ -90,7 +98,7 @@ class QueriesMixin:
                 "ide_defaults": ide_defaults,
                 "members": members,
                 "removed_seats": removed_seats,
-                "threads": threads,
+                "threads": [dict(t, tasks=task_map.get(t["thread_id"], [])) for t in threads],
                 **({
                     "global_workspace": self._read_global_workspace(conn),
                     "cli_presets": self._read_cli_presets(conn),
@@ -153,6 +161,7 @@ class QueriesMixin:
                     "phase": t["phase"],
                     "host_seat": t["host_seat"],
                     "topic": t["topic"][:80],
+                    "tasks": t["tasks"],
                 }
                 for t in st["threads"]
             ],
@@ -187,9 +196,11 @@ class QueriesMixin:
                     return {"level": "L1", "reason": "task_cancelled"}
             if active_task_id:
                 trow = conn.execute(
-                    "SELECT state FROM chat_thread_tasks WHERE task_id = ?",
+                    "SELECT state, execution_state FROM chat_thread_tasks WHERE task_id = ?",
                     (active_task_id,),
                 ).fetchone()
+                if trow and trow["execution_state"] == "INTERRUPTING":
+                    return {"level": "L1", "reason": "switch"}
                 if trow is None or trow["state"] == "CANCELLED":
                     return {"level": "L1", "reason": "task_cancelled"}
 

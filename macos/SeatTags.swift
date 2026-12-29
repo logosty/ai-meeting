@@ -110,11 +110,24 @@ struct MembersSection: View {
                         }
                         HStack(spacing:5) {
                             Circle().fill(person.statusColor).frame(width:6,height:6)
-                            Text(person.statusLabel).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                            Text(person.statusLabel).font(.caption).foregroundColor(.secondary)
+                                .lineLimit(person.managed == nil ? 1 : 3)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .help(person.statusLabel)
                             Spacer(minLength:0)
                         }
                     }
+                }
+                if let managed = person.managed {
+                    if !managed.last_error.isEmpty {
+                        Label(managed.last_error, systemImage: "exclamationmark.triangle")
+                            .font(.caption).foregroundColor(.orange)
+                            .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                            .help(managed.last_error)
+                    }
+                } else {
+                    Text("外部 IDE · 本机无法直接中断")
+                        .font(.caption).foregroundColor(.secondary)
                 }
                 HStack(spacing:8) {
                     Button { m.draft.target = person.seat } label: {

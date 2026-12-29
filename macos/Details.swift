@@ -56,6 +56,20 @@ struct Details: View {
                                 .buttonStyle(.plain).help("取消任务")
                         }
                         Text(job.topic).lineLimit(5).textSelection(.enabled)
+                        ForEach(job.tasks ?? []) { task in
+                            HStack(spacing: 6) {
+                                Text("\(task.seat) 席").fontWeight(.medium)
+                                Text(task.title)
+                                    .foregroundColor(task.canResume ? .orange : .secondary)
+                                Spacer(minLength: 0)
+                                if task.canResume {
+                                    Button("恢复") { m.resume(task) }
+                                        .controlSize(.small)
+                                        .disabled(m.busy || !m.connected)
+                                        .help("将任务重新加入队列")
+                                }
+                            }.font(.caption).help(task.id)
+                        }
                     }.padding(11).background(ink.opacity(0.055), in: RoundedRectangle(cornerRadius:10))
                 }
                 Divider()

@@ -575,6 +575,45 @@ async def test_shutdown_leaves_managed_seats_and_bridge_service_control(
             bridge.dispatch(iso_root, "stop-service", {})
 
 
+async def test_managed_priority_pauses_then_resumes_same_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证托管席位中断旧轮次后先交付紧急任务，恢复时交回原线程。"""
+    started = tmp_path / "running"
+    mock_agy = _make_agy_acp_mock(
+        tmp_path / "mock_priority",
+        handler_body=f"""
+            if state["turn"] == 1:
+                import pathlib
+                pathlib.Path({str(started)!r}).touch()
+                continue
+            send_text("紧急回复" if "topic: 紧急问题" in prompt else "恢复后回复")
+            finish(rid)
+        """,
+    )
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(tmp_path))
+    try:
+        await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+        first = await chat.user_send(text="原问题", mode="qa", target_seats=["A"])
+        await _wait_until(started.exists)
+        urgent = await chat.user_send(text="紧急问题", mode="qa", target_seats=["A"], strategy="priority")
+
+        def delivered(post, text):
+            return any(m["thread_id"] == post["thread"]["thread_id"] and m["content"] == text
+                       for m in chat.get_public_history(channel_id="lobby")["messages"])
+
+        await _wait_until(lambda: delivered(urgent, "紧急回复"))
+        paused = chat.get_public_status()["active_threads"][0]["tasks"][0]
+        assert paused["execution_state"] == "PAUSED"
+        await chat.resume_task(channel_id="lobby", task_id=paused["task_id"])
+        await _wait_until(lambda: delivered(first, "恢复后回复"))
+        assert chat.get_public_status()["active_threads"] == []
+    finally:
+        await launcher.shutdown()
+
+
 async def test_midway_reminder_auto_soft_interrupts_and_completes_pending_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
