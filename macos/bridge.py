@@ -8,25 +8,42 @@ import time
 
 from ai_meeting.cli import request
 from ai_meeting.config import default_data_dir
-from ai_meeting.local_server import SERVER_VERSION
+from ai_meeting.local_server import PROTOCOL_VERSION
+
+
+def stop_service(root):
+    """等待服务完成清理，停服失败或超时时向窗口报告。"""
+    socket = root / "am.sock"
+    if not socket.exists():
+        return
+    request(root, "stop", {}, start=False)
+    for _ in range(100):
+        if not socket.exists():
+            return
+        time.sleep(0.05)
+    if socket.exists():
+        raise ValueError("等待本地服务停止超时，请核对服务状态后重试")
+
+
+def server_protocol(root):
+    """读取服务协议号，旧服务仅报告应用版本时保留兼容。"""
+    info = request(root, "ping", {})
+    if not isinstance(info, dict) or info.get("ok") is not True:
+        raise ValueError("无法确认本地服务版本，请重新连接")
+    if "protocol_version" not in info:
+        return None
+    version = info["protocol_version"]
+    if type(version) is not int or version < 1:
+        raise ValueError("本地服务协议版本无效，请重新连接")
+    return version
 
 
 def ensure_server_version(root):
-    """确保后台 local_server 与当前应用协议版本一致，旧版本自动重启。"""
-    try:
-        info = request(root, "ping", {})
-        if isinstance(info, dict) and info.get("server_version") == SERVER_VERSION:
-            return
-    except ValueError:
-        pass
-    try:
-        request(root, "stop", {})
-    except ValueError:
-        pass
-    for _ in range(40):
-        if not (root / "am.sock").exists():
-            break
-        time.sleep(0.05)
+    """只在明确收到不兼容的协议号时重启共享服务。"""
+    if server_protocol(root) not in (None, PROTOCOL_VERSION):
+        stop_service(root)
+        if server_protocol(root) != PROTOCOL_VERSION:
+            raise ValueError("本地服务协议仍不兼容，请检查应用版本")
 
 
 def dispatch(root, op, args):
@@ -35,19 +52,10 @@ def dispatch(root, op, args):
 
         return asyncio.run(read_quotas(args["tools"], args["proxy"]))
     if op == "stop-service":
-        if (root / "am.sock").exists():
-            try:
-                request(root, "stop", {})
-            except ValueError:
-                pass
-        for _ in range(100):
-            if not (root / "am.sock").exists():
-                break
-            time.sleep(0.05)
+        stop_service(root)
         return {"ok": True, "stopped": True}
     if op == "start-service":
         ensure_server_version(root)
-        request(root, "ping", {})
         return {"ok": True, "started": True}
     if op == "snapshot":
         channel = args["channel_id"]
@@ -56,19 +64,12 @@ def dispatch(root, op, args):
             raise ValueError("本地服务已停止")
         if start:
             ensure_server_version(root)
-        try:
-            rooms = request(root, "channels", {"desktop": True}, start=start)
-        except ValueError as exc:
-            if start and "unexpected keyword" in str(exc):
-                ensure_server_version(root)
-                rooms = request(root, "channels", {"desktop": True}, start=start)
-            else:
-                raise
+        rooms = request(root, "channels", {"desktop": True}, start=False)
         if not any(r["channel_id"] == channel for r in rooms):
             channel = "lobby"
         target = {"channel_id": channel}
-        state = request(root, "status", dict(target, desktop=True), start=start)
-        history = request(root, "history", dict(target, limit=100), start=start)
+        state = request(root, "status", dict(target, desktop=True), start=False)
+        history = request(root, "history", dict(target, limit=100), start=False)
         # 界面仅使用席位状态，避免心跳秒数使未变化的消息列表持续重绘。
         for member in state["online_members"]:
             member.pop("idle_s", None)

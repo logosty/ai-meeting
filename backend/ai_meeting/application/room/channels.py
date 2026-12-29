@@ -95,17 +95,20 @@ class ChannelsMixin:
             conn.execute("UPDATE chat_channels SET cleared_before_seq = ? WHERE channel_id = ?", (cursor, channel_id))
             if cursor > 0:
                 # 清理已清屏普通群聊的 pending，防止重连或恢复历史后重放旧消息；保留任务、线程提醒与下线指令。
-                conn.execute(
+                cleared = conn.execute(
                     """UPDATE chat_messages
                        SET meta_json = json_set(meta_json, '$.pending', json('[]'))
                        WHERE channel_id = ? AND seq <= ? AND visibility = 'PUBLIC'
                          AND msg_type = 'CHAT' AND thread_id IS NULL
                          AND COALESCE(json_extract(meta_json, '$.dissolve'), 0) != 1
-                         AND json_array_length(meta_json, '$.pending') > 0""",
+                         AND json_array_length(meta_json, '$.pending') > 0
+                       RETURNING seq""",
                     (channel_id, cursor),
                 )
+                cleared_seqs = {row["seq"] for row in cleared}
         if cursor > 0:
-            for key in [k for k in self._msg_deliveries if k[0] == channel_id and k[2] <= cursor]:
+            # 保留未确认结果和下线指令的重投窗口。
+            for key in [k for k in self._msg_deliveries if k[0] == channel_id and k[2] in cleared_seqs]:
                 del self._msg_deliveries[key]
         return {"ok": True, "cleared_before_seq": cursor}
 
@@ -120,9 +123,11 @@ class ChannelsMixin:
             cursor = int(row["cleared_before_seq"] or 0)
             if cursor <= 0:
                 return {"ok": True, "deleted": 0, "cleared_before_seq": 0}
+            # 委派线程结束后结果可能尚未送达，待所有接收人确认后再允许清理。
             cur = conn.execute(
                 """DELETE FROM chat_messages
                    WHERE channel_id = ? AND seq <= ?
+                     AND COALESCE(json_array_length(meta_json, '$.pending'), 0) = 0
                      AND (thread_id IS NULL OR thread_id NOT IN (
                          SELECT thread_id FROM chat_threads WHERE channel_id = ? AND status = 'ACTIVE'
                      ))""",
@@ -143,8 +148,6 @@ class ChannelsMixin:
                 (channel_id, cursor),
             )
             conn.execute("UPDATE chat_channels SET cleared_before_seq = 0 WHERE channel_id = ?", (channel_id,))
-        for key in [k for k in self._msg_deliveries if k[0] == channel_id and k[2] <= cursor]:
-            del self._msg_deliveries[key]
         return {"ok": True, "deleted": deleted, "cleared_before_seq": 0}
 
     async def delete_channel(self, *, channel_id: str, created_at: str, latest_seq: int) -> dict[str, Any]:
@@ -222,7 +225,7 @@ class ChannelsMixin:
     async def dissolve_channel(
         self, *, channel_id: str = DEFAULT_CHANNEL_ID, text: str = "", force: bool = False
     ) -> dict[str, Any]:
-        """以用户身份向在线席位发送结束下线通知；force=True 时同时强制释放所有未离席成员。"""
+        """发送结束下线通知，强制清场时同时取消频道未完成任务并释放席位。"""
         body = (text or "").strip() or "本次协作结束，请大家下线离开聊天室。"
         now = self.clock.now().isoformat()
         released_ids: list[str] = []
@@ -245,6 +248,17 @@ class ChannelsMixin:
                 created_at=now,
             )
             if force:
+                # 即使席位已经离线，也要终止按席号投递的旧任务。
+                conn.execute(
+                    """UPDATE chat_thread_tasks SET state = 'CANCELLED'
+                       WHERE channel_id = ? AND state IN ('PENDING', 'DELIVERED')""",
+                    (channel_id,),
+                )
+                conn.execute(
+                    """UPDATE chat_threads SET status = 'CANCELLED', phase = 'DONE', closed_at = ?
+                       WHERE channel_id = ? AND status = 'ACTIVE'""",
+                    (now, channel_id),
+                )
                 rows = conn.execute(
                     "SELECT member_id, seat FROM chat_members WHERE channel_id = ? AND left_at IS NULL",
                     (channel_id,),
@@ -264,6 +278,8 @@ class ChannelsMixin:
                         content=f"已强制清场，释放 {len(released_ids)} 个未离席席位。",
                         created_at=now,
                     )
+        if force:
+            self._release_task_leases([key for key, lease in self._task_leases.items() if lease.channel_id == channel_id])
         for mid in released_ids:
             self._release_member_state(mid)
         await self._after_commit(channel_id)

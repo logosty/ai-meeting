@@ -264,6 +264,31 @@ async def test_remove_reinvite_release_and_force_dissolve(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_force_dissolve_cancels_delivered_and_queued_tasks_before_seat_reuse(tmp_path: Path) -> None:
+    """强制清场后同席新成员不会接手旧任务，其他频道仍可领取。"""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    old = (await svc.join_channel(seat="A"))["binding"]
+    other = (await svc.join_channel(channel_id="104", seat="A"))["binding"]
+    await svc.user_send(text="处理中", mode="qa", target_seats=["A"])
+    running = await svc.wait_next(binding=old, wait_seconds=1)
+    await svc.user_send(text="排队中", mode="qa", target_seats=["A"])
+    await svc.user_send(channel_id="104", text="其他频道", mode="qa", target_seats=["A"])
+
+    await svc.dissolve_channel(force=True)
+    assert running["task_id"] not in svc._task_leases
+    assert svc.get_channel_state()["threads"] == []
+    with svc.db.read() as conn:
+        tasks = conn.execute("SELECT state FROM chat_thread_tasks WHERE channel_id = 'lobby'").fetchall()
+        assert [row["state"] for row in tasks] == ["CANCELLED", "CANCELLED"]
+
+    new = (await svc.join_channel(seat="A"))["binding"]
+    await svc.user_send(text="新任务", mode="qa", target_seats=["A"])
+    assert (await svc.wait_next(binding=new, wait_seconds=1))["topic"] == "新任务"
+    assert (await svc.wait_next(channel_id="104", binding=other, wait_seconds=1))["topic"] == "其他频道"
+
+
+@pytest.mark.asyncio
 async def test_host_change_notifies_online_seats_and_syncs_host_seat(tmp_path: Path) -> None:
     """验证主持切换向在线席位广播通知、去重重复设置、清空时标 host_cleared，且 MESSAGE/TASK 同步当前主持人。"""
     cfg = AppConfig(data_dir=tmp_path / "data")
@@ -323,8 +348,9 @@ async def test_dissolve_directive_and_no_heartbeat_hint_after_leave(tmp_path: Pa
     assert ended["action"] == "DISSOLVE" and ended["dissolved"] is True
     assert sorted(ended["notified"]) == ["A", "B"]
 
-    # 即使执行清屏，未确认的 dissolve 指令仍必须送达
+    # 清屏并永久清理后，未确认的下线指令仍必须送达。
     svc.clear_channel(channel_id="105", through=ended["seq"])
+    svc.purge_cleared_history(channel_id="105")
     d_msg = await svc.wait_next(channel_id="105", binding=a, wait_seconds=1)
     assert d_msg["action"] == "MESSAGE" and d_msg["dissolve"] is True and d_msg["must_leave"] is True
     assert "am leave" in d_msg["hint"]
@@ -409,6 +435,31 @@ async def test_discuss_leave_routing(tmp_path: Path) -> None:
     assert leave["action"] == "MESSAGE" and leave["must_leave"]
     end = await svc.user_send(text="下线", mode="discuss", target_seats=["D"])
     assert end["thread"] is None and end["notified"] == ["D"]
+
+
+@pytest.mark.asyncio
+async def test_purge_preserves_delegate_result_until_ack(tmp_path: Path) -> None:
+    """委派结果在确认前可正常投递，确认后可永久清理。"""
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    svc = ChatRoomService(db=Database(cfg.db_path), config=cfg, clock=FakeClock())
+    host = (await svc.join_channel(seat="A"))["binding"]
+    worker = (await svc.join_channel(seat="B"))["binding"]
+    await svc.contact_seat(binding=host, to_seat="B", content="核查", delegate=True)
+    task = await svc.wait_next(binding=worker, wait_seconds=1)
+    await svc.submit_reply(binding=worker, thread_id=task["thread_id"], task_id=task["task_id"], content="核查完毕")
+
+    cursor = svc.latest_channel_seq("lobby")
+    svc.clear_channel(channel_id="lobby", through=cursor)
+    svc.purge_cleared_history(channel_id="lobby")
+    result = await svc.wait_next(binding=host, wait_seconds=1)
+    assert result["type"] == "RESULT" and result["content"] == "核查完毕"
+
+    svc.clear_channel(channel_id="lobby", through=cursor)
+    svc.purge_cleared_history(channel_id="lobby")
+    assert (await svc.wait_next(binding=host, wait_seconds=1))["action"] == "WAIT"
+    svc.ack_messages(channel_id="lobby", binding=host, seqs=[result["seq"]])
+    svc.clear_channel(channel_id="lobby", through=cursor)
+    assert svc.purge_cleared_history(channel_id="lobby")["deleted"] == 1
 
 
 @pytest.mark.asyncio

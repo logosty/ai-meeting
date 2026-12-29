@@ -426,6 +426,46 @@ async def test_silent_host_change_roster_in_prompt_and_tool_done_phase(
     await launcher.shutdown()
 
 
+async def test_workspace_switch_during_warmup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """旧预热在收到取消后才返回会话时，仍须关闭旧会话并使用新目录。"""
+    from unittest.mock import AsyncMock
+    from ai_meeting.launcher.tools.agy import AgyAdapter
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    started = asyncio.Event()
+    late_session = AsyncMock()
+    original_open = AgyAdapter.open_session
+
+    async def delayed_open(self, **kwargs):
+        if kwargs["cwd"] == str(old.resolve()):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return late_session
+        return await original_open(self, **kwargs)
+
+    mock_agy = _make_agy_acp_mock(tmp_path / "mock_agy", handler_body="send_text(cwd)\nfinish(rid)")
+    monkeypatch.setenv("AI_MEETING_AGY_BIN", str(mock_agy))
+    monkeypatch.setattr(AgyAdapter, "open_session", delayed_open)
+    _, chat, launcher = _make_env(tmp_path)
+    chat.set_channel_workspace(channel_id="lobby", workspace_path=str(old))
+    try:
+        await launcher.spawn_seat(channel_id="lobby", preset_id="agy-hydrogen-high", seat="A")
+        await asyncio.wait_for(started.wait(), 3)
+        chat.set_channel_workspace(channel_id="lobby", workspace_path=str(new))
+        await asyncio.wait_for(launcher.sync_channel_workspace("lobby"), 3)
+        late_session.close.assert_awaited_once()
+        await chat.user_send(channel_id="lobby", text="当前目录", mode="qa", target_seats=["A"])
+        await _wait_until(lambda: any(
+            msg["content"] == str(new.resolve()) for msg in chat.get_public_history(channel_id="lobby")["messages"]
+        ))
+    finally:
+        await launcher.shutdown()
+
+
 async def test_workspace_switch_reloads_active_worker_and_global_workspace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1666,12 +1706,16 @@ async def test_host_interrupt_seat_and_manual_stop_task(
     await asyncio.sleep(0.25)
     assert launcher._workers[c["member_id"]].running is False
 
-    await chat.cancel_thread(thread_id=original["thread"]["thread_id"])
+    # 不先取消旧线程，验证下一条普通消息不会变成旧任务的交卷。
     await chat.user_send(channel_id="lobby", text="NEW_MESSAGE", mode="chat", target_seats=["C"])
     await _wait_until(lambda: any(
-        m["content"] == "独立消息已处理" for m in chat.get_public_history(channel_id="lobby")["messages"]
+        m["content"] == "独立消息已处理" and m["thread_id"] is None
+        for m in chat.get_public_history(channel_id="lobby")["messages"]
     ))
     assert not launcher._workers[c["member_id"]]._read_session()["tasks"]
+    assert any(t["thread_id"] == original["thread"]["thread_id"]
+               for t in chat.get_public_status("lobby")["active_threads"])
+    await chat.cancel_thread(thread_id=original["thread"]["thread_id"])
     await launcher.shutdown()
 
 

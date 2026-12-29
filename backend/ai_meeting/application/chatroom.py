@@ -152,6 +152,7 @@ class ChatRoomService(
         wait_seconds: int | None = None,
         ack_seq: int | None = None,
         skip_task_id: str | None = None,
+        stopped_task_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         """常驻心跳长轮询：有任务立刻返回，无任务时返回超短 WAIT 响应以极致节省 Token。"""
         notify_key = self._notify_key(channel_id)
@@ -215,6 +216,8 @@ class ChatRoomService(
 
                     task = None
                     for cand in candidates:
+                        if stopped_task_ids and cand["task_id"] in stopped_task_ids:
+                            continue
                         lease = self._task_leases.get(cand["task_id"])
                         if lease is None or now_ts >= lease.expires_at:
                             task = cand

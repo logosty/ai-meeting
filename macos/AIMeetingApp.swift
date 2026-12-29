@@ -25,6 +25,7 @@ struct AIMeetingApp: App {
     private var serviceMenuItem: NSMenuItem!
     private var window: NSWindow!
     private var polling: Task<Void,Never>?
+    private var firstOpen = true
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
@@ -75,11 +76,13 @@ struct AIMeetingApp: App {
     }
 
     @objc func quitAndStopService() {
-        polling?.cancel()
-        polling = nil
         Task {
-            await model.stopServiceAndWait()
-            NSApp.terminate(nil)
+            if await model.stopServiceAndWait() {
+                polling?.cancel()
+                NSApp.terminate(nil)
+            } else {
+                show()
+            }
         }
     }
 
@@ -87,16 +90,19 @@ struct AIMeetingApp: App {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         if polling == nil {
+            // 仅首次打开应用允许按需启动，重开窗口和定时重连只探测已有服务。
+            let allowStart = firstOpen
+            firstOpen = false
             polling = Task { [weak self] in
-                await self?.model.refresh(start: true)
+                await self?.model.refresh(start: allowStart)
                 var ticks = 0
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 1_800_000_000)
                     guard !Task.isCancelled else { return }
                     ticks += 1
                     if self?.window.isVisible == true && self?.window.isMiniaturized == false && self?.model.serviceStopped != true {
-                        let shouldRetry = self?.model.connectionError != nil && ticks % 2 == 0
-                        await self?.model.refresh(start: shouldRetry)
+                        if self?.model.connectionError != nil && ticks % 2 != 0 { continue }
+                        await self?.model.refresh()
                     }
                 }
             }
@@ -325,7 +331,7 @@ struct Workspace: View {
             Button { details.toggle() } label: { Image(systemName:"sidebar.right") }.help("显示或隐藏频道详情")
             Button {
                 Task {
-                    await m.refresh(start:true)
+                    await m.refresh()
                     if m.connected { m.toast("频道已刷新") }
                 }
             } label: { Image(systemName:"arrow.clockwise") }.help("刷新频道")
@@ -333,8 +339,8 @@ struct Workspace: View {
             Button { ending = true } label: {
                 Label("结束通知",systemImage:"stop.circle").font(.system(size:13,weight:.medium)).fixedSize()
                     .foregroundColor(m.members.isEmpty ? Color.secondary : Color.red)
-            }.disabled(m.busy || !m.connected || m.members.isEmpty)
-                .help("通知在线成员下线，或强制清场释放所有残留席位")
+            }.disabled(m.busy || !m.connected || (m.members.isEmpty && m.jobs.isEmpty))
+                .help("通知成员下线，或强制清场并取消未完成任务")
                 .confirmationDialog("结束当前频道协作", isPresented: $ending, titleVisibility: .visible) {
                     Button("仅发送结束通知") {
                         m.perform("end") { result in
@@ -343,12 +349,12 @@ struct Workspace: View {
                     }
                     Button("强制清场并释放席位", role: .destructive) {
                         m.perform("end", ["force": true]) { result in
-                            m.toast("已通知并释放 " + String(result.released ?? 0) + " 个席位")
+                            m.toast("已取消未完成任务，释放 " + String(result.released ?? 0) + " 个席位")
                         }
                     }
                     Button("取消", role: .cancel) {}
                 } message: {
-                    Text("「强制清场」会立即下线所有未离席成员（包括心跳超时的残留席位），保留聊天记录。")
+                    Text("「强制清场」会取消当前频道所有未完成任务，释放全部席位，保留聊天记录。")
                 }
         }.font(.system(size:16)).buttonStyle(.plain).padding(.horizontal,22).frame(height:82)
     }

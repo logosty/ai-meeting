@@ -559,7 +559,7 @@ struct Draft {
         draft = drafts[value] ?? Draft()
         snapshot = nil
         search = ""
-        Task { await refresh(start: true) }
+        Task { await refresh() }
     }
 
     func refresh(start: Bool = false) async {
@@ -567,12 +567,12 @@ struct Draft {
         let minute = Int(Date().timeIntervalSince1970 / 60)
         if quotaMinute != minute { quotaMinute = minute }
         let generation = serviceGeneration
-        if refreshing || (!start && connectionError != nil) { return }
+        if refreshing { return }
         refreshing = true
         let id = room
         defer {
             refreshing = false
-            if generation == serviceGeneration && room != id { Task { await refresh(start: true) } }
+            if generation == serviceGeneration && room != id { Task { await refresh() } }
         }
         do {
             let args: [String:Any] = ["channel_id": id, "start": start]
@@ -603,22 +603,30 @@ struct Draft {
     }
 
     func stopService() {
-        guard !busy else { return }
+        Task { _ = await stopServiceAndWait() }
+    }
+
+    func stopServiceAndWait() async -> Bool {
+        guard !busy else {
+            error = "有操作正在进行，请稍后再停止服务"
+            return false
+        }
         busy = true
+        defer { busy = false }
         beginStopping()
-        Task {
-            do {
-                let data = try JSONSerialization.data(withJSONObject: ["stop-service", [:]])
-                _ = try await client.call(data, as: Receipt.self)
-                busy = false
-                snapshot = nil
-                connectionError = "本地服务已停止"
-                toast("本地服务已停止")
-            } catch {
-                busy = false
-                serviceStopped = false
-                self.error = error.localizedDescription
-            }
+        do {
+            let data = try JSONSerialization.data(withJSONObject: ["stop-service", [:]])
+            let receipt = try await client.call(data, as: Receipt.self)
+            guard receipt.stopped == true else { throw LocalError(text: "未确认本地服务已停止") }
+            snapshot = nil
+            connectionError = "本地服务已停止"
+            toast("本地服务已停止")
+            return true
+        } catch {
+            serviceStopped = false
+            connectionError = error.localizedDescription
+            self.error = error.localizedDescription
+            return false
         }
     }
 
@@ -632,21 +640,13 @@ struct Draft {
                 _ = try await client.call(data, as: Receipt.self)
                 busy = false
                 connectionError = nil
-                await refresh(start: true)
-                toast("本地服务已启动")
+                await refresh()
+                if connected { toast("本地服务已启动") }
             } catch {
                 busy = false
                 self.error = error.localizedDescription
             }
         }
-    }
-
-    func stopServiceAndWait() async {
-        beginStopping()
-        guard let data = try? JSONSerialization.data(withJSONObject: ["stop-service", [:]]) else { return }
-        _ = try? await client.call(data, as: Receipt.self)
-        serviceStopped = true
-        snapshot = nil
     }
 
     func spawn(presetId: String, seat: String = "") {
@@ -723,7 +723,7 @@ struct Draft {
                 let receipt = try await client.call(data, as: Receipt.self)
                 busy = false
                 success(receipt)
-                await refresh(start: true)
+                await refresh()
             } catch {
                 busy = false
                 self.error = error.localizedDescription

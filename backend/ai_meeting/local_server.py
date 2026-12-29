@@ -19,6 +19,8 @@ from ai_meeting.launcher import LauncherManager
 from ai_meeting.storage.database import Database
 from ai_meeting.storage.logs import rotate_if_needed
 
+PROTOCOL_VERSION = 1
+
 
 async def rotate_server_log(path: Path) -> None:
     """轮转 CLI 重定向的服务日志，并将两个输出描述符切换到新文件。"""
@@ -63,7 +65,7 @@ async def serve() -> None:
         return await asyncio.to_thread(launcher.read_logs, member_id=member_id, limit=limit)
 
     routes = {
-        "ping": lambda: {"ok": True, "server_version": SERVER_VERSION},
+        "ping": lambda: {"ok": True, "server_version": SERVER_VERSION, "protocol_version": PROTOCOL_VERSION},
         "join": chat.join_channel, "wait": chat.wait_next,
         "send": chat.submit_reply, "reply": chat.submit_reply,
         "contact": chat.contact_seat, "leave": chat.leave_channel,

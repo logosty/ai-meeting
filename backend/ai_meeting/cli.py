@@ -98,7 +98,7 @@ def parse():
     sub.add_parser("dismiss", help="解散由主持人拉起的临时托管席位").add_argument("seat")
     sub.add_parser("interrupt", help="中止指定托管席位当前执行轮次").add_argument("seat")
     end = sub.add_parser("end", help="向在线席位发送结束通知")
-    end.add_argument("--force", action="store_true", help="同时强制释放所有未离席成员")
+    end.add_argument("--force", action="store_true", help="取消本频道未完成任务并强制释放所有席位")
     sub.add_parser("remove", help="移出指定席位并禁止自动重连").add_argument("seat")
     sub.add_parser("reinvite", help="为已移除席位生成一次性邀请码").add_argument("seat")
     sub.add_parser("release", help="解除已移除席位锁定").add_argument("seat")

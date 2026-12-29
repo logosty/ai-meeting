@@ -228,6 +228,10 @@ class SeatWorker:
         if not self._pending_cwd_reload:
             return
         self._pending_cwd_reload = False
+        # 在轮次锁内回收旧预热，避免迟到的会话覆盖新目录。
+        if self._warmup_task is not None and not self._warmup_task.done():
+            self._warmup_task.cancel()
+            await asyncio.gather(self._warmup_task, return_exceptions=True)
         old = self._cli_session
         self._cli_session = None
         if old is not None:
@@ -261,18 +265,10 @@ class SeatWorker:
         self._last_sent_roster = ""
         self._kiro_messages_path = None
         self._append_log("worker", f"工作区已切换至 {new_cwd}，正在重建 CLI 会话")
-        if self.running:
-            self._pending_cwd_reload = True
-            return True
-        old = self._cli_session
-        self._cli_session = None
-        if old is not None:
-            try:
-                await old.close()
-            except Exception:
-                pass
-        if not self.stopped:
-            self._warmup_task = asyncio.create_task(self._warm_up())
+        self._pending_cwd_reload = True
+        if not self.running:
+            async with self._turn_lock:
+                await self._apply_pending_cwd_reload()
         return True
 
     def _read_session(self) -> dict[str, Any]:
@@ -695,8 +691,9 @@ class SeatWorker:
         ack_seq: int | None = None
         skip_task_id: str | None = None
         pending_task_retry: tuple[str, str, str] | None = None
-        # 入席后后台预热常驻 CLI 进程，降低首条消息延迟。
-        self._warmup_task = asyncio.create_task(self._warm_up())
+        stopped_task_ids: set[str] = set()
+        if self._warmup_task is None:
+            self._warmup_task = asyncio.create_task(self._warm_up())
         try:
             while not self.stopped:
                 try:
@@ -706,6 +703,7 @@ class SeatWorker:
                         wait_seconds=_WAIT_SLICE_SECONDS,
                         ack_seq=ack_seq,
                         skip_task_id=skip_task_id,
+                        stopped_task_ids=stopped_task_ids,
                     )
                 except MeetingError as exc:
                     if "已退出聊天室" in exc.message:
@@ -886,21 +884,26 @@ class SeatWorker:
                             ack_seq = batch_seqs[-1]
                             self._append_log("worker", "收到新的定向指令，已软中断当前轮次并准备接续")
                         continue
-                    # manual（桌面端停止按钮或 am interrupt <seat>）
-                    if action == "TASK":
-                        tid = event["task_id"]
+                    # 手动停止只阻止本席重领，后续消息不能代替旧任务交卷。
+                    tid = event["task_id"] if action == "TASK" else active_task_id
+                    if tid:
+                        stopped_task_ids.add(tid)
                         state = self._read_session()
-                        if tid in state.get("tasks", {}):
-                            th_id, r_type = state["tasks"][tid]
-                            pending_task_retry = (tid, th_id, r_type)
-                            skip_task_id = tid
+                        state.get("tasks", {}).pop(tid, None)
+                        if pending_task_retry and pending_task_retry[0] == tid:
+                            pending_task_retry = None
+                            skip_task_id = None
+                        if action == "MESSAGE":
+                            state.pop("ack", None)
+                        self._write_session(state)
                         self._append_log("worker", f"本轮任务 {tid} 已手动停止，等待新指示")
                     else:
+                        self._append_log("worker", "本轮执行已手动停止，继续在线待命")
+                    if action == "MESSAGE":
                         if len(batch_seqs) > 1:
                             if not self._safe_ack_messages(batch_seqs[:-1]):
                                 break
                         ack_seq = batch_seqs[-1]
-                        self._append_log("worker", "本轮执行已手动停止，继续在线待命")
                     continue
                 if turn.left:
                     member = self.chat.get_online_member_by_seat(channel_id=self.channel_id, seat=self.seat)
