@@ -659,13 +659,17 @@ class LauncherManager:
             "display_name": target["display_name"],
         }
 
-    def stop_turn(self, *, member_id: str, reason: str = "manual") -> dict[str, Any]:
+    def stop_turn(self, *, member_id: str, reason: str = "manual", turn_id: str = "") -> dict[str, Any]:
         """停止指定托管成员当前正在执行的轮次。"""
         worker = self._workers.get((member_id or "").strip())
         if worker is None:
             raise MeetingError(ErrorCode.ROOM_NOT_FOUND, "该席位不是当前托管中的 CLI 成员。", http_status=404)
-        stopped = worker.stop_turn(reason=reason)
-        return {"ok": True, "member_id": member_id, "stopped": stopped}
+        if turn_id and turn_id != worker.progress.turn_id:
+            raise MeetingError(ErrorCode.TASK_INACTIVE, "原轮次已结束，未停止新的轮次。", http_status=409)
+        requested = worker.stop_turn(reason=reason)
+        state = worker.progress.stop_state
+        return {"ok": True, "member_id": member_id, "turn_id": worker.progress.turn_id,
+                "requested": requested, "stop_state": state, "stopped": state == "STOPPED"}
 
     def interrupt_thread(self, thread_id: str) -> int:
         """联动中断所有正在执行指定任务线程的托管 Worker。"""
@@ -685,6 +689,7 @@ class LauncherManager:
         channel_id: str,
         seat: str,
         binding: str = "",
+        turn_id: str = "",
     ) -> dict[str, Any]:
         """明确中止指定托管席位当前执行轮次（传 binding 时校验主持人权限）。"""
         norm_seat = (seat or "").strip().upper()
@@ -707,19 +712,13 @@ class LauncherManager:
                 "该席位不是本机托管 CLI 成员，无法直接中断当前轮次。",
                 http_status=400,
             )
-        stopped = target_worker.stop_turn(reason="manual")
-        if actor_seat and stopped:
+        receipt = self.stop_turn(member_id=target_worker.member_id, turn_id=turn_id)
+        if actor_seat and receipt["requested"]:
             await self.chat.append_system_notice(
                 channel_id=channel_id,
-                content=f"主持 {actor_seat} 席中止了 {norm_seat} 席当前执行轮次。",
+                content=f"主持 {actor_seat} 席已请求停止 {norm_seat} 席当前执行轮次。",
             )
-        return {
-            "ok": True,
-            "channel_id": channel_id,
-            "seat": norm_seat,
-            "member_id": target_worker.member_id,
-            "stopped": stopped,
-        }
+        return {**receipt, "channel_id": channel_id, "seat": norm_seat}
 
     def stop_member(self, member_id: str) -> None:
         worker = self._workers.pop(member_id, None)
@@ -817,6 +816,19 @@ class LauncherManager:
                 self._detected_proxy = await asyncio.to_thread(detect_system_proxy_url)
                 self._proxy_expires = time.monotonic() + 15
 
+    def add_turn_status(self, status: dict[str, Any]) -> None:
+        """向终端提供轮次编号和进度，不输出本机路径或恢复命令。"""
+        workers = {w.seat: w for w in self._workers.values()
+                   if w.channel_id == status.get("channel_id") and not w.stopped}
+        for member in status.get("online_members", []):
+            worker = workers.get(member["seat"])
+            if worker:
+                info = worker.status_dict()
+                member["managed"] = {key: info[key] for key in (
+                    "turn_id", "stop_state", "running", "elapsed_seconds", "idle_seconds",
+                    "last_progress_at", "stalled", "usage", "turn_usage",
+                )}
+
     def enrich_status(self, status: dict[str, Any]) -> dict[str, Any]:
         """为管理窗口状态视图补充 CLI 工具探测、模型缓存、代理配置和托管成员运行态。"""
         status["launcher_tools"] = self.list_tools()
@@ -833,6 +845,6 @@ class LauncherManager:
                 continue
             member["managed"] = worker.status_dict()
             member["listening"] = True
-            if worker.running:
+            if worker.running and member.get("reachable", True):
                 member["status"] = "WORKING"
         return status

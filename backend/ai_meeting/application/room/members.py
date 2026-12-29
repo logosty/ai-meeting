@@ -120,13 +120,8 @@ class MembersMixin:
     ) -> tuple[str, int]:
         ls = _parse_dt(member["last_seen"])
         idle_s = max(0, int((now - ls).total_seconds())) if ls else 999999
-        stale_threshold = self._stale_threshold()
-        if self._is_listening(member["member_id"]):
+        if self._is_listening(member["member_id"]) or idle_s <= self._stale_threshold():
             return ("WORKING" if has_active_task else "ONLINE"), idle_s
-        if has_active_task and idle_s <= max(stale_threshold, 600):
-            return "WORKING", idle_s
-        if idle_s <= stale_threshold:
-            return "ONLINE", idle_s
         return "STALE", idle_s
 
     @staticmethod
@@ -148,16 +143,14 @@ class MembersMixin:
     def _online_members(self, conn: sqlite3.Connection, channel_id: str) -> dict[str, sqlite3.Row]:
         """派单与提醒仅选真实连接中或心跳仍在活跃窗口内的席位。"""
         now = self.clock.now()
-        stale_threshold = self._stale_threshold()
         rows = conn.execute(
             "SELECT * FROM chat_members WHERE channel_id = ? AND left_at IS NULL ORDER BY seat",
             (channel_id,),
         )
         active: dict[str, sqlite3.Row] = {}
         for row in rows:
-            ls = _parse_dt(row["last_seen"])
-            idle_s = max(0, int((now - ls).total_seconds())) if ls else 999999
-            if self._is_listening(row["member_id"]) or idle_s <= stale_threshold:
+            status, _ = self._compute_online_status(row, False, now)
+            if status != "STALE":
                 active[row["seat"]] = row
         return active
 

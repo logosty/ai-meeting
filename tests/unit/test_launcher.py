@@ -315,7 +315,7 @@ async def test_host_delegate_skips_auto_reply_and_agy_acp_soft_cancel(
     await chat.user_send(channel_id="lobby", text="SLEEP_TEST", mode="chat", target_seats=["A"])
     await _wait_until(lambda: acp_log.exists() and launcher._workers[spawned["member_id"]].running)
     res = launcher.stop_turn(member_id=spawned["member_id"])
-    assert res["stopped"] is True
+    assert res["requested"] is True and res["stopped"] is False
     await _wait_until(lambda: not launcher._workers[spawned["member_id"]].running)
     assert spawned["member_id"] in launcher._workers
 
@@ -925,7 +925,7 @@ async def test_codex_app_server_persistent_soft_interrupt_and_delegate(
     # turn/interrupt 软中断后同 PID 继续
     await chat.user_send(channel_id="lobby", text="SLEEP_TEST", mode="chat", target_seats=["A"])
     await _wait_until(lambda: launcher._workers[spawned["member_id"]].running)
-    assert launcher.stop_turn(member_id=spawned["member_id"])["stopped"] is True
+    assert launcher.stop_turn(member_id=spawned["member_id"])["requested"] is True
     await _wait_until(lambda: not launcher._workers[spawned["member_id"]].running)
 
     await chat.user_send(channel_id="lobby", text="AFTER_INT", mode="chat", target_seats=["A"])
@@ -1067,7 +1067,7 @@ async def test_kiro_acp_session_permission_and_soft_cancel(
 
     await chat.user_send(channel_id="lobby", text="SLEEP_TEST", mode="chat", target_seats=["A"])
     await _wait_until(lambda: launcher._workers[spawned["member_id"]].running)
-    assert launcher.stop_turn(member_id=spawned["member_id"])["stopped"] is True
+    assert launcher.stop_turn(member_id=spawned["member_id"])["requested"] is True
     await _wait_until(lambda: not launcher._workers[spawned["member_id"]].running)
 
     await chat.user_send(channel_id="lobby", text="FOLLOWUP", mode="chat", target_seats=["A"])
@@ -1737,9 +1737,9 @@ async def test_host_interrupt_seat_and_manual_stop_task(
     original = await chat.user_send(channel_id="lobby", text="停不下来的任务", mode="qa", target_seats=["C"])
     await _wait_until(lambda: launcher._workers[c["member_id"]].running)
     res = await launcher.interrupt_seat(channel_id="lobby", seat="C", binding=host["binding"])
-    assert res["stopped"] is True
+    assert res["requested"] is True and res["stopped"] is False
     await _wait_until(lambda: not launcher._workers[c["member_id"]].running)
-    assert any("主持 A 席中止了 C 席" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
+    assert any("主持 A 席已请求停止 C 席" in m["content"] for m in chat.get_public_history(channel_id="lobby")["messages"])
     assert any("已手动停止，等待新指示" in e["detail"] for e in launcher.read_logs(member_id=c["member_id"])["entries"])
     # 稍等片刻确认不会自动重新领取同一任务
     await asyncio.sleep(0.25)

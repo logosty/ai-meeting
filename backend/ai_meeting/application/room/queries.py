@@ -74,18 +74,25 @@ class QueriesMixin:
                 for r in removed_rows
             ]
             threads = conn.execute(
-                "SELECT thread_id, kind, phase, host_seat, topic FROM chat_threads "
+                "SELECT thread_id, kind, phase, host_seat, topic, parent_task_id FROM chat_threads "
                 "WHERE channel_id = ? AND status = 'ACTIVE' ORDER BY created_at DESC",
                 (channel_id,),
             ).fetchall()
             task_map = {}
+            positions = {}
             for task in conn.execute(
-                """SELECT t.thread_id, t.task_id, t.assignee_seat AS seat, t.execution_state
+                """SELECT t.thread_id, t.task_id, t.assignee_seat AS seat, t.execution_state, t.state
                    FROM chat_thread_tasks t JOIN chat_threads h ON t.thread_id = h.thread_id
                    WHERE h.channel_id = ? AND h.status = 'ACTIVE' AND t.round_num = h.round_num
-                   AND t.phase = h.phase ORDER BY t.rowid""", (channel_id,)
+                   AND t.phase = h.phase ORDER BY t.priority_seq DESC, t.created_at, t.rowid""", (channel_id,)
             ):
-                task_map.setdefault(task["thread_id"], []).append(dict(task))
+                item = dict(task)
+                position = 0
+                if item.pop("state") == "PENDING" and task["execution_state"] == "QUEUED":
+                    seat = task["seat"]
+                    position = positions[seat] = positions.get(seat, 0) + 1
+                item["queue_position"] = position
+                task_map.setdefault(task["thread_id"], []).append(item)
             return {
                 "channel": {
                     "host_seat": host_seat,
@@ -138,6 +145,7 @@ class QueriesMixin:
                     "seat": m["seat"],
                     "display_name": m["display_name"],
                     "status": m["online_status"],
+                    "reachable": m["online_status"] != "STALE",
                     "idle_s": m["idle_seconds"],
                     "is_host": m["is_host"],
                     "tags": m["tags"],
@@ -161,6 +169,7 @@ class QueriesMixin:
                     "phase": t["phase"],
                     "host_seat": t["host_seat"],
                     "topic": t["topic"][:80],
+                    "parent_task_id": t["parent_task_id"],
                     "tasks": t["tasks"],
                 }
                 for t in st["threads"]

@@ -21,6 +21,7 @@ from ai_meeting.launcher.command_guard import wait_workspace_idle, workspace_bus
 from ai_meeting.domain.errors import MeetingError
 from ai_meeting.storage.logs import rotate_if_needed
 from ai_meeting.launcher.adapters import BaseCliAdapter, BasePersistentSession, TurnResult
+from ai_meeting.launcher.progress import TurnProgress
 from ai_meeting.launcher.runtime import _build_runtime_path
 from ai_meeting.launcher.usage import accumulate_usage, normalize_turn_usage
 
@@ -96,7 +97,9 @@ class SeatWorker:
         self._cli_session: BasePersistentSession | None = None
         self._first_turn_sent: bool = False
         self._last_sent_roster: str = ""
+        self.progress = TurnProgress()
         self._usage_total: dict[str, Any] = {}
+        self._turn_usage: dict[str, Any] = {}
         self._kiro_messages_path: Path | None = None
         self._pending_cwd_reload: bool = False
         self._warmup_task: asyncio.Task[None] | None = None
@@ -138,11 +141,13 @@ class SeatWorker:
             "effort": self.preset.get("effort", ""),
             "cwd": self.cwd,
             "running": self.running,
-            "phase": self.phase,
+            **self.progress.snapshot(),
+            "phase": "正在停止本轮…" if self.progress.stop_state == "STOPPING" else self.phase,
             "last_error": self.last_error,
             "cli_session_id": self.cli_session_id,
             "resume_command": self.adapter.resume_command(self.cli_session_id),
             "usage": dict(self._usage_total) if self._usage_total else None,
+            "turn_usage": dict(self._turn_usage) or None,
         }
 
     def stop_turn(self, *, reason: str = "manual") -> bool:
@@ -150,8 +155,10 @@ class SeatWorker:
         if self._cancel_event is not None and self.running:
             new_pri = self._CANCEL_PRIORITY.get(reason, 20)
             cur_pri = self._CANCEL_PRIORITY.get(self._cancel_reason, 0)
-            if new_pri >= cur_pri:
-                self._cancel_reason = reason
+            if self._cancel_event.is_set() and new_pri <= cur_pri:
+                return False
+            self._cancel_reason = reason
+            self.progress.stop_state = "STOPPING"
             self._cancel_event.set()
             if reason == "redirect":
                 self.phase = "收到新指令，正在切换…"
@@ -298,8 +305,9 @@ class SeatWorker:
             cli_session_id=self.cli_session_id,
             cached_kiro_path=self._kiro_messages_path,
         )
-        accumulate_usage(self._usage_total, turn_usage, skipped=skipped)
-        return turn_usage
+        self._turn_usage = turn_usage or self._turn_usage
+        accumulate_usage(self._usage_total, self._turn_usage, skipped=skipped)
+        return self._turn_usage
 
     def _clear_session(self) -> None:
         self.session_path.unlink(missing_ok=True)
@@ -510,6 +518,9 @@ class SeatWorker:
         self._active_thread_id = active_thread_id
         self._active_task_id = active_task_id
         self.running = True
+        self._turn_usage = {}
+        self.progress.begin(lambda seconds: self._append_log("warning", f"本轮已 {seconds} 秒无进展，请核对工具状态"))
+        failed = False
         self.last_error = ""
         self.phase = phase
         stop = asyncio.Event()
@@ -530,6 +541,7 @@ class SeatWorker:
                 if not await wait_workspace_idle(self.cwd, cancel_event=cancel_event):
                     return TurnResult(cancelled=True, status="CANCELLED"), self._cancel_reason
                 self.phase = phase
+            self.progress.touch()
             turn = await session.send_turn(
                 prompt=prompt, on_event=self._on_adapter_event, cancel_event=cancel_event,
             )
@@ -542,6 +554,7 @@ class SeatWorker:
             self._first_turn_sent = not self._pending_cwd_reload
             return turn, self._cancel_reason
         except Exception as exc:
+            failed = True
             self.last_error = str(exc)
             self._append_log("error", f"执行轮次失败：{exc}")
             old, self._cli_session = self._cli_session, None
@@ -554,13 +567,14 @@ class SeatWorker:
                     self._append_log("error", f"回收 CLI 会话失败：{close_error}")
             return None, self._cancel_reason
         finally:
+            self._cancel_event = None
             stop.set()
             keepalive.cancel()
             sentinel.cancel()
             await asyncio.gather(keepalive, sentinel, return_exceptions=True)
+            self.progress.finish(failed=failed)
             self.running = False
             self.phase = ""
-            self._cancel_event = None
             self._cancel_reason = ""
             self._active_thread_id = ""
             self._active_task_id = ""
@@ -672,6 +686,14 @@ class SeatWorker:
 
     async def _on_adapter_event(self, entry: dict[str, Any]) -> None:
         kind = str(entry.get("kind") or "raw")
+        if kind != "raw":
+            self.progress.touch()
+        if entry.get("usage") and self.adapter.tool != "kiro":
+            usage, _ = normalize_turn_usage(self.adapter.tool, entry["usage"])
+            if usage:
+                self._turn_usage = usage
+        if kind == "progress":
+            return
         detail = str(entry.get("detail") or "")
         if kind == "tool":
             tool_name = str(entry.get("tool") or "tool")
@@ -841,6 +863,11 @@ class SeatWorker:
                     )
                 if self.stopped:
                     break
+                # 每轮只结算一次，已上报用量的中断轮次也计入累计值。
+                turn_usage = {}
+                if turn and (not turn.cancelled or turn.usage or self._turn_usage):
+                    skipped = action == "MESSAGE" and pending_task_retry is None and self._is_skip_reply(turn.response)
+                    turn_usage = self._record_turn_usage(turn, skipped=skipped)
                 after_msg_seq, after_delegates = self.chat.latest_member_activity(self.channel_id, self.seat)
                 if active_task_id:
                     # 即使模型与中断同时返回，也由库内状态决定能否交卷。
@@ -879,7 +906,13 @@ class SeatWorker:
                         if cancel_reason not in ("removed", "dissolve"):
                             continue
                 if turn is None:
-                    # 普通消息仍由未确认消息重投机制重试。
+                    # 停止或长时间无进展后发生异常时，禁止自动重放可能引发写入的消息。
+                    if action == "MESSAGE" and (self.progress.warned or cancel_reason):
+                        if not self._safe_ack_messages(batch_seqs):
+                            break
+                        self.last_error = f"{self.last_error}；未自动重试，请核对已执行的操作"
+                        self._append_log("warning", self.last_error)
+                        continue
                     await asyncio.sleep(1.0)
                     continue
                 if turn.cancelled:
@@ -946,12 +979,6 @@ class SeatWorker:
                         self._append_log("worker", "AI 已执行离席指令，托管结束")
                         break
 
-                is_skip = (
-                    action == "MESSAGE"
-                    and pending_task_retry is None
-                    and self._is_skip_reply(turn.response)
-                )
-                turn_usage = self._record_turn_usage(turn, skipped=is_skip)
                 state = self._read_session()
                 if action == "TASK":
                     task_id = event["task_id"]

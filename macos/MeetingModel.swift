@@ -92,9 +92,18 @@ struct UsageInfo: Decodable, Equatable {
 
 struct ManagedInfo: Decodable, Equatable {
     let preset_id, preset_name, tool, model, cwd, phase, last_error, cli_session_id, resume_command: String
+    let turn_id, stop_state, last_progress_at: String?
+    let elapsed_seconds, idle_seconds: Int?
+    let stalled: Bool?
+    var stopping: Bool { stop_state == "STOPPING" }
+    var lastProgress: Date? { last_progress_at.flatMap(SharedISO8601.parse) }
+    var elapsed: String {
+        let seconds = elapsed_seconds ?? 0
+        return String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
     let effort: String?
     let running: Bool
-    let usage: UsageInfo?
+    let usage, turn_usage: UsageInfo?
 }
 
 struct CliPreset: Decodable, Equatable, Identifiable {
@@ -160,15 +169,19 @@ struct Member: Decodable, Equatable, Identifiable {
     let member_id: String?
     let seat, display_name, status: String
     let is_host: Bool
-    let listening: Bool?
+    let listening, reachable: Bool?
     let tags, defaults: [String]
     let managed: ManagedInfo?
     var id: String { seat }
     var isListening: Bool { listening == true || managed != nil }
     var isRunningTurn: Bool { managed?.running == true }
-    var active: Bool { status != "STALE" || isListening }
+    var active: Bool { reachable ?? (status != "STALE") }
     var statusLabel: String {
+        if !active { return "心跳超时 · 暂时无法接收提醒" }
         if let managed {
+            if managed.stopping { return "正在停止…" }
+            if managed.stop_state == "FAILED" { return "停止失败，请查看日志" }
+            if managed.stop_state == "STOPPED" && !managed.running { return "本轮已结束 · 托管待命" }
             if !managed.phase.isEmpty { return managed.phase }
             if managed.running { return "执行中 · 托管" }
         }
@@ -180,6 +193,8 @@ struct Member: Decodable, Equatable, Identifiable {
         return "已断开 · 心跳超时"
     }
     var statusColor: Color {
+        if !active { return .gray }
+        if managed?.stalled == true || managed?.stopping == true { return .orange }
         if let managed, !managed.running, !managed.phase.isEmpty { return .orange }
         if status == "WORKING" || isRunningTurn { return ink }
         if isListening { return mint }
@@ -196,6 +211,7 @@ struct RemovedSeat: Decodable, Equatable, Identifiable {
 
 struct SeatTask: Decodable, Equatable, Identifiable {
     let task_id, seat, execution_state: String
+    let queue_position: Int?
     var id: String { task_id }
     var canResume: Bool { execution_state == "PAUSED" || execution_state == "FAILED" }
     var title: String {
@@ -215,6 +231,7 @@ struct SeatTask: Decodable, Equatable, Identifiable {
 
 struct Job: Decodable, Equatable, Identifiable {
     let tasks: [SeatTask]?
+    let parent_task_id: String?
     let thread_id, topic, kind, phase: String
     var id: String { thread_id }
     var stage: String {
@@ -274,7 +291,8 @@ struct Receipt: Decodable {
     let join_prompt: String?
     let seat: String?
     let display_name: String?
-    let stopped: Bool?
+    let stopped, requested: Bool?
+    let stop_state: String?
     let started: Bool?
     let workspace_path: String?
     let reloaded: Int?
@@ -309,7 +327,7 @@ enum LocalPaths {
     }
 }
 
-// 单个子进程与窗口同寿命。串行读写，避免并发刷新和派单串线。
+// 每个通道独占一个按需启动的桥接进程，通道内部串行读写。
 actor Client {
     private var process: Process?
     private var input: FileHandle?
@@ -481,6 +499,9 @@ struct Draft {
 
 @MainActor final class Meeting: ObservableObject {
     private let client = Client()
+    private let controlClient = Client()
+    private let queryClient = Client()
+    @Published private(set) var controlling = Set<String>()
     // 额度查询可能等待外部 CLI，避免占用聊天与派单的串行通道。
     let quotaClient = Client()
     let kiroQuotaClient = Client()
@@ -904,25 +925,58 @@ struct Draft {
     }
 
     func stopTurn(_ member: Member) {
-        guard let mid = member.member_id else { return }
-        perform("stop-turn", ["member_id": mid]) { receipt in
-            self.toast(receipt.stopped == true ? "已停止 \(member.seat) 席本轮执行" : "当前无运行中的轮次")
+        guard let mid = member.member_id, let info = member.managed, info.running, !info.stopping,
+              let turn = info.turn_id, !turn.isEmpty else { return }
+        control("stop-turn", ["member_id": mid, "turn_id": turn], key: turn) { receipt in
+            if receipt.requested == true || receipt.stop_state == "STOPPING" {
+                self.toast("已请求停止 \(member.seat) 席，等待轮次结束")
+            } else if receipt.stop_state == "FAILED" {
+                self.error = "停止失败，请查看席位日志"
+            } else {
+                self.toast("该轮次已结束")
+            }
         }
+    }
+
+    func cancelJob(_ job: Job) {
+        control("cancel", ["thread_id": job.id], key: job.id) { _ in self.toast("已取消任务") }
+    }
+
+    private func control(_ op: String, _ params: [String:Any], key: String,
+                         success: @escaping (Receipt) -> Void) {
+        guard !serviceStopped, controlling.insert(key).inserted else { return }
+        let generation = serviceGeneration
+        Task {
+            defer { controlling.remove(key) }
+            do {
+                let data = try JSONSerialization.data(withJSONObject: [op, params])
+                let receipt = try await controlClient.call(data, as: Receipt.self)
+                guard generation == serviceGeneration else { return }
+                success(receipt)
+            } catch {
+                if generation == serviceGeneration { self.error = error.localizedDescription }
+            }
+            await refresh()
+        }
+    }
+
+    func move(_ task: SeatTask, _ direction: String) {
+        perform("move-task", ["task_id": task.id, "direction": direction])
     }
 
     func fetchLogs(memberId: String) async throws -> MemberLogsResponse {
         let data = try JSONSerialization.data(withJSONObject: ["member-logs", ["member_id": memberId, "limit": 120]])
-        return try await client.call(data, as: MemberLogsResponse.self)
+        return try await queryClient.call(data, as: MemberLogsResponse.self)
     }
 
     func fetchModels(tool: String = "agy", refresh: Bool = false) async throws -> [CliModelOption] {
         let data = try JSONSerialization.data(withJSONObject: ["cli-models", ["tool": tool, "refresh": refresh]])
-        return try await client.call(data, as: CliModelsResponse.self).models ?? []
+        return try await queryClient.call(data, as: CliModelsResponse.self).models ?? []
     }
 
     func refreshAllModels() async throws -> [String: [CliModelOption]] {
         let data = try JSONSerialization.data(withJSONObject: ["cli-models", ["tool": "", "refresh": true]])
-        let response = try await client.call(data, as: CliModelsResponse.self)
+        let response = try await queryClient.call(data, as: CliModelsResponse.self)
         await refresh(start: false)
         return response.models_by_tool ?? [:]
     }

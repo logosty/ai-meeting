@@ -168,16 +168,22 @@ async def test_stale_working_seat_excluded_from_dispatch(tmp_path: Path) -> None
     await svc.contact_seat(binding=ba, to_seat="B", content="长任务", delegate=True, channel_id="c1")
     await svc.wait_next(channel_id="c1", binding=bb, wait_seconds=1)
 
-    # 200s 无心跳：A 保持在线（刚刷新），B 仍显示 WORKING 但不可新派单
-    clk.advance(200)
+    # 工作中席位和派单路由使用相同心跳边界。
+    clk.advance(svc._stale_threshold())
+    member = next(m for m in svc.get_public_status("c1")["online_members"] if m["seat"] == "B")
+    assert member["status"] == "WORKING" and member["reachable"]
+    clk.advance(1)
     await svc.wait_next(channel_id="c1", binding=ba, wait_seconds=1)
     st = svc.get_public_status("c1")
     by_seat = {m["seat"]: m["status"] for m in st["online_members"]}
     assert by_seat["A"] == "ONLINE"
-    assert by_seat["B"] == "WORKING"
+    assert by_seat["B"] == "STALE"
+    assert not next(m["reachable"] for m in st["online_members"] if m["seat"] == "B")
 
     with pytest.raises(MeetingError):
         await svc.contact_seat(binding=ba, to_seat="B", content="不应误派", channel_id="c1")
+    await svc.wait_next(channel_id="c1", binding=bb, wait_seconds=1)
+    assert "B" in (await svc.user_send(channel_id="c1", text="已恢复", target_seats=["B"]))["notified"]
 
 
 @pytest.mark.asyncio

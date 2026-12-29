@@ -338,6 +338,8 @@ class CodexAppServerSession(BasePersistentSession):
                         continue
 
                     params = msg.get("params") or {}
+                    if method in ("turn/started", "item/started", "item/completed") or method.endswith("/delta"):
+                        await _emit({"kind": "progress"})
                     if method == "turn/started":
                         _capture_turn_id(params.get("turn"))
                     elif method == "item/agentMessage/delta":
@@ -432,6 +434,7 @@ class CodexAppServerSession(BasePersistentSession):
                         usage = params.get("tokenUsage") or params.get("usage")
                         if isinstance(usage, dict):
                             result.usage = usage
+                            await _emit({"kind": "progress", "usage": usage})
                     elif method == "error":
                         err_obj = params.get("error") or params
                         err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)

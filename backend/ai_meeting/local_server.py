@@ -20,7 +20,7 @@ from ai_meeting.launcher import LauncherManager
 from ai_meeting.storage.database import Database
 from ai_meeting.storage.logs import rotate_if_needed
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
 
 async def rotate_server_log(path: Path) -> None:
@@ -76,7 +76,7 @@ async def serve() -> None:
         "remove": chat.remove_member, "reinvite": chat.reinvite_seat,
         "release": chat.release_removed_seat,
         "status": chat.get_public_status, "history": chat.get_public_history,
-        "post": chat.user_send, "resume-task": chat.resume_task, "host": chat.set_channel_host,
+        "post": chat.user_send, "resume-task": chat.resume_task, "move-task": chat.move_task, "host": chat.set_channel_host,
         "ide-tags": chat.set_ide_default_tags,
         "tags": chat.set_seat_tags, "discussion": chat.set_free_discussion,
         "host-spawn": chat.set_allow_host_spawn,
@@ -161,6 +161,8 @@ async def serve() -> None:
                     if op == "status" and args.get("desktop") and isinstance(result, dict):
                         await launcher.refresh_system_proxy()
                         launcher.enrich_status(result)
+                    elif op == "status" and isinstance(result, dict):
+                        launcher.add_turn_status(result)
                     elif op == "remove" and isinstance(result, dict):
                         removed_mid = result.get("member_id")
                         if removed_mid:

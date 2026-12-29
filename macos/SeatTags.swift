@@ -119,6 +119,29 @@ struct MembersSection: View {
                     }
                 }
                 if let managed = person.managed {
+                    if managed.running || managed.lastProgress != nil {
+                        HStack(spacing: 5) {
+                            Text(managed.running ? "已用时" : "上轮用时")
+                            Text(managed.elapsed).monospacedDigit()
+                            Spacer(minLength: 0)
+                            if let progress = managed.lastProgress {
+                                Text("进展")
+                                Text(progress, style: .time).help("最后一次模型或工具进展")
+                            }
+                        }.font(.caption2).foregroundColor(.secondary)
+                    }
+                    if let usage = managed.turn_usage, usage.hasData {
+                        Text((managed.running ? "本轮 · " : "上轮 · ") + usage.compactText)
+                            .font(.caption2).foregroundColor(.secondary).help(usage.detailTooltip)
+                    }
+                    if let usage = managed.usage, usage.hasData {
+                        Text("席位累计 · \(usage.compactText)")
+                            .font(.caption2).foregroundColor(.secondary).help(usage.detailTooltip)
+                    }
+                    if managed.stalled == true {
+                        Label("\(managed.idle_seconds ?? 0) 秒无新进展，请检查日志", systemImage: "clock.badge.exclamationmark")
+                            .font(.caption).foregroundColor(.orange)
+                    }
                     if !managed.last_error.isEmpty {
                         Label(managed.last_error, systemImage: "exclamationmark.triangle")
                             .font(.caption).foregroundColor(.orange)
@@ -143,11 +166,12 @@ struct MembersSection: View {
                         Button { m.panel = .logs(mid, "\(person.seat) · \(person.display_name)") } label: {
                             HStack(spacing:3) { Image(systemName:"doc.plaintext"); Text("日志").lineLimit(1) }
                         }.buttonStyle(.plain).foregroundColor(.secondary).fixedSize().help("查看托管执行日志")
-                        if person.isRunningTurn {
+                        if let info = person.managed, info.running {
+                            let stopping = info.stopping || m.controlling.contains(info.turn_id ?? "")
                             Button { m.stopTurn(person) } label: {
-                                HStack(spacing:3) { Image(systemName:"stop.circle"); Text("停止").lineLimit(1) }
+                                HStack(spacing:3) { Image(systemName:"stop.circle"); Text(stopping ? "停止中" : "停止").lineLimit(1) }
                                     .foregroundColor(.orange)
-                            }.buttonStyle(.plain).fixedSize().help("停止本轮执行（保持在线）").disabled(m.busy)
+                            }.buttonStyle(.plain).fixedSize().help("停止本轮执行（保持在线）").disabled(stopping || !m.connected || info.turn_id == nil)
                         }
                     }
                     Spacer(minLength:0)

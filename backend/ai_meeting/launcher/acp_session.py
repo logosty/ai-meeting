@@ -364,6 +364,8 @@ class AcpPersistentSession(BasePersistentSession):
                     if msg.get("method") == "session/update":
                         update = (msg.get("params") or {}).get("update") or {}
                         utype = str(update.get("sessionUpdate") or "")
+                        if utype in ("agent_message_chunk", "agent_thought_chunk", "plan", "usage_update"):
+                            await _emit({"kind": "progress", "usage": update.get("usage")})
                         if utype == "agent_message_chunk":
                             content = update.get("content") or {}
                             if isinstance(content, dict) and content.get("type", "text") == "text":

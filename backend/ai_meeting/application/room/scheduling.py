@@ -86,6 +86,34 @@ class SchedulingMixin:
             self._release_task_leases([task_id])
             return outcome
 
+    async def move_task(self, *, channel_id: str, task_id: str, direction: str) -> dict:
+        """按实际领取顺序在本席队列中移动一位，已领取的任务不能移动。"""
+        if direction not in ("up", "down"):
+            raise MeetingError(ErrorCode.INVALID_PAYLOAD, "移动方向必须是 up 或 down。")
+        with self.db.write() as conn:
+            rows = conn.execute(
+                """SELECT t.task_id FROM chat_thread_tasks t JOIN chat_threads h ON h.thread_id = t.thread_id
+                   WHERE t.channel_id = ? AND t.assignee_seat = (
+                       SELECT assignee_seat FROM chat_thread_tasks WHERE task_id = ? AND channel_id = ?
+                   ) AND h.status = 'ACTIVE' AND t.phase = h.phase AND t.round_num = h.round_num
+                   AND t.state = 'PENDING' AND t.execution_state = 'QUEUED'
+                   ORDER BY t.priority_seq DESC, t.created_at, t.rowid""",
+                (channel_id, task_id, channel_id),
+            )
+            ids = [row["task_id"] for row in rows]
+            if task_id not in ids:
+                raise MeetingError(ErrorCode.TASK_INACTIVE, "任务已移出本频道待办队列，请刷新。", http_status=409)
+            index = ids.index(task_id)
+            dest = index + (-1 if direction == "up" else 1)
+            if not 0 <= dest < len(ids):
+                return {"ok": True, "task_id": task_id, "queue_position": index + 1, "changed": False}
+            ids[index], ids[dest] = ids[dest], ids[index]
+            # 紧凑重排现有优先级，后续紧急任务的频道序号仍高于整条队列。
+            conn.executemany("UPDATE chat_thread_tasks SET priority_seq = ? WHERE task_id = ?",
+                             ((len(ids) - i, tid) for i, tid in enumerate(ids)))
+        await self._after_commit(channel_id)
+        return {"ok": True, "task_id": task_id, "queue_position": dest + 1, "changed": True}
+
     async def resume_task(self, *, channel_id: str, task_id: str) -> dict:
         """显式恢复已暂停或失败的任务，保留原任务编号与上下文。"""
         with self.db.write() as conn:
