@@ -366,6 +366,64 @@ enum Panel: Identifiable {
     var id: String { String(describing: self) }
 }
 
+enum AppSection: Equatable {
+    case chat, feishu
+}
+
+struct FeishuRouteRule: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var enabled: Bool
+    var prefixes: [String]
+    var channel_id: String
+    var preset_id: String
+    var timeout_sec: Int
+    var readonly_only: Bool
+    var prompt_prefix: String
+}
+
+struct FeishuBotConfig: Codable, Equatable {
+    var enabled: Bool
+    var profile: String
+    var bot_name: String
+    var lark_cli_bin: String
+    var default_channel_id: String
+    var default_preset_id: String
+    var default_timeout_sec: Int
+    var max_reply_chars: Int
+    var max_message_age_sec: Int
+    var reply_in_thread: Bool
+    var admin_open_ids: [String]
+    var readonly_open_ids: [String]
+    var routes: [FeishuRouteRule]
+}
+
+struct FeishuEventRecord: Decodable, Equatable, Identifiable {
+    let ts, message_id, sender_open_id, chat_type, text_preview: String
+    let route_name, preset_name, channel_id, seat, thread_id, status, error: String
+    var id: String { "\(ts)|\(message_id)" }
+    var shortTime: String {
+        guard let date = SharedISO8601.parse(ts) else { return "" }
+        return date.formatted(date: .omitted, time: .shortened)
+    }
+}
+
+struct FeishuBotStatus: Decodable, Equatable {
+    let ok: Bool
+    let running: Bool
+    let ready: Bool
+    let pid: Int
+    let last_error: String
+    let started_at: Double
+    let restart_count: Int
+    let active_tasks: Int
+    let lark_cli_available: Bool
+    let bound_app_id: String?
+    let bot_ready: Bool?
+    let config: FeishuBotConfig
+    let recent_events: [FeishuEventRecord]
+}
+
 enum Mode: String, CaseIterable {
     case chat, qa, discuss, review, blind
     var title: String {
@@ -437,6 +495,9 @@ struct Draft {
     @Published var busy = false
     @Published var serviceStopped = false
     @Published var panel: Panel?
+    @Published var activeSection: AppSection = .chat
+    @Published var feishuStatus: FeishuBotStatus?
+    @Published var feishuBusy = false
     @Published var error: String?
     @Published var connectionError: String?
     @Published var notice: String?
@@ -559,7 +620,7 @@ struct Draft {
     }
 
     func delete(_ target: Room) {
-        guard connected, !busy, target.id != "lobby", countdown[target.id] == nil,
+        guard connected, !busy, target.id != "lobby", target.id != "bot", countdown[target.id] == nil,
               let seq = target.latest_seq else { return }
         guard target.active_members == 0 && target.active_threads == 0 else {
             toast("请先让成员离席并结束任务，再删除频道")
@@ -600,6 +661,7 @@ struct Draft {
     }
 
     func select(_ value: String) {
+        activeSection = .chat
         guard room != value, !busy, countdown[value] == nil else { return }
         drafts[room] = draft
         room = value
@@ -607,6 +669,112 @@ struct Draft {
         snapshot = nil
         search = ""
         Task { await refresh() }
+    }
+
+    func openFeishuSection() {
+        activeSection = .feishu
+        if connected {
+            Task { await refreshFeishuStatus() }
+        }
+    }
+
+    func jumpToChannel(_ channelId: String) {
+        let target = rooms.contains(where: { $0.id == channelId }) ? channelId : "lobby"
+        select(target)
+    }
+
+    func refreshFeishuStatus() async {
+        guard !serviceStopped else { return }
+        do {
+            let data = try JSONSerialization.data(withJSONObject: ["feishu-status", [:]])
+            let status = try await client.call(data, as: FeishuBotStatus.self)
+            if feishuStatus != status { feishuStatus = status }
+        } catch {
+            // 仅静默忽略轮询期的偶发失败，手动操作会弹窗报错。
+        }
+    }
+
+    func startFeishuBot() {
+        guard connected, !feishuBusy else { return }
+        feishuBusy = true
+        Task {
+            defer { feishuBusy = false }
+            do {
+                let data = try JSONSerialization.data(withJSONObject: ["feishu-start", [:]])
+                feishuStatus = try await client.call(data, as: FeishuBotStatus.self)
+                toast("飞书 Bot 长连接已启动")
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func stopFeishuBot() {
+        guard connected, !feishuBusy else { return }
+        feishuBusy = true
+        Task {
+            defer { feishuBusy = false }
+            do {
+                let data = try JSONSerialization.data(withJSONObject: ["feishu-stop", [:]])
+                feishuStatus = try await client.call(data, as: FeishuBotStatus.self)
+                toast("飞书 Bot 已停止")
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func restartFeishuBot() {
+        guard connected, !feishuBusy else { return }
+        feishuBusy = true
+        Task {
+            defer { feishuBusy = false }
+            do {
+                let data = try JSONSerialization.data(withJSONObject: ["feishu-restart", [:]])
+                feishuStatus = try await client.call(data, as: FeishuBotStatus.self)
+                toast("飞书 Bot 正在重新连接")
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func saveFeishuConfig(_ config: FeishuBotConfig) async -> Bool {
+        guard connected, !feishuBusy else { return false }
+        feishuBusy = true
+        defer { feishuBusy = false }
+        do {
+            let encoded = try JSONEncoder().encode(config)
+            let obj = try JSONSerialization.jsonObject(with: encoded)
+            let data = try JSONSerialization.data(withJSONObject: ["feishu-save-config", ["config": obj]])
+            feishuStatus = try await client.call(data, as: FeishuBotStatus.self)
+            toast("飞书 Bot 配置已保存")
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    func bindFeishuCredentials(profile: String, appId: String, appSecret: String, brand: String = "feishu") async -> Bool {
+        guard connected, !feishuBusy else { return false }
+        feishuBusy = true
+        defer { feishuBusy = false }
+        do {
+            let args: [String: Any] = [
+                "profile": profile,
+                "app_id": appId,
+                "app_secret": appSecret,
+                "brand": brand,
+            ]
+            let data = try JSONSerialization.data(withJSONObject: ["feishu-bind-credentials", args])
+            feishuStatus = try await client.call(data, as: FeishuBotStatus.self)
+            toast("已安全写入本机 lark-cli 凭据库")
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
     }
 
     func refresh(start: Bool = false) async {
@@ -630,6 +798,7 @@ struct Draft {
             if rooms != response.rooms { rooms = response.rooms }
             if response.state.channel_id != id { select(response.state.channel_id); return }
             if snapshot != response { snapshot = response }
+            await refreshFeishuStatus()
         } catch {
             if generation == serviceGeneration && room == id {
                 let text = error.localizedDescription

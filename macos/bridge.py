@@ -79,6 +79,7 @@ def dispatch(root, op, args):
         "discussion", "host-spawn", "end", "post", "cancel", "resume-task", "remove", "reinvite", "release",
         "workspace", "global-workspace", "cli-presets", "presets", "cli-models", "save-preset", "delete-preset",
         "spawn", "dismiss", "interrupt", "stop-turn", "member-logs", "proxy-config",
+        "feishu-status", "feishu-save-config", "feishu-bind-credentials", "feishu-start", "feishu-stop", "feishu-restart",
     }:
         raise ValueError("不支持的操作")
     if op in {"spawn", "dismiss", "interrupt"}:

@@ -5,7 +5,13 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from ai_meeting.application.room.rules import DEFAULT_CHANNEL_ID, DEFAULT_CHANNEL_NAME
+from ai_meeting.application.room.rules import (
+    BOT_CHANNEL_ID,
+    BOT_CHANNEL_NAME,
+    DEFAULT_CHANNEL_ID,
+    DEFAULT_CHANNEL_NAME,
+    FIXED_CHANNEL_IDS,
+)
 from ai_meeting.domain.enums import ErrorCode
 from ai_meeting.domain.errors import MeetingError
 
@@ -42,12 +48,29 @@ class ChannelsMixin:
     def ensure_default_channel(self) -> None:
         with self.db.write() as conn:
             self._ensure_channel_in_tx(conn, DEFAULT_CHANNEL_ID, DEFAULT_CHANNEL_NAME)
+            self._ensure_channel_in_tx(
+                conn,
+                BOT_CHANNEL_ID,
+                BOT_CHANNEL_NAME,
+                "外部机器人专用常驻聊天室，承接飞书 Bot 默认消息与自动调度任务。",
+            )
 
     def list_channels(self, *, desktop: bool = False) -> list[dict[str, Any]]:
         self.ensure_default_channel()
         with self.db.read() as conn:
             rows = conn.execute(
-                "SELECT channel_id, name, description, created_at, free_discussion, free_discussion_limit, next_seq FROM chat_channels ORDER BY created_at ASC"
+                """
+                SELECT channel_id, name, description, created_at, free_discussion, free_discussion_limit, next_seq
+                FROM chat_channels
+                ORDER BY
+                    CASE channel_id
+                        WHEN ? THEN 0
+                        WHEN ? THEN 1
+                        ELSE 2
+                    END,
+                    created_at ASC
+                """,
+                (DEFAULT_CHANNEL_ID, BOT_CHANNEL_ID),
             ).fetchall()
             out = []
             for r in rows:
@@ -152,8 +175,9 @@ class ChannelsMixin:
 
     async def delete_channel(self, *, channel_id: str, created_at: str, latest_seq: int) -> dict[str, Any]:
         """删除指定的空闲频道及其关联记录。"""
-        if channel_id == DEFAULT_CHANNEL_ID:
-            raise MeetingError(ErrorCode.FORBIDDEN, "主聊天室不能删除。", http_status=409)
+        if channel_id in FIXED_CHANNEL_IDS:
+            label = DEFAULT_CHANNEL_NAME if channel_id == DEFAULT_CHANNEL_ID else BOT_CHANNEL_NAME
+            raise MeetingError(ErrorCode.FORBIDDEN, f"{label}不能删除。", http_status=409)
         with self.db.write() as conn:
             # 撤销期内若换了同号频道、出现新消息或有人入席，不能沿用旧的删除意图。
             channel = conn.execute(

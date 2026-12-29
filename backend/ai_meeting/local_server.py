@@ -15,6 +15,7 @@ from ai_meeting.application.chatroom import ChatRoomService
 from ai_meeting.config import AppConfig
 from ai_meeting.domain.enums import ErrorCode
 from ai_meeting.domain.errors import MeetingError
+from ai_meeting.feishu import FeishuBotManager
 from ai_meeting.launcher import LauncherManager
 from ai_meeting.storage.database import Database
 from ai_meeting.storage.logs import rotate_if_needed
@@ -52,6 +53,8 @@ async def serve() -> None:
     chat.recover_interruptions()
     launcher = LauncherManager(chat=chat, config=cfg)
     launcher.start_background_tasks()
+    feishu = FeishuBotManager(chat=chat, launcher=launcher, config=cfg)
+    feishu.start_if_enabled()
     async def update_channel_workspace(channel_id: str, workspace_path: str = ""):
         res = chat.set_channel_workspace(channel_id=channel_id, workspace_path=workspace_path)
         res["reloaded"] = await launcher.sync_channel_workspace(channel_id)
@@ -97,6 +100,12 @@ async def serve() -> None:
         "stop-turn": launcher.stop_turn,
         "member-logs": member_logs,
         "proxy-config": launcher.set_proxy_config,
+        "feishu-status": feishu.get_status,
+        "feishu-save-config": feishu.save_config,
+        "feishu-bind-credentials": feishu.bind_credentials,
+        "feishu-start": feishu.start,
+        "feishu-stop": feishu.stop,
+        "feishu-restart": feishu.restart,
     }
     stop = asyncio.Event()
     explicit_stop = False
@@ -190,6 +199,7 @@ async def serve() -> None:
     finally:
         log_task.cancel()
         await asyncio.gather(log_task, return_exceptions=True)
+        await feishu.shutdown()
         await launcher.shutdown()
         socket_path.unlink(missing_ok=True)
         lock.close()

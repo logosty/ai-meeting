@@ -141,53 +141,58 @@ struct Workspace: View {
         HStack(spacing: 0) {
             sidebar.frame(width: 213)
             Divider()
-            VStack(spacing: 0) {
-                header
-                Divider()
-                if let problem = m.connectionError {
-                    HStack {
-                        Label(problem, systemImage: m.serviceStopped ? "pause.circle" : "exclamationmark.triangle")
-                        Spacer()
-                        if m.serviceStopped {
-                            Button("启动服务") { m.startService() }.disabled(m.busy)
-                        } else {
-                            Button("重新连接") { Task { await m.refresh(start:true) } }
-                        }
-                    }.padding(12).background(m.serviceStopped ? Color.primary.opacity(0.06) : Color.orange.opacity(0.1))
+            if m.activeSection == .feishu {
+                FeishuBotView()
+                    .frame(minWidth: 700, maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(spacing: 0) {
+                    header
+                    Divider()
+                    if let problem = m.connectionError {
+                        HStack {
+                            Label(problem, systemImage: m.serviceStopped ? "pause.circle" : "exclamationmark.triangle")
+                            Spacer()
+                            if m.serviceStopped {
+                                Button("启动服务") { m.startService() }.disabled(m.busy)
+                            } else {
+                                Button("重新连接") { Task { await m.refresh(start:true) } }
+                            }
+                        }.padding(12).background(m.serviceStopped ? Color.primary.opacity(0.06) : Color.orange.opacity(0.1))
+                    }
+                    if searching {
+                        HStack {
+                            Image(systemName:"magnifyingglass")
+                            TextField("搜索最近 100 条公开消息", text:$m.search).textFieldStyle(.plain)
+                            Button("完成") { searching = false; m.search = "" }.buttonStyle(.plain)
+                        }.padding(14).background(line.opacity(0.5))
+                    }
+                    if m.cleared {
+                        HStack(spacing: 14) {
+                            Label("已隐藏清屏前的消息",systemImage:"clock.arrow.circlepath")
+                            Spacer()
+                            Button("删除历史") { m.purgeHistory() }
+                                .buttonStyle(.plain)
+                                .foregroundColor(.red)
+                                .disabled(m.busy || !m.connected)
+                                .help("永久删除清屏前的历史消息，不可恢复")
+                            Button("恢复历史") { m.clearScreen(restore:true) }
+                                .buttonStyle(.plain)
+                                .foregroundColor(ink)
+                                .disabled(m.busy || !m.connected)
+                        }.font(.callout).padding(.horizontal,21).padding(.vertical,9).background(ink.opacity(0.06))
+                    }
+                    Timeline().id(m.room)
+                    Composer().padding(.horizontal, 20).padding(.bottom, usageMembers.isEmpty ? 18 : 8)
+                    if !usageMembers.isEmpty {
+                        usageSummaryBar
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, 10)
+                    }
+                }.frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
+                if details {
+                    Divider()
+                    Details().frame(width: 270)
                 }
-                if searching {
-                    HStack {
-                        Image(systemName:"magnifyingglass")
-                        TextField("搜索最近 100 条公开消息", text:$m.search).textFieldStyle(.plain)
-                        Button("完成") { searching = false; m.search = "" }.buttonStyle(.plain)
-                    }.padding(14).background(line.opacity(0.5))
-                }
-                if m.cleared {
-                    HStack(spacing: 14) {
-                        Label("已隐藏清屏前的消息",systemImage:"clock.arrow.circlepath")
-                        Spacer()
-                        Button("删除历史") { m.purgeHistory() }
-                            .buttonStyle(.plain)
-                            .foregroundColor(.red)
-                            .disabled(m.busy || !m.connected)
-                            .help("永久删除清屏前的历史消息，不可恢复")
-                        Button("恢复历史") { m.clearScreen(restore:true) }
-                            .buttonStyle(.plain)
-                            .foregroundColor(ink)
-                            .disabled(m.busy || !m.connected)
-                    }.font(.callout).padding(.horizontal,21).padding(.vertical,9).background(ink.opacity(0.06))
-                }
-                Timeline().id(m.room)
-                Composer().padding(.horizontal, 20).padding(.bottom, usageMembers.isEmpty ? 18 : 8)
-                if !usageMembers.isEmpty {
-                    usageSummaryBar
-                        .padding(.horizontal, 22)
-                        .padding(.bottom, 10)
-                }
-            }.frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
-            if details {
-                Divider()
-                Details().frame(width: 270)
             }
         }
         .background(paper).ignoresSafeArea(.container, edges: .top).tint(ink)
@@ -222,6 +227,27 @@ struct Workspace: View {
                     }
                 }.padding(.horizontal,11)
             }
+            Button { m.openFeishuSection() } label: {
+                HStack(spacing: 8) {
+                    Label("飞书 Bot", systemImage: "paperplane.circle.fill")
+                        .font(.system(size: 13, weight: m.activeSection == .feishu ? .semibold : .medium))
+                    Spacer(minLength: 4)
+                    Circle()
+                        .fill(feishuDotColor)
+                        .frame(width: 7, height: 7)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(m.activeSection == .feishu ? ink.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                .foregroundColor(m.activeSection == .feishu ? ink : .primary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 11)
+            .padding(.top, 6)
+            .padding(.bottom, 4)
+            .help("切换到飞书 Bot 配置、路由与消息日志")
             Button { m.panel = .defaults } label: {
                 Label("IDE 默认标签",systemImage:"tag").font(.system(size:13,weight:.medium))
                     .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
@@ -394,6 +420,13 @@ struct Workspace: View {
         }
     }
 
+    private var feishuDotColor: Color {
+        guard let st = m.feishuStatus else { return .gray.opacity(0.5) }
+        if st.ready { return mint }
+        if st.running { return .orange }
+        return .gray.opacity(0.5)
+    }
+
     private func pickGlobalWorkspace() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -412,7 +445,7 @@ struct Workspace: View {
 struct ChannelRow: View {
     @EnvironmentObject var m: Meeting
     let channel: Room
-    private var selected: Bool { channel.id == m.room }
+    private var selected: Bool { m.activeSection == .chat && channel.id == m.room }
 
     var body: some View {
         HStack(spacing:5) {
@@ -438,7 +471,7 @@ struct ChannelRow: View {
                     }.frame(maxHeight:.infinity).contentShape(Rectangle())
                 }.buttonStyle(.plain).foregroundColor(selected ? ink : .primary)
                     .help("#\(channel.id) · \(channel.name)")
-                if channel.id != "lobby" {
+                if channel.id != "lobby" && channel.id != "bot" {
                     Button { m.delete(channel) } label: {
                         Image(systemName:"trash").font(.system(size:13)).frame(width:23,height:30)
                             .contentShape(Rectangle())

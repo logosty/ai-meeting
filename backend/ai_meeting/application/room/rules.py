@@ -9,6 +9,9 @@ from ai_meeting.domain.errors import MeetingError
 
 DEFAULT_CHANNEL_ID = "lobby"
 DEFAULT_CHANNEL_NAME = "主聊天室"
+BOT_CHANNEL_ID = "bot"
+BOT_CHANNEL_NAME = "机器人聊天室"
+FIXED_CHANNEL_IDS: tuple[str, ...] = (DEFAULT_CHANNEL_ID, BOT_CHANNEL_ID)
 SEAT_TAG_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("职责", ("主要负责人", "执行主力", "辅助执行")),
     ("能力", ("能力顶尖", "能力强", "擅长常规任务")),
