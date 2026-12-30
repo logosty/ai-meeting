@@ -2,6 +2,8 @@
 
 一个带原生 SwiftUI 管理窗口的本机多人协作聊天室。IDE 通过终端运行 `am`，首次调用按需启动共享进程，消息由本机 Unix 套接字传递。无需配置 MCP、启动网页或开放 TCP 端口。旧版界面和短号会议流程保留在 Git 标签 `v2.17`，新版使用频道。
 
+后续迭代安排和验收场景见[版本清单](docs/version-checklist.md)，未排期的想法见[后续优化清单](docs/backlog.md)。
+
 ## Mac 安装
 
 Apple Silicon、macOS 13 及以上。解压 `AI-Meeting-3.0.0-macOS-arm64.zip`，将 `AI Meeting.app` 放到「应用程序」后双击打开聊天室。点击左下角齿轮，在设置中选择「安装 am」或「切换到当前应用」。它会把 `~/.local/bin/am` 链接到应用内的命令，内置 Python，无需启动常驻窗口。移动应用后要重新打开并更新链接。已有开发版命令时可以保留原链接。
