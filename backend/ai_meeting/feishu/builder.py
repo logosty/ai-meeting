@@ -19,12 +19,15 @@ from ai_meeting.launcher.runtime import build_runtime_env
 
 BRANCH_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 ENV_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+VERSION_NAME_RE = re.compile(r"^[1-9][0-9]{0,2}\.[1-9][0-9]?\.[1-9][0-9]$")
+VERSION_LIKE_RE = re.compile(r"^[vV]?\d+(?:\.\d+){2,}$")
 HOME_DIR_RE = re.compile(r"/(?:Users|home)/[^/\s]+")
 URL_RE = re.compile(r"https?://[^\s)>\]\"']+")
 
 DEFAULT_BUILD_PREFIXES = ["#打包", "/打包", "#build", "/build"]
 DEFAULT_BUILD_ENVS = ["dev", "beta", "online", "all"]
 FORCE_REBUILD_TOKENS = {"--force", "--rebuild", "force", "重打", "强制重打"}
+VERSION_FLAG_TOKENS = {"--version-name", "--version", "-v"}
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,7 @@ class BuildCommand:
     env: str
     raw_prefix: str
     force: bool = False
+    version_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -64,7 +68,10 @@ def build_usage_example(config: dict[str, Any]) -> str:
     envs = [str(e).strip() for e in (config.get("build_allowed_envs") or DEFAULT_BUILD_ENVS) if str(e).strip()]
     env_hint = "|".join(envs) if envs else "dev"
     sample_env = next((e for e in envs if e != str(config.get("build_default_env") or "dev")), envs[0] if envs else "dev")
-    return f"`{primary} <分支名> [{env_hint}] [--force|重打]`（例如：`{primary} feature/xxx` 或 `{primary} feature/xxx {sample_env}`）"
+    return (
+        f"`{primary} <分支名> [{env_hint}] [版本号] [--force|重打]`"
+        f"（例如：`{primary} feature/xxx` 或 `{primary} feature/xxx {sample_env} 1.2.20`）"
+    )
 
 
 def _validate_branch(raw_branch: str, *, ref_prefix: str) -> tuple[str, str]:
@@ -136,8 +143,8 @@ def parse_build_command(text: str, *, config: dict[str, Any]) -> BuildCommand | 
         return BuildCommandError(f"请提供分支名，用法：{usage}")
 
     tokens = rest.split()
-    if len(tokens) > 3:
-        return BuildCommandError(f"参数过多（仅支持分支、环境与可选强制重打标记），用法：{usage}")
+    if len(tokens) > 5:
+        return BuildCommandError(f"参数过多（仅支持分支、环境、可选版本号与强制重打标记），用法：{usage}")
 
     ref_prefix = str(config.get("build_ref_prefix") if "build_ref_prefix" in config else "origin/").strip()
     branch, branch_err = _validate_branch(tokens[0], ref_prefix=ref_prefix)
@@ -145,14 +152,64 @@ def parse_build_command(text: str, *, config: dict[str, Any]) -> BuildCommand | 
         return BuildCommandError(f"{branch_err} 用法：{usage}")
 
     force = False
+    version_name = ""
     env_tokens: list[str] = []
-    for tok in tokens[1:]:
-        if tok.strip().lower() in FORCE_REBUILD_TOKENS:
+
+    def _parse_version(raw: str) -> tuple[str, str]:
+        cleaned = raw.strip()
+        if cleaned.startswith(("v", "V")):
+            cleaned = cleaned[1:]
+        if not VERSION_NAME_RE.match(cleaned):
+            return "", f"版本号格式不合法：`{raw}`（请使用类似 `1.2.20` 的三段版本号，末段两位）。"
+        return cleaned, ""
+
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx].strip()
+        low = tok.lower()
+        if low in FORCE_REBUILD_TOKENS:
             if force:
                 return BuildCommandError(f"重复的强制重打参数：`{tok}`。用法：{usage}")
             force = True
-        else:
-            env_tokens.append(tok)
+            idx += 1
+            continue
+        if low in VERSION_FLAG_TOKENS:
+            if version_name:
+                return BuildCommandError(f"重复的版本号参数：`{tok}`。用法：{usage}")
+            if idx + 1 >= len(tokens):
+                return BuildCommandError(f"缺少版本号数值（如 `1.2.20`）。用法：{usage}")
+            ver, ver_err = _parse_version(tokens[idx + 1])
+            if ver_err:
+                return BuildCommandError(ver_err)
+            version_name = ver
+            idx += 2
+            continue
+        matched_kv = False
+        for kv_prefix in ("--version-name=", "--version=", "version=", "v="):
+            if low.startswith(kv_prefix):
+                if version_name:
+                    return BuildCommandError(f"重复的版本号参数：`{tok}`。用法：{usage}")
+                ver, ver_err = _parse_version(tok[len(kv_prefix) :])
+                if ver_err:
+                    return BuildCommandError(ver_err)
+                version_name = ver
+                matched_kv = True
+                break
+        if matched_kv:
+            idx += 1
+            continue
+        stripped_v = tok[1:] if tok.startswith(("v", "V")) else tok
+        if VERSION_NAME_RE.match(stripped_v):
+            if version_name:
+                return BuildCommandError(f"重复的版本号参数：`{tok}`。用法：{usage}")
+            version_name = stripped_v
+            idx += 1
+            continue
+        if VERSION_LIKE_RE.match(tok):
+            return BuildCommandError(f"版本号格式不合法：`{tok}`（请使用类似 `1.2.20` 的三段版本号，末段两位）。")
+        env_tokens.append(tok)
+        idx += 1
+
     if len(env_tokens) > 1:
         return BuildCommandError(f"参数过多（暂不支持额外开关参数），仅支持：{usage}")
 
@@ -169,6 +226,7 @@ def parse_build_command(text: str, *, config: dict[str, Any]) -> BuildCommand | 
         env=env_val,
         raw_prefix=matched_prefix,
         force=force,
+        version_name=version_name,
     )
 
 
@@ -229,6 +287,7 @@ def format_build_only_help_markdown(*, config: dict[str, Any]) -> str:
             f"- 服务状态：{status_hint}（直连本地脚本，不唤起 AI）",
             f"- 触发语法：{build_usage_example(config)}",
             f"- 环境选项：{env_desc}（默认 `{default_env}`，支持逗号组合）",
+            "- 目标版本：可选填三段版本号覆盖（如 `1.2.20` 或 `v1.2.20`），不填则沿用分支默认版本。",
             "- 缓存复用：无新提交时默认复用已有 APK 直接返回，追加 `--force` 或 `重打` 可强制重打。",
             "- 并发限制：同一时间仅允许 1 个打包任务，构建中会提示稍后再试。",
             "",
@@ -316,6 +375,8 @@ def format_build_summary(
             branch_line,
             f"- 环境：`{cmd.env}`",
         ]
+        if cmd.version_name:
+            lines.append(f"- 目标版本：`v{cmd.version_name}`")
         if cmd.force:
             lines.append("- 模式：强制重打（`--force`）")
         if packages:
@@ -387,6 +448,8 @@ async def run_direct_build(
         argv = [sys.executable, "-Bu", str(script), cmd.ref, "--env", cmd.env, "--sync-publish"]
     else:
         argv = ["/bin/bash", str(script), cmd.ref, "--env", cmd.env, "--sync-publish"]
+    if cmd.version_name:
+        argv.extend(["--version-name", cmd.version_name])
     if cmd.force:
         argv.append("--force")
 

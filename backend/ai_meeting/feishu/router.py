@@ -101,8 +101,8 @@ def format_help_markdown(
                     "",
                     "**📦 直连本地打包（不唤起 AI）**",
                     f"- {' / '.join(f'`{x}`' for x in b_prefixes)} — 直接调用本地构建脚本（默认 `{b_default}`）",
-                    f"  示例：`{b_prefixes[0]} <分支名> [{'|'.join(b_envs)}] [--force|重打]`",
-                    "- 无新提交时默认复用已有 APK 直接返回，追加 `--force` 或 `重打` 可强制重打。",
+                    f"  示例：`{b_prefixes[0]} <分支名> [{'|'.join(b_envs)}] [版本号] [--force|重打]`（如 `1.2.20`）",
+                    "- 支持可选覆盖版本号；无新提交时默认复用已有 APK 直接返回，追加 `--force` 或 `重打` 可强制重打。",
                 ]
             )
 

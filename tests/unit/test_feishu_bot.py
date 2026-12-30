@@ -503,3 +503,42 @@ def test_format_build_summary_clean_and_direct_links() -> None:
     assert "https://example.feishu.cn/file/boxcn123" in md2
     assert "https://example.feishu.cn/wiki/demo" in md2
 
+
+def test_parse_build_command_version_name() -> None:
+    from ai_meeting.feishu.builder import BuildCommand, BuildCommandError, format_build_summary, parse_build_command
+
+    cfg = normalize_feishu_config({"direct_build_enabled": True})
+
+    # 多种合法写法与参数顺序
+    c1 = parse_build_command("#打包 feature/demo 1.2.20", config=cfg)
+    assert isinstance(c1, BuildCommand)
+    assert c1.env == "dev" and c1.version_name == "1.2.20" and c1.force is False
+
+    c2 = parse_build_command("#打包 feature/demo all v1.2.25 --force", config=cfg)
+    assert isinstance(c2, BuildCommand)
+    assert c2.env == "all" and c2.version_name == "1.2.25" and c2.force is True
+
+    c3 = parse_build_command("#打包 feature/demo --version-name 1.3.10 beta", config=cfg)
+    assert isinstance(c3, BuildCommand)
+    assert c3.env == "beta" and c3.version_name == "1.3.10"
+
+    c4 = parse_build_command("#打包 feature/demo version=1.2.30 重打", config=cfg)
+    assert isinstance(c4, BuildCommand)
+    assert c4.env == "dev" and c4.version_name == "1.2.30" and c4.force is True
+
+    # 非法或重复版本号拦截
+    for bad in (
+        "#打包 feature/demo 1.2.3",
+        "#打包 feature/demo v0.1.20",
+        "#打包 feature/demo 1.2.20 1.2.21",
+        "#打包 feature/demo --version-name",
+        "#打包 feature/demo --version-name 1.2.3",
+    ):
+        res = parse_build_command(bad, config=cfg)
+        assert isinstance(res, BuildCommandError), f"expected error for {bad!r}, got {res!r}"
+
+    md = format_build_summary(
+        cmd=c2, ok=True, timed_out=False, returncode=0, elapsed_sec=10, highlights=[], tail_lines=[]
+    )
+    assert "目标版本：`v1.2.25`" in md
+
