@@ -463,3 +463,43 @@ def test_force_rebuild_and_role_help_markdown() -> None:
     assert "#ai打包" not in build_only_md
     assert "大肥鱼-高" not in build_only_md
 
+
+def test_format_build_summary_clean_and_direct_links() -> None:
+    from ai_meeting.feishu.builder import BuildCommand, format_build_summary
+
+    cmd = BuildCommand(branch="feature/demo", ref="origin/feature/demo", env="dev", raw_prefix="#打包")
+    highlights = [
+        "[目标] origin/feature/demo 8d83da96020d patch=64356e45e92d coexist=False",
+        "APK ~/code/worktree/BoboPlay/dev-log-feature-demo/app/build/outputs/apk/dev/debug/HeyJoy-dev-10210-debug.apk",
+        "package: name='com.weludi.app.debug' versionCode='10210' versionName='1.2.20'",
+        "APK 签名验证通过",
+        "[done] Wiki 子文件上传并回填链接成功：[feature-demo] HeyJoy-dev-10210-debug.apk token=boxcn123 url=https://example.feishu.cn/file/boxcn123",
+        "[飞书] 文档已更新 pid=12345 log=~/code/worktree/BoboPlay/feishu-publish/logs/a.log doc=https://example.feishu.cn/wiki/demo",
+    ]
+    md = format_build_summary(
+        cmd=cmd, ok=True, timed_out=False, returncode=0, elapsed_sec=42, highlights=highlights, tail_lines=[]
+    )
+    assert "8d83da96020d" in md
+    assert "com.weludi.app.debug" in md
+    assert "v1.2.20（10210）" in md
+    assert "验签通过" in md
+    assert "https://example.feishu.cn/file/boxcn123" in md
+    assert "APK 下载直链" in md
+    assert "~/code/" not in md
+    assert "pid=" not in md
+
+    # 命中缓存复用时也能展示直链且注明未重编
+    cached_highlights = [
+        "[目标] origin/feature/demo 8d83da96020d patch=64356e45e92d coexist=False",
+        "[跳过构建] env=DEV 代码、补丁与参数无变化，直接复用已有 APK",
+        "package: name='com.weludi.app.debug' versionCode='10210' versionName='1.2.20'",
+        "[直链] [feature-demo] HeyJoy-dev-10210-debug.apk url=https://example.feishu.cn/file/boxcn123",
+        "[飞书] 文档：https://example.feishu.cn/wiki/demo",
+    ]
+    md2 = format_build_summary(
+        cmd=cmd, ok=True, timed_out=False, returncode=0, elapsed_sec=2, highlights=cached_highlights, tail_lines=[]
+    )
+    assert "命中缓存，未重编" in md2
+    assert "https://example.feishu.cn/file/boxcn123" in md2
+    assert "https://example.feishu.cn/wiki/demo" in md2
+

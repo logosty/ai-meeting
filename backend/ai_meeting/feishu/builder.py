@@ -194,11 +194,25 @@ def sanitize_build_line(line: str) -> str:
 
 
 def _is_highlight_line(line: str) -> bool:
-    """识别值得展示给用户的结构化构建/发布摘要行。"""
-    prefixes = ("[目标]", "[时间]", "[计时]", "[飞书]", "[done]", "[warn]", "[复用]", "[跳过构建]", "[跳过发布]", "[导出]")
+    """识别值得提取或展示的结构化构建/发布摘要行。"""
+    prefixes = (
+        "[目标]",
+        "[时间]",
+        "[计时]",
+        "[飞书]",
+        "[done]",
+        "[直链]",
+        "[warn]",
+        "[复用]",
+        "[跳过构建]",
+        "[跳过发布]",
+        "[导出]",
+        "package:",
+        "application-label:",
+    )
     if any(line.startswith(p) for p in prefixes):
         return True
-    keywords = ("包名", "版本", "验签", "APK", "apk", "https://", "http://")
+    keywords = ("包名", "版本", "验签", "APK 签名验证通过", "https://", "http://")
     return any(k in line for k in keywords)
 
 
@@ -253,32 +267,94 @@ def format_build_summary(
     highlights: list[str],
     tail_lines: list[str],
 ) -> str:
-    """将构建输出整理为脱敏后的飞书 Markdown 摘要。"""
+    """将构建输出整理为面向飞书阅读的精简脱敏 Markdown 摘要。"""
+    commit_hash = ""
+    reused = False
+    verified = False
+    packages: list[str] = []
+    direct_links: list[tuple[str, str]] = []
+    seen_direct_urls: set[str] = set()
     doc_urls: list[str] = []
+
+    pkg_re = re.compile(r"package:\s+name='([^']+)'\s+versionCode='([^']+)'\s+versionName='([^']+)'")
+    target_re = re.compile(r"^\[目标\]\s+\S+\s+([0-9a-fA-F]{7,40})\b")
+    done_re = re.compile(r"成功：(.+?)\s+token=\S+\s+url=(https?://\S+)")
+    direct_re = re.compile(r"^\[直链\]\s+(.+?)\s+url=(https?://\S+)")
+
     for line in highlights:
+        if not commit_hash:
+            mt = target_re.search(line)
+            if mt:
+                commit_hash = mt.group(1)[:12]
+        if line.startswith("[跳过构建]"):
+            reused = True
+            verified = True
+        if "APK 签名验证通过" in line:
+            verified = True
+        mp = pkg_re.search(line)
+        if mp:
+            pkg_desc = f"`{mp.group(1)}` · v{mp.group(3)}（{mp.group(2)}）"
+            if pkg_desc not in packages:
+                packages.append(pkg_desc)
+        md = done_re.search(line) or direct_re.search(line)
+        if md:
+            label = md.group(1).strip()
+            url = md.group(2).strip()
+            if url not in seen_direct_urls:
+                seen_direct_urls.add(url)
+                direct_links.append((label, url))
+            continue
         for url in URL_RE.findall(line):
-            if url not in doc_urls:
+            if url not in seen_direct_urls and url not in doc_urls:
                 doc_urls.append(url)
 
     if ok:
+        title_suffix = "（命中缓存，未重编）" if reused else ""
+        branch_line = f"- 分支：`{cmd.ref}`（`{commit_hash}`）" if commit_hash else f"- 分支：`{cmd.ref}`"
         lines = [
-            f"✅ **直连打包完成**（{int(elapsed_sec)}s）",
-            f"- 分支：`{cmd.ref}`",
+            f"✅ **直连打包完成{title_suffix}**（{int(elapsed_sec)}s）",
+            branch_line,
             f"- 环境：`{cmd.env}`",
         ]
         if cmd.force:
             lines.append("- 模式：强制重打（`--force`）")
-        filtered = [h for h in highlights if not h.startswith("[目录]") and not h.startswith("[导出]")]
-        if filtered:
+        if packages:
+            verify_tag = " · 验签通过" if verified else ""
+            if len(packages) == 1:
+                lines.append(f"- 包信息：{packages[0]}{verify_tag}")
+            else:
+                lines.append(f"- 包信息（{len(packages)} 个，已验签）：")
+                for p_desc in packages:
+                    lines.append(f"  - {p_desc}")
+        elif verified:
+            lines.append("- 验签：APK 签名验证通过")
+
+        if direct_links:
             lines.append("")
-            lines.append("**构建与发布摘要**")
-            for item in filtered[-12:]:
-                lines.append(f"- {item[:260]}")
+            lines.append("**📥 APK 下载直链**")
+            for label, url in direct_links:
+                lines.append(f"- [{label}]({url})")
+
         if doc_urls:
             lines.append("")
-            lines.append("**产物链接**")
+            lines.append("**📄 产物汇总文档**" if direct_links else "**产物链接**")
             for url in doc_urls[-3:]:
                 lines.append(f"- {url}")
+
+        # 兼容极简自定义/测试脚本：未解析到结构化包信息与直链时，保留脱敏后的简要摘要
+        if not packages and not direct_links:
+            filtered = [
+                h
+                for h in highlights
+                if not h.startswith(("[目录]", "[导出]", "[计时]"))
+                and "~/" not in h
+                and "pid=" not in h
+            ]
+            if filtered:
+                lines.append("")
+                lines.append("**构建摘要**")
+                for item in filtered[-6:]:
+                    lines.append(f"- {item[:220]}")
         return "\n".join(lines)
 
     reason = f"超过 {int(elapsed_sec)}s 超时已终止" if timed_out else f"脚本退出码 {returncode}"
@@ -308,9 +384,9 @@ async def run_direct_build(
     """以非 shell 参数数组方式执行本地构建脚本，并实时回调进度。"""
     script = resolve_build_script(script_path)
     if script.suffix.lower() == ".py":
-        argv = [sys.executable, "-Bu", str(script), cmd.ref, "--env", cmd.env]
+        argv = [sys.executable, "-Bu", str(script), cmd.ref, "--env", cmd.env, "--sync-publish"]
     else:
-        argv = ["/bin/bash", str(script), cmd.ref, "--env", cmd.env]
+        argv = ["/bin/bash", str(script), cmd.ref, "--env", cmd.env, "--sync-publish"]
     if cmd.force:
         argv.append("--force")
 
