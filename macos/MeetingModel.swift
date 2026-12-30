@@ -414,7 +414,54 @@ struct FeishuBotConfig: Codable, Equatable {
     var reply_in_thread: Bool
     var admin_open_ids: [String]
     var readonly_open_ids: [String]
+    var direct_build_enabled: Bool
+    var allow_public_build: Bool
+    var build_open_ids: [String]
+    var build_prefixes: [String]
+    var build_script_path: String
+    var build_allowed_envs: [String]
+    var build_default_env: String
+    var build_ref_prefix: String
+    var build_timeout_sec: Int
     var routes: [FeishuRouteRule]
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, profile, bot_name, lark_cli_bin
+        case default_channel_id, default_preset_id, default_timeout_sec
+        case seat_idle_timeout_min, max_reply_chars, max_message_age_sec
+        case reply_in_thread, admin_open_ids, readonly_open_ids
+        case direct_build_enabled, allow_public_build, build_open_ids
+        case build_prefixes, build_script_path, build_allowed_envs
+        case build_default_env, build_ref_prefix, build_timeout_sec
+        case routes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        profile = try c.decodeIfPresent(String.self, forKey: .profile) ?? "ai-bot"
+        bot_name = try c.decodeIfPresent(String.self, forKey: .bot_name) ?? "AI Meeting 助手"
+        lark_cli_bin = try c.decodeIfPresent(String.self, forKey: .lark_cli_bin) ?? "/opt/homebrew/bin/lark-cli"
+        default_channel_id = try c.decodeIfPresent(String.self, forKey: .default_channel_id) ?? "bot"
+        default_preset_id = try c.decodeIfPresent(String.self, forKey: .default_preset_id) ?? ""
+        default_timeout_sec = try c.decodeIfPresent(Int.self, forKey: .default_timeout_sec) ?? 300
+        seat_idle_timeout_min = try c.decodeIfPresent(Int.self, forKey: .seat_idle_timeout_min) ?? 30
+        max_reply_chars = try c.decodeIfPresent(Int.self, forKey: .max_reply_chars) ?? 3500
+        max_message_age_sec = try c.decodeIfPresent(Int.self, forKey: .max_message_age_sec) ?? 300
+        reply_in_thread = try c.decodeIfPresent(Bool.self, forKey: .reply_in_thread) ?? false
+        admin_open_ids = try c.decodeIfPresent([String].self, forKey: .admin_open_ids) ?? []
+        readonly_open_ids = try c.decodeIfPresent([String].self, forKey: .readonly_open_ids) ?? []
+        direct_build_enabled = try c.decodeIfPresent(Bool.self, forKey: .direct_build_enabled) ?? false
+        allow_public_build = try c.decodeIfPresent(Bool.self, forKey: .allow_public_build) ?? false
+        build_open_ids = try c.decodeIfPresent([String].self, forKey: .build_open_ids) ?? []
+        build_prefixes = try c.decodeIfPresent([String].self, forKey: .build_prefixes) ?? ["#打包", "/打包", "#build", "/build"]
+        build_script_path = try c.decodeIfPresent(String.self, forKey: .build_script_path) ?? ""
+        build_allowed_envs = try c.decodeIfPresent([String].self, forKey: .build_allowed_envs) ?? ["dev", "beta", "online", "all"]
+        build_default_env = try c.decodeIfPresent(String.self, forKey: .build_default_env) ?? "dev"
+        build_ref_prefix = try c.decodeIfPresent(String.self, forKey: .build_ref_prefix) ?? "origin/"
+        build_timeout_sec = try c.decodeIfPresent(Int.self, forKey: .build_timeout_sec) ?? 1200
+        routes = try c.decodeIfPresent([FeishuRouteRule].self, forKey: .routes) ?? []
+    }
 }
 
 struct FeishuEventRecord: Decodable, Equatable, Identifiable {

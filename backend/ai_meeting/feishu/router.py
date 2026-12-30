@@ -27,6 +27,7 @@ def format_help_markdown(
     config: dict[str, Any],
     presets: list[dict[str, Any]],
     channel_names: dict[str, str],
+    role: str = "admin",
 ) -> str:
     """根据当前飞书 Bot 配置与模型预设，动态生成指令速查 Markdown。"""
     default_cid = str(config.get("default_channel_id") or "bot").strip() or "bot"
@@ -44,9 +45,10 @@ def format_help_markdown(
         "**📖 飞书 Bot 指令速查**",
         f"- 默认投递：`#{default_cid} · {default_cname}` / **{default_preset_desc}**（{idle_desc}）",
         "- 直接发消息即可按默认态调度 AI，引用回复机器人消息会自动续接上下文。",
-        "",
-        "**🚀 快捷路由指令**",
     ]
+    if role == "readonly":
+        lines.append("- 当前权限：只读用户（仅支持只读排查与查询，禁止改代码/写库等副作用操作）。")
+    lines.extend(["", "**🚀 快捷路由指令**"])
 
     enabled_routes = [
         r for r in (config.get("routes") or []) if isinstance(r, dict) and r.get("enabled", True)
@@ -67,7 +69,7 @@ def format_help_markdown(
             rc_id = str(rule.get("channel_id") or "").strip()
             if rc_id and rc_id != default_cid:
                 extras.append(f"频道: #{rc_id}")
-            if rule.get("readonly_only"):
+            if rule.get("readonly_only") and "只读" not in name:
                 extras.append("只读")
             extra_str = f"（{'，'.join(extras)}）" if extras else ""
             lines.append(f"- {prefix_tags} — **{name}**{extra_str}")
@@ -88,6 +90,21 @@ def format_help_markdown(
         names = [n for n in names if n]
         if names:
             lines.append(f"- 可用预设：{'、'.join(f'`{n}`' for n in names)}")
+
+    if config.get("direct_build_enabled") and str(config.get("build_script_path") or "").strip():
+        b_prefixes = [str(p).strip() for p in (config.get("build_prefixes") or []) if str(p).strip()]
+        b_envs = [str(e).strip() for e in (config.get("build_allowed_envs") or ["dev"]) if str(e).strip()]
+        b_default = str(config.get("build_default_env") or (b_envs[0] if b_envs else "dev")).strip()
+        if b_prefixes:
+            lines.extend(
+                [
+                    "",
+                    "**📦 直连本地打包（不唤起 AI）**",
+                    f"- {' / '.join(f'`{x}`' for x in b_prefixes)} — 直接调用本地构建脚本（默认 `{b_default}`）",
+                    f"  示例：`{b_prefixes[0]} <分支名> [{'|'.join(b_envs)}] [--force|重打]`",
+                    "- 无新提交时默认复用已有 APK 直接返回，追加 `--force` 或 `重打` 可强制重打。",
+                ]
+            )
 
     lines.extend(
         [

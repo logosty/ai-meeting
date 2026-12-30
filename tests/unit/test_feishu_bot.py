@@ -190,3 +190,276 @@ def test_builtin_commands_and_help_markdown() -> None:
     assert "飞书 Bot 指令速查" in md
     assert "#打包" in md
     assert "大肥鱼-高" in md
+
+
+def test_parse_build_command_security_and_customization() -> None:
+    from ai_meeting.feishu.builder import BuildCommand, BuildCommandError, parse_build_command
+
+    cfg = normalize_feishu_config({"direct_build_enabled": True})
+
+    # 正常解析：默认 dev、显式环境、自动剥离重复 origin/
+    c1 = parse_build_command("#打包 feature/login-opt", config=cfg)
+    assert isinstance(c1, BuildCommand)
+    assert c1.branch == "feature/login-opt"
+    assert c1.ref == "origin/feature/login-opt"
+    assert c1.env == "dev"
+
+    c2 = parse_build_command("/build origin/release/1.2.0 beta,online", config=cfg)
+    assert isinstance(c2, BuildCommand)
+    assert c2.branch == "release/1.2.0"
+    assert c2.ref == "origin/release/1.2.0"
+    assert c2.env == "beta,online"
+
+    c3 = parse_build_command("#打包 main all", config=cfg)
+    assert isinstance(c3, BuildCommand)
+    assert c3.env == "all"
+
+    # 非打包消息返回 None
+    assert parse_build_command("帮我删掉本地文件", config=cfg) is None
+    assert parse_build_command("/use 大肥鱼-高 #打包 main", config=cfg) is None
+
+    # 安全拦截：命令注入、选项注入、路径穿越、非法环境、多余开关
+    for bad in (
+        "#打包",
+        "#打包 main;rm -rf /",
+        "#打包 $(whoami)",
+        "#打包 ../secret",
+        "#打包 --repo=/tmp",
+        "#打包 main dev --clean",
+        "#打包 main prod",
+    ):
+        res = parse_build_command(bad, config=cfg)
+        assert isinstance(res, BuildCommandError), f"expected error for {bad!r}, got {res!r}"
+
+    # 开源通用自定义前缀与环境白名单
+    custom_cfg = normalize_feishu_config(
+        {
+            "direct_build_enabled": True,
+            "build_prefixes": ["#pkg"],
+            "build_allowed_envs": ["staging", "prod"],
+            "build_default_env": "staging",
+            "build_ref_prefix": "",
+        }
+    )
+    c4 = parse_build_command("#pkg release/2.0", config=custom_cfg)
+    assert isinstance(c4, BuildCommand)
+    assert c4.ref == "release/2.0"
+    assert c4.env == "staging"
+
+
+def test_direct_build_isolation_and_concurrency_reject(tmp_path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from ai_meeting.feishu.lark import IncomingFeishuMessage
+    from ai_meeting.feishu.manager import FeishuBotManager
+
+    script = tmp_path / "mock_build.py"
+    script.write_text(
+        "import sys, time\n"
+        "print(f'[目标] {sys.argv[1]} env={sys.argv[3]}', flush=True)\n"
+        "time.sleep(0.25)\n"
+        "print('[飞书] https://example.feishu.cn/wiki/demo', flush=True)\n",
+        encoding="utf-8",
+    )
+
+    class _FakeDB:
+        def read(self):
+            raise RuntimeError("unused")
+
+        def write(self):
+            raise RuntimeError("unused")
+
+    fake_chat = SimpleNamespace(
+        db=_FakeDB(),
+        list_channels=lambda desktop=True: (_ for _ in ()).throw(AssertionError("should not touch AI channels")),
+        list_cli_presets=lambda: (_ for _ in ()).throw(AssertionError("should not touch AI presets")),
+    )
+    fake_launcher = SimpleNamespace()
+    fake_app_cfg = SimpleNamespace(data_dir=tmp_path)
+
+    mgr = FeishuBotManager(chat=fake_chat, launcher=fake_launcher, config=fake_app_cfg)
+    mgr._bot_config = normalize_feishu_config(
+        {
+            "admin_open_ids": ["ou_admin"],
+            "readonly_open_ids": ["ou_ro"],
+            "direct_build_enabled": True,
+            "allow_public_build": False,
+            "build_open_ids": ["ou_builder"],
+            "build_script_path": str(script),
+        }
+    )
+
+    # 角色判定：同时支持白名单与公开开关
+    assert mgr._resolve_sender_role("ou_admin") == "admin"
+    assert mgr._resolve_sender_role("ou_ro") == "readonly"
+    assert mgr._resolve_sender_role("ou_builder") == "build_only"
+    assert mgr._resolve_sender_role("ou_stranger") == ""
+
+    mgr._bot_config["allow_public_build"] = True
+    assert mgr._resolve_sender_role("ou_stranger") == "build_only"
+
+    mgr._bot_config["direct_build_enabled"] = False
+    assert mgr._resolve_sender_role("ou_builder") == ""
+    assert mgr._resolve_sender_role("ou_stranger") == ""
+
+    # 启用后测试隔离、执行与并发拒绝
+    mgr._bot_config["direct_build_enabled"] = True
+    replies: list[str] = []
+    edits: list[str] = []
+
+    async def _fake_reply(**kwargs):
+        replies.append(kwargs["markdown"])
+        return True, f"om_reply_{len(replies)}", ""
+
+    async def _fake_edit(**kwargs):
+        edits.append(kwargs["markdown"])
+        return True, ""
+
+    async def _run() -> None:
+        with (
+            patch("ai_meeting.feishu.manager.reply_feishu_message", new=AsyncMock(side_effect=_fake_reply)),
+            patch("ai_meeting.feishu.manager.edit_feishu_message", new=AsyncMock(side_effect=_fake_edit)),
+        ):
+            # 1. 受限用户发非打包指令 -> 被拒绝，绝不调用 AI
+            msg_chat = IncomingFeishuMessage(
+                message_id="om_1",
+                chat_id="oc_1",
+                chat_type="group",
+                sender_open_id="ou_stranger",
+                text="帮我执行 rm -rf",
+                message_type="text",
+                root_id="",
+                parent_id="",
+                create_time_ms=0,
+            )
+            await mgr._process_message(msg_chat, role="build_only")
+            assert any("仅开放直连打包指令" in r for r in replies)
+
+            # 2. 受限用户发 /help -> 只显示打包说明，不泄露 AI 信息
+            msg_help = IncomingFeishuMessage(
+                message_id="om_2",
+                chat_id="oc_1",
+                chat_type="group",
+                sender_open_id="ou_stranger",
+                text="/help",
+                message_type="text",
+                root_id="",
+                parent_id="",
+                create_time_ms=0,
+            )
+            await mgr._process_message(msg_help, role="build_only")
+            assert "飞书直连打包指令说明" in replies[-1]
+            assert "可用预设" not in replies[-1]
+
+            # 3. 并发打包：第 1 个正常执行，第 2 个立即提示拒绝
+            msg_b1 = IncomingFeishuMessage(
+                message_id="om_3",
+                chat_id="oc_1",
+                chat_type="group",
+                sender_open_id="ou_builder",
+                text="#打包 feature/demo beta",
+                message_type="text",
+                root_id="",
+                parent_id="",
+                create_time_ms=0,
+            )
+            msg_b2 = IncomingFeishuMessage(
+                message_id="om_4",
+                chat_id="oc_1",
+                chat_type="group",
+                sender_open_id="ou_stranger",
+                text="#打包 feature/other dev",
+                message_type="text",
+                root_id="",
+                parent_id="",
+                create_time_ms=0,
+            )
+            t1 = asyncio.create_task(mgr._process_message(msg_b1, role="build_only"))
+            await asyncio.sleep(0.05)
+            await mgr._process_message(msg_b2, role="build_only")
+            await t1
+
+            assert any("已有打包任务正在执行" in r for r in replies)
+            assert any("直连打包完成" in e and "origin/feature/demo" in e for e in edits)
+            assert any("https://example.feishu.cn/wiki/demo" in e for e in edits)
+
+    asyncio.run(_run())
+
+
+def test_force_rebuild_and_role_help_markdown() -> None:
+    from ai_meeting.feishu.builder import (
+        BuildCommand,
+        BuildCommandError,
+        _is_highlight_line,
+        format_build_only_help_markdown,
+        parse_build_command,
+    )
+    from ai_meeting.feishu.router import format_help_markdown
+
+    cfg = normalize_feishu_config(
+        {
+            "direct_build_enabled": True,
+            "build_script_path": "/tmp/build_dev_log.sh",
+            "routes": [
+                {
+                    "id": "route-issue-triage",
+                    "name": "问题排查（只读）",
+                    "enabled": True,
+                    "prefixes": ["#排查"],
+                    "readonly_only": True,
+                },
+                {
+                    "id": "route-android-build",
+                    "name": "AI 辅助安卓打包",
+                    "enabled": True,
+                    "prefixes": ["#ai打包", "#aibuild"],
+                    "readonly_only": False,
+                },
+            ],
+        }
+    )
+
+    # 支持 --force / 重打，且顺序灵活
+    c1 = parse_build_command("#打包 feature/demo --force", config=cfg)
+    assert isinstance(c1, BuildCommand)
+    assert c1.env == "dev" and c1.force is True
+
+    c2 = parse_build_command("#打包 feature/demo all 重打", config=cfg)
+    assert isinstance(c2, BuildCommand)
+    assert c2.env == "all" and c2.force is True
+
+    c3 = parse_build_command("#打包 feature/demo 强制重打 beta", config=cfg)
+    assert isinstance(c3, BuildCommand)
+    assert c3.env == "beta" and c3.force is True
+
+    # 重复强制标记或非白名单开关仍被拦截
+    assert isinstance(parse_build_command("#打包 feature/demo --force 重打", config=cfg), BuildCommandError)
+    assert isinstance(parse_build_command("#打包 feature/demo dev --clean", config=cfg), BuildCommandError)
+
+    # 高亮跳过构建与跳过发布摘要
+    assert _is_highlight_line("[跳过构建] env=DEV 代码无变化，直接复用已有 APK")
+    assert _is_highlight_line("[跳过发布] 飞书文档已有当前提交对应产物")
+
+    # 管理员速查：无重复（只读），同时展示 AI 路由与直连打包
+    presets = [{"preset_id": "p1", "name": "大肥鱼-高", "tool": "trae", "model": "gpt-5"}]
+    admin_md = format_help_markdown(config=cfg, presets=presets, channel_names={"bot": "机器人聊天室"}, role="admin")
+    assert "问题排查（只读）" in admin_md
+    assert "问题排查（只读）（只读）" not in admin_md
+    assert "#ai打包" in admin_md
+    assert "直连本地打包" in admin_md
+    assert "--force|重打" in admin_md
+    assert "当前权限：只读用户" not in admin_md
+
+    # 只读用户速查：带只读权限提示
+    ro_md = format_help_markdown(config=cfg, presets=presets, channel_names={"bot": "机器人聊天室"}, role="readonly")
+    assert "当前权限：只读用户" in ro_md
+
+    # 受限打包用户速查：仅展示直连打包说明与复用/重打规则，不泄露 AI 信息
+    build_only_md = format_build_only_help_markdown(config=cfg)
+    assert "飞书直连打包指令说明" in build_only_md
+    assert "--force" in build_only_md
+    assert "#ai打包" not in build_only_md
+    assert "大肥鱼-高" not in build_only_md
+

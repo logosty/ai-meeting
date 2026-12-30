@@ -13,6 +13,15 @@ from typing import TYPE_CHECKING, Any
 
 from ai_meeting.domain.enums import ErrorCode
 from ai_meeting.domain.errors import MeetingError
+from ai_meeting.feishu.builder import (
+    BuildCommand,
+    BuildCommandError,
+    build_usage_example,
+    format_build_only_help_markdown,
+    format_build_only_status_markdown,
+    parse_build_command,
+    run_direct_build,
+)
 from ai_meeting.feishu.config import (
     FEISHU_CONFIG_SETTING_KEY,
     normalize_feishu_config,
@@ -85,6 +94,9 @@ class FeishuBotManager:
         self._bound_app_id: str = ""
         self._bot_ready: bool = False
         self._probe_ts: float = 0.0
+        self._build_lock: asyncio.Lock = asyncio.Lock()
+        self._active_build: dict[str, Any] | None = None
+        self._build_proc: asyncio.subprocess.Process | None = None
 
     def _load_config(self) -> dict[str, Any]:
         try:
@@ -313,6 +325,7 @@ class FeishuBotManager:
             await asyncio.gather(self._reaper_task, return_exceptions=True)
             self._reaper_task = None
         await self._stop_supervisor()
+        await self._terminate_build_proc()
         for task in list(self._active_tasks):
             task.cancel()
         if self._active_tasks:
@@ -336,6 +349,24 @@ class FeishuBotManager:
         if task and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def _terminate_build_proc(self) -> None:
+        proc = self._build_proc
+        self._build_proc = None
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except ProcessLookupError:
+                pass
 
     async def _terminate_proc(self) -> None:
         proc = self._proc
@@ -477,11 +508,8 @@ class FeishuBotManager:
                 self._mark_processed(msg.message_id)
                 return
 
-        admins = set(self._bot_config.get("admin_open_ids") or [])
-        readonly_users = set(self._bot_config.get("readonly_open_ids") or [])
-        is_admin = msg.sender_open_id in admins
-        is_readonly = msg.sender_open_id in readonly_users
-        if not is_admin and not is_readonly:
+        role = self._resolve_sender_role(msg.sender_open_id)
+        if not role:
             self._mark_processed(msg.message_id)
             self._record_event(
                 {
@@ -505,9 +533,23 @@ class FeishuBotManager:
         if not msg.text:
             return
 
-        task = asyncio.create_task(self._process_message(msg, is_readonly_user=(not is_admin)))
+        task = asyncio.create_task(self._process_message(msg, role=role))
         self._active_tasks.add(task)
         task.add_done_callback(self._active_tasks.discard)
+
+    def _resolve_sender_role(self, sender_open_id: str) -> str:
+        """解析发送者权限角色：admin / readonly / build_only / 空串（拒绝）。"""
+        admins = set(self._bot_config.get("admin_open_ids") or [])
+        if sender_open_id in admins:
+            return "admin"
+        readonly_users = set(self._bot_config.get("readonly_open_ids") or [])
+        if sender_open_id in readonly_users:
+            return "readonly"
+        if self._bot_config.get("direct_build_enabled"):
+            build_users = set(self._bot_config.get("build_open_ids") or [])
+            if sender_open_id in build_users or bool(self._bot_config.get("allow_public_build")):
+                return "build_only"
+        return ""
 
     def _seat_has_active_task(self, st: dict[str, Any], seat: str) -> bool:
         for th in st.get("active_threads") or []:
@@ -713,14 +755,344 @@ class FeishuBotManager:
             lines.extend(seat_lines)
         else:
             lines.append("- 当前无在线托管席位（发送消息时会自动拉起）。")
+        if self._bot_config.get("direct_build_enabled"):
+            lines.append("")
+            lines.append("**📦 直连打包状态**")
+            if self._active_build:
+                elapsed = max(0, int(time.monotonic() - float(self._active_build.get("started_at") or time.monotonic())))
+                lines.append(
+                    f"- 构建中：`{self._active_build.get('ref')}` · 环境 `{self._active_build.get('env')}`（已耗时 {elapsed}s）"
+                )
+            else:
+                lines.append("- 当前空闲")
         return "\n".join(lines)
 
-    async def _process_message(self, msg: IncomingFeishuMessage, *, is_readonly_user: bool) -> None:
+    async def _execute_direct_build(
+        self,
+        msg: IncomingFeishuMessage,
+        cmd: BuildCommand,
+        *,
+        lark_bin: str,
+        profile: str,
+        reply_in_thread: bool,
+        max_chars: int,
+    ) -> None:
+        """执行直连本地打包（单并发互斥、绝不唤起 AI、实时刷新进度）。"""
+        if self._build_lock.locked() or self._active_build is not None:
+            active = self._active_build or {}
+            elapsed = max(0, int(time.monotonic() - float(active.get("started_at") or time.monotonic())))
+            busy_md = (
+                f"⚠️ 当前已有打包任务正在执行（分支 `{active.get('ref', '-')}` · "
+                f"环境 `{active.get('env', '-')}` · 已耗时 {elapsed}s），请等待完成后再试。"
+            )
+            await reply_feishu_message(
+                lark_bin=lark_bin,
+                profile=profile,
+                message_id=msg.message_id,
+                markdown=busy_md,
+                reply_in_thread=reply_in_thread,
+            )
+            self._record_event(
+                {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "message_id": msg.message_id,
+                    "sender_open_id": msg.sender_open_id,
+                    "chat_type": msg.chat_type,
+                    "text_preview": msg.text[:100],
+                    "route_name": "直连打包（并发拒绝）",
+                    "preset_name": "本地脚本",
+                    "channel_id": "",
+                    "seat": "",
+                    "thread_id": "",
+                    "status": "DENIED",
+                    "error": f"构建中：{active.get('ref', '-')}",
+                }
+            )
+            return
+
+        event_record: dict[str, Any] = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "message_id": msg.message_id,
+            "sender_open_id": msg.sender_open_id,
+            "chat_type": msg.chat_type,
+            "text_preview": msg.text[:100],
+            "route_name": "直连打包",
+            "preset_name": f"本地脚本 · {cmd.env}",
+            "channel_id": "",
+            "seat": "",
+            "thread_id": "",
+            "status": "RUNNING",
+            "error": "",
+        }
+        self._record_event(event_record)
+        reply_mid = ""
+        async with self._build_lock:
+            started_mono = time.monotonic()
+            self._active_build = {
+                "branch": cmd.branch,
+                "ref": cmd.ref,
+                "env": cmd.env,
+                "sender_open_id": msg.sender_open_id,
+                "started_at": started_mono,
+            }
+            try:
+                placeholder = (
+                    f"⏳ **[直连打包 · 不唤起 AI]** 已启动构建\n"
+                    f"- 分支：`{cmd.ref}`\n"
+                    f"- 环境：`{cmd.env}`"
+                )
+                ok_reply, reply_mid, _ = await reply_feishu_message(
+                    lark_bin=lark_bin,
+                    profile=profile,
+                    message_id=msg.message_id,
+                    markdown=placeholder,
+                    reply_in_thread=reply_in_thread,
+                )
+                if not ok_reply:
+                    reply_mid = ""
+
+                last_edit_ts = started_mono
+                last_line = ""
+
+                async def _on_progress(line: str) -> None:
+                    nonlocal last_edit_ts, last_line
+                    if not reply_mid:
+                        return
+                    now_mono = time.monotonic()
+                    if (now_mono - last_edit_ts) < PROGRESS_EDIT_INTERVAL_SEC:
+                        return
+                    if line == last_line:
+                        return
+                    elapsed = int(now_mono - started_mono)
+                    progress_md = (
+                        f"⏳ **[直连打包 · {cmd.ref} · {cmd.env}]** 已用时 {elapsed}s\n"
+                        f"> {line[:240]}"
+                    )
+                    await edit_feishu_message(
+                        lark_bin=lark_bin,
+                        profile=profile,
+                        message_id=reply_mid,
+                        markdown=progress_md,
+                    )
+                    last_line = line
+                    last_edit_ts = now_mono
+
+                def _on_process(proc: asyncio.subprocess.Process | None) -> None:
+                    self._build_proc = proc
+
+                result = await run_direct_build(
+                    script_path=str(self._bot_config.get("build_script_path") or ""),
+                    cmd=cmd,
+                    timeout_sec=int(self._bot_config.get("build_timeout_sec") or 1200),
+                    on_progress=_on_progress,
+                    on_process=_on_process,
+                )
+
+                chunks = split_markdown_chunks(result.summary_markdown, max_chars=max_chars)
+                if reply_mid:
+                    ok_edit, _ = await edit_feishu_message(
+                        lark_bin=lark_bin,
+                        profile=profile,
+                        message_id=reply_mid,
+                        markdown=chunks[0],
+                    )
+                    if not ok_edit:
+                        await reply_feishu_message(
+                            lark_bin=lark_bin,
+                            profile=profile,
+                            message_id=msg.message_id,
+                            markdown=chunks[0],
+                            reply_in_thread=reply_in_thread,
+                        )
+                else:
+                    await reply_feishu_message(
+                        lark_bin=lark_bin,
+                        profile=profile,
+                        message_id=msg.message_id,
+                        markdown=chunks[0],
+                        reply_in_thread=reply_in_thread,
+                    )
+                for extra in chunks[1:]:
+                    await reply_feishu_message(
+                        lark_bin=lark_bin,
+                        profile=profile,
+                        message_id=msg.message_id,
+                        markdown=extra,
+                        reply_in_thread=reply_in_thread,
+                    )
+
+                event_record["status"] = "DONE" if result.ok else ("TIMEOUT" if result.timed_out else "FAILED")
+                event_record["error"] = result.error
+                self._save_state()
+            except Exception as exc:
+                err_msg = str(exc) or exc.__class__.__name__
+                event_record["status"] = "FAILED"
+                event_record["error"] = err_msg[:240]
+                self._save_state()
+                fail_md = f"❌ **[直连打包]** 无法执行：{err_msg[:300]}"
+                if reply_mid:
+                    await edit_feishu_message(
+                        lark_bin=lark_bin,
+                        profile=profile,
+                        message_id=reply_mid,
+                        markdown=fail_md,
+                    )
+                else:
+                    await reply_feishu_message(
+                        lark_bin=lark_bin,
+                        profile=profile,
+                        message_id=msg.message_id,
+                        markdown=fail_md,
+                        reply_in_thread=reply_in_thread,
+                    )
+            finally:
+                self._active_build = None
+
+    async def _process_message(self, msg: IncomingFeishuMessage, *, role: str) -> None:
         lark_bin = str(self._bot_config.get("lark_cli_bin") or "").strip()
         profile = str(self._bot_config.get("profile") or "ai-bot").strip()
         # 话题内回复仅对群聊生效，避免单聊每条消息在飞书左侧对话栏裂变出独立话题。
         reply_in_thread = bool(self._bot_config.get("reply_in_thread", False)) and msg.chat_type == "group"
         max_chars = int(self._bot_config.get("max_reply_chars") or 3500)
+
+        builtin_cmd = match_builtin_command(msg.text)
+
+        # 受限打包用户：绝对禁止进入 AI 路由，仅允许打包指令与精简 /help /status
+        if role == "build_only":
+            if builtin_cmd:
+                reply_md = (
+                    format_build_only_help_markdown(config=self._bot_config)
+                    if builtin_cmd == "help"
+                    else format_build_only_status_markdown(self._active_build)
+                )
+                ok_cmd, _, err_cmd = await reply_feishu_message(
+                    lark_bin=lark_bin,
+                    profile=profile,
+                    message_id=msg.message_id,
+                    markdown=reply_md,
+                    reply_in_thread=reply_in_thread,
+                )
+                self._record_event(
+                    {
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "message_id": msg.message_id,
+                        "sender_open_id": msg.sender_open_id,
+                        "chat_type": msg.chat_type,
+                        "text_preview": msg.text[:100],
+                        "route_name": f"打包帮助 /{builtin_cmd}",
+                        "preset_name": "本地秒回",
+                        "channel_id": "",
+                        "seat": "",
+                        "thread_id": "",
+                        "status": "DONE" if ok_cmd else "FAILED",
+                        "error": "" if ok_cmd else f"回复失败：{err_cmd}",
+                    }
+                )
+                return
+
+            parsed_build = parse_build_command(msg.text, config=self._bot_config)
+            if isinstance(parsed_build, BuildCommand):
+                await self._execute_direct_build(
+                    msg,
+                    parsed_build,
+                    lark_bin=lark_bin,
+                    profile=profile,
+                    reply_in_thread=reply_in_thread,
+                    max_chars=max_chars,
+                )
+                return
+
+            if isinstance(parsed_build, BuildCommandError):
+                await reply_feishu_message(
+                    lark_bin=lark_bin,
+                    profile=profile,
+                    message_id=msg.message_id,
+                    markdown=f"⚠️ {parsed_build.message}",
+                    reply_in_thread=reply_in_thread,
+                )
+                self._record_event(
+                    {
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "message_id": msg.message_id,
+                        "sender_open_id": msg.sender_open_id,
+                        "chat_type": msg.chat_type,
+                        "text_preview": msg.text[:100],
+                        "route_name": "直连打包（参数错误）",
+                        "preset_name": "本地脚本",
+                        "channel_id": "",
+                        "seat": "",
+                        "thread_id": "",
+                        "status": "FAILED",
+                        "error": parsed_build.message[:240],
+                    }
+                )
+                return
+
+            # 非打包指令直接拒绝，绝不唤起 AI
+            usage = build_usage_example(self._bot_config)
+            await reply_feishu_message(
+                lark_bin=lark_bin,
+                profile=profile,
+                message_id=msg.message_id,
+                markdown=f"🚫 当前仅开放直连打包指令（不会唤起 AI）。\n用法：{usage}\n发送 `/help` 查看说明。",
+                reply_in_thread=reply_in_thread,
+            )
+            self._record_event(
+                {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "message_id": msg.message_id,
+                    "sender_open_id": msg.sender_open_id,
+                    "chat_type": msg.chat_type,
+                    "text_preview": msg.text[:100],
+                    "route_name": "受限拒绝（非打包指令）",
+                    "preset_name": "",
+                    "channel_id": "",
+                    "seat": "",
+                    "thread_id": "",
+                    "status": "DENIED",
+                    "error": "仅允许直连打包指令",
+                }
+            )
+            return
+
+        # 管理员 / 只读用户若启用了直连打包且命中打包前缀，优先走直连脚本（不耗 AI 额度）
+        if self._bot_config.get("direct_build_enabled") and str(self._bot_config.get("build_script_path") or "").strip():
+            parsed_build = parse_build_command(msg.text, config=self._bot_config)
+            if isinstance(parsed_build, BuildCommand):
+                await self._execute_direct_build(
+                    msg,
+                    parsed_build,
+                    lark_bin=lark_bin,
+                    profile=profile,
+                    reply_in_thread=reply_in_thread,
+                    max_chars=max_chars,
+                )
+                return
+            if isinstance(parsed_build, BuildCommandError):
+                await reply_feishu_message(
+                    lark_bin=lark_bin,
+                    profile=profile,
+                    message_id=msg.message_id,
+                    markdown=f"⚠️ {parsed_build.message}",
+                    reply_in_thread=reply_in_thread,
+                )
+                self._record_event(
+                    {
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "message_id": msg.message_id,
+                        "sender_open_id": msg.sender_open_id,
+                        "chat_type": msg.chat_type,
+                        "text_preview": msg.text[:100],
+                        "route_name": "直连打包（参数错误）",
+                        "preset_name": "本地脚本",
+                        "channel_id": "",
+                        "seat": "",
+                        "thread_id": "",
+                        "status": "FAILED",
+                        "error": parsed_build.message[:240],
+                    }
+                )
+                return
 
         channels = self.chat.list_channels(desktop=True)
         channel_ids = {str(c.get("channel_id") or "") for c in channels}
@@ -728,10 +1100,14 @@ class FeishuBotManager:
         presets = self.chat.list_cli_presets()
 
         # 内置秒回指令（/help、/status）：不唤起 AI、不消耗额度
-        builtin_cmd = match_builtin_command(msg.text)
         if builtin_cmd:
             reply_md = (
-                format_help_markdown(config=self._bot_config, presets=presets, channel_names=channel_names)
+                format_help_markdown(
+                    config=self._bot_config,
+                    presets=presets,
+                    channel_names=channel_names,
+                    role=role,
+                )
                 if builtin_cmd == "help"
                 else self._format_status_markdown(channels=channels, presets=presets)
             )
@@ -766,7 +1142,7 @@ class FeishuBotManager:
             config=self._bot_config,
             presets=presets,
             available_channel_ids=channel_ids,
-            is_readonly_user=is_readonly_user,
+            is_readonly_user=(role != "admin"),
             thread_context=thread_ctx,
         )
 

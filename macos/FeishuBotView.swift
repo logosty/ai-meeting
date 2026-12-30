@@ -6,6 +6,9 @@ struct FeishuBotView: View {
     @State private var draft: FeishuBotConfig?
     @State private var adminIdsText = ""
     @State private var readonlyIdsText = ""
+    @State private var buildIdsText = ""
+    @State private var buildPrefixesText = ""
+    @State private var buildEnvsText = ""
     @State private var dirty = false
     @State private var showBindSheet = false
     @State private var bindProfile = "ai-bot"
@@ -57,6 +60,7 @@ struct FeishuBotView: View {
                     VStack(alignment: .leading, spacing: 18) {
                         connectionCard
                         defaultModeCard
+                        directBuildCard
                         routingCard
                         recentEventsCard
                     }
@@ -305,7 +309,9 @@ struct FeishuBotView: View {
 
                     Divider()
 
-                    if parseIdList(adminIdsText).isEmpty && parseIdList(readonlyIdsText).isEmpty {
+                    let hasDirectBuildAccess = binding.direct_build_enabled.wrappedValue
+                        && (binding.allow_public_build.wrappedValue || !parseIdList(buildIdsText).isEmpty)
+                    if parseIdList(adminIdsText).isEmpty && parseIdList(readonlyIdsText).isEmpty && !hasDirectBuildAccess {
                         HStack(spacing: 8) {
                             Image(systemName: "info.circle.fill")
                                 .foregroundColor(ink)
@@ -335,6 +341,82 @@ struct FeishuBotView: View {
                                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(line))
                                 .onChange(of: readonlyIdsText) { _ in dirty = true }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    private var directBuildCard: some View {
+        cardBox(title: "受限直连构建指令（可选 · 不唤起 AI）", icon: "hammer.fill") {
+            if let binding = draftBinding {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("启用受限直连构建指令（非管理员仅允许触发本地构建脚本，绝不唤起 AI 席位）", isOn: binding.direct_build_enabled)
+                        .onChange(of: binding.direct_build_enabled.wrappedValue) { _ in dirty = true }
+
+                    if binding.direct_build_enabled.wrappedValue {
+                        Text("受限用户仅允许发送匹配前缀的构建指令（以及精简版 /help、/status），其余消息一律拒绝；底层采用非 shell 参数数组直调，同时仅允许 1 个构建任务，冲突自动拒绝。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        Toggle("允许所有非白名单用户触发直连构建（无需逐个添加 open_id，仍严格禁止唤起 AI）", isOn: binding.allow_public_build)
+                            .onChange(of: binding.allow_public_build.wrappedValue) { _ in dirty = true }
+
+                        labeledField("受限构建白名单 open_id（仅允许直连构建，不唤起 AI，逗号或换行分隔）") {
+                            TextEditor(text: $buildIdsText)
+                                .font(.system(size: 12, design: .monospaced))
+                                .frame(height: 54)
+                                .padding(4)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(line))
+                                .onChange(of: buildIdsText) { _ in dirty = true }
+                        }
+
+                        labeledField("本地构建脚本路径（.py 或 .sh，留空则不生效）") {
+                            TextField("/path/to/build_script.py", text: binding.build_script_path)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(.body, design: .monospaced))
+                                .onChange(of: binding.build_script_path.wrappedValue) { _ in dirty = true }
+                        }
+
+                        HStack(spacing: 14) {
+                            labeledField("触发前缀（逗号分隔）") {
+                                TextField("#打包, /打包, #build, /build", text: $buildPrefixesText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onChange(of: buildPrefixesText) { _ in dirty = true }
+                            }
+                            labeledField("允许环境白名单（逗号分隔）") {
+                                TextField("dev, beta, online, all", text: $buildEnvsText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onChange(of: buildEnvsText) { _ in dirty = true }
+                            }
+                        }
+
+                        HStack(spacing: 14) {
+                            labeledField("默认环境") {
+                                TextField("dev", text: binding.build_default_env)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 110)
+                                    .onChange(of: binding.build_default_env.wrappedValue) { _ in dirty = true }
+                            }
+                            labeledField("分支前缀（可留空）") {
+                                TextField("origin/", text: binding.build_ref_prefix)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 130)
+                                    .font(.system(.body, design: .monospaced))
+                                    .onChange(of: binding.build_ref_prefix.wrappedValue) { _ in dirty = true }
+                            }
+                            labeledField("构建超时（秒）") {
+                                TextField("1200", value: binding.build_timeout_sec, format: .number)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 96)
+                                    .onChange(of: binding.build_timeout_sec.wrappedValue) { _ in dirty = true }
+                            }
+                            Spacer()
+                        }
+                    } else {
+                        Text("关闭状态下不会影响任何现有 AI 路由与白名单策略；开启后可安全开放给团队成员自助触发本地构建脚本。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
                 }
             }
@@ -604,6 +686,9 @@ struct FeishuBotView: View {
             draft = cfg
             adminIdsText = cfg.admin_open_ids.joined(separator: "\n")
             readonlyIdsText = cfg.readonly_open_ids.joined(separator: "\n")
+            buildIdsText = cfg.build_open_ids.joined(separator: "\n")
+            buildPrefixesText = cfg.build_prefixes.joined(separator: ", ")
+            buildEnvsText = cfg.build_allowed_envs.joined(separator: ", ")
             dirty = false
         }
     }
@@ -697,10 +782,21 @@ struct FeishuBotView: View {
         guard var current = draft else { return }
         current.admin_open_ids = parseIdList(adminIdsText)
         current.readonly_open_ids = parseIdList(readonlyIdsText)
+        current.build_open_ids = parseIdList(buildIdsText)
+        current.build_prefixes = parseCommaList(buildPrefixesText)
+        current.build_allowed_envs = parseCommaList(buildEnvsText)
         let ok = await m.saveFeishuConfig(current)
         if ok {
             dirty = false
             syncFromStatus(force: true)
         }
+    }
+
+    private func parseCommaList(_ raw: String) -> [String] {
+        raw
+            .replacingOccurrences(of: "，", with: ",")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 }

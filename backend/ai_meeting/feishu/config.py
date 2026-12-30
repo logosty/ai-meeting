@@ -70,6 +70,15 @@ def default_feishu_config() -> dict[str, Any]:
         "reply_in_thread": False,
         "admin_open_ids": [],
         "readonly_open_ids": [],
+        "direct_build_enabled": False,
+        "allow_public_build": False,
+        "build_open_ids": [],
+        "build_prefixes": ["#打包", "/打包", "#build", "/build"],
+        "build_script_path": "",
+        "build_allowed_envs": ["dev", "beta", "online", "all"],
+        "build_default_env": "dev",
+        "build_ref_prefix": "origin/",
+        "build_timeout_sec": 1200,
         "routes": default_route_rules(),
     }
 
@@ -153,6 +162,34 @@ def normalize_feishu_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         merged["admin_open_ids"] = _clean_str_list(raw.get("admin_open_ids"))
     if "readonly_open_ids" in raw:
         merged["readonly_open_ids"] = _clean_str_list(raw.get("readonly_open_ids"))
+    if "direct_build_enabled" in raw:
+        merged["direct_build_enabled"] = bool(raw["direct_build_enabled"])
+    if "allow_public_build" in raw:
+        merged["allow_public_build"] = bool(raw["allow_public_build"])
+    if "build_open_ids" in raw:
+        merged["build_open_ids"] = _clean_str_list(raw.get("build_open_ids"))
+    if "build_prefixes" in raw:
+        prefixes_raw = raw.get("build_prefixes")
+        if isinstance(prefixes_raw, str):
+            merged["build_prefixes"] = _clean_str_list([p.strip() for p in prefixes_raw.replace("，", ",").split(",")])
+        else:
+            merged["build_prefixes"] = _clean_str_list(prefixes_raw)
+    if "build_script_path" in raw:
+        merged["build_script_path"] = str(raw.get("build_script_path") or "").strip()
+    if "build_allowed_envs" in raw:
+        envs_raw = raw.get("build_allowed_envs")
+        if isinstance(envs_raw, str):
+            cleaned_envs = _clean_str_list([e.strip().lower() for e in envs_raw.replace("，", ",").split(",")])
+        else:
+            cleaned_envs = _clean_str_list([str(e or "").strip().lower() for e in (envs_raw or [])]) if isinstance(envs_raw, list) else []
+        if cleaned_envs:
+            merged["build_allowed_envs"] = cleaned_envs
+    if "build_default_env" in raw:
+        merged["build_default_env"] = str(raw.get("build_default_env") or "").strip().lower() or "dev"
+    if "build_ref_prefix" in raw:
+        merged["build_ref_prefix"] = str(raw.get("build_ref_prefix") or "").strip()
+    if "build_timeout_sec" in raw:
+        merged["build_timeout_sec"] = _clean_int(raw.get("build_timeout_sec"), 1200, minimum=60, maximum=3600)
     if "routes" in raw and isinstance(raw["routes"], list):
         rules: list[dict[str, Any]] = []
         for idx, item in enumerate(raw["routes"]):
