@@ -84,3 +84,17 @@ async def test_normal_turn_waits_for_background_command_even_if_probe_fails_once
     del rows[12]
     assert await asyncio.wait_for(guard.wait_workspace_idle(cwd), 1)
     assert not guard.workspace_busy(cwd)
+
+
+async def test_cli_lazy_self_helper_does_not_block_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cwd = str(tmp_path)
+    rows = {10: (1, 10, "cli", "/Users/test/.local/bin/traecli")}
+    monkeypatch.setattr(guard, "_process_table", rows.copy)
+    monkeypatch.setattr(guard, "_POLL_SECONDS", 0.01)
+    async with guard.CommandGuard(cwd) as commands:
+        await commands.begin(10)
+        # 轮次期间 traecli 惰性拉起同名签名辅助进程（如 traecli --bdms-sign）
+        rows[11] = (10, 10, "signer", "/Users/test/.local/bin/traecli")
+    assert not guard.workspace_busy(cwd)

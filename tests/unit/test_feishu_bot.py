@@ -158,3 +158,35 @@ def test_parse_event_and_normalize_and_chunk() -> None:
 
     chunks = split_markdown_chunks("A" * 600 + "\n\n" + "B" * 600, max_chars=700)
     assert len(chunks) == 2
+
+
+def test_builtin_commands_and_help_markdown() -> None:
+    from ai_meeting.feishu.router import format_help_markdown, match_builtin_command
+
+    assert match_builtin_command("/help") == "help"
+    assert match_builtin_command("指令速查") == "help"
+    assert match_builtin_command("/status") == "status"
+    assert match_builtin_command("运行状态") == "status"
+    assert match_builtin_command("#打包 main") == ""
+
+    cfg = normalize_feishu_config(
+        {
+            "default_channel_id": "bot",
+            "default_preset_id": "codex-default",
+            "routes": [
+                {
+                    "id": "route-build",
+                    "name": "安卓打包",
+                    "enabled": True,
+                    "prefixes": ["#打包"],
+                }
+            ],
+        }
+    )
+    presets = [
+        {"preset_id": "codex-default", "name": "大肥鱼-高", "tool": "trae", "model": "gpt-5"},
+    ]
+    md = format_help_markdown(config=cfg, presets=presets, channel_names={"bot": "机器人聊天室"})
+    assert "飞书 Bot 指令速查" in md
+    assert "#打包" in md
+    assert "大肥鱼-高" in md

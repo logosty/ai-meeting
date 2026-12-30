@@ -8,6 +8,96 @@ from typing import Any
 
 TOOL_PREFIX_RE = re.compile(r"^/(agy|trae|codex|kiro)(?:\s+|$)(.*)$", re.IGNORECASE | re.DOTALL)
 USE_PRESET_RE = re.compile(r"^/use\s+(\S+)(?:\s+|$)(.*)$", re.IGNORECASE | re.DOTALL)
+HELP_COMMANDS = {"/help", "/帮助", "help", "帮助", "指令速查", "使用说明"}
+STATUS_COMMANDS = {"/status", "/状态", "运行状态", "状态"}
+
+
+def match_builtin_command(text: str) -> str:
+    """识别无需调用 AI 即可秒回的内置指令（/help、/status）。"""
+    cleaned = (text or "").strip().lower()
+    if cleaned in HELP_COMMANDS:
+        return "help"
+    if cleaned in STATUS_COMMANDS:
+        return "status"
+    return ""
+
+
+def format_help_markdown(
+    *,
+    config: dict[str, Any],
+    presets: list[dict[str, Any]],
+    channel_names: dict[str, str],
+) -> str:
+    """根据当前飞书 Bot 配置与模型预设，动态生成指令速查 Markdown。"""
+    default_cid = str(config.get("default_channel_id") or "bot").strip() or "bot"
+    default_cname = channel_names.get(default_cid, default_cid)
+    default_preset = _pick_default_preset(config, presets)
+    default_preset_desc = (
+        f"{default_preset.get('name')}（{default_preset.get('tool')} · {default_preset.get('model')}）"
+        if default_preset
+        else "未配置"
+    )
+    idle_min = int(config.get("seat_idle_timeout_min") or 0)
+    idle_desc = f"{idle_min} 分钟空闲自动下线" if idle_min > 0 else "不自动下线"
+
+    lines: list[str] = [
+        "**📖 飞书 Bot 指令速查**",
+        f"- 默认投递：`#{default_cid} · {default_cname}` / **{default_preset_desc}**（{idle_desc}）",
+        "- 直接发消息即可按默认态调度 AI，引用回复机器人消息会自动续接上下文。",
+        "",
+        "**🚀 快捷路由指令**",
+    ]
+
+    enabled_routes = [
+        r for r in (config.get("routes") or []) if isinstance(r, dict) and r.get("enabled", True)
+    ]
+    if enabled_routes:
+        for rule in enabled_routes:
+            prefixes = [str(p).strip() for p in (rule.get("prefixes") or []) if str(p).strip()]
+            if not prefixes:
+                continue
+            name = str(rule.get("name") or "快捷路由").strip()
+            prefix_tags = " / ".join(f"`{p}`" for p in prefixes)
+            extras: list[str] = []
+            rp_id = str(rule.get("preset_id") or "").strip()
+            if rp_id:
+                rp = _find_preset(presets, rp_id)
+                if rp:
+                    extras.append(f"预设: {rp.get('name')}")
+            rc_id = str(rule.get("channel_id") or "").strip()
+            if rc_id and rc_id != default_cid:
+                extras.append(f"频道: #{rc_id}")
+            if rule.get("readonly_only"):
+                extras.append("只读")
+            extra_str = f"（{'，'.join(extras)}）" if extras else ""
+            lines.append(f"- {prefix_tags} — **{name}**{extra_str}")
+            lines.append(f"  示例：`{prefixes[0]} <你的具体参数或问题描述>`")
+    else:
+        lines.append("- 当前未启用自定义快捷路由（可在 AI Meeting → 飞书 Bot 面板中添加）。")
+
+    lines.extend(
+        [
+            "",
+            "**🔀 临时切换 CLI / 模型预设**",
+            "- `/agy <内容>`、`/trae <内容>`、`/codex <内容>`、`/kiro <内容>`",
+            "- `/use <预设名> <内容>`（可与快捷路由组合，如 `/use <预设名> #排查 ...`）",
+        ]
+    )
+    if presets:
+        names = [str(p.get("name") or p.get("preset_id") or "").strip() for p in presets[:10]]
+        names = [n for n in names if n]
+        if names:
+            lines.append(f"- 可用预设：{'、'.join(f'`{n}`' for n in names)}")
+
+    lines.extend(
+        [
+            "",
+            "**⚙️ 内置秒回指令（不消耗额度）**",
+            "- `/help` — 查看本指令速查",
+            "- `/status` — 查看当前在线托管席位与处理中任务",
+        ]
+    )
+    return "\n".join(lines)
 
 
 @dataclass(slots=True)

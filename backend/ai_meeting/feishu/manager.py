@@ -26,7 +26,11 @@ from ai_meeting.feishu.lark import (
     reply_feishu_message,
     split_markdown_chunks,
 )
-from ai_meeting.feishu.router import resolve_route
+from ai_meeting.feishu.router import (
+    format_help_markdown,
+    match_builtin_command,
+    resolve_route,
+)
 from ai_meeting.launcher.runtime import build_runtime_env
 
 if TYPE_CHECKING:
@@ -674,6 +678,43 @@ class FeishuBotManager:
                     return str(managed.get("phase") or "")
         return ""
 
+    def _format_status_markdown(self, *, channels: list[dict[str, Any]], presets: list[dict[str, Any]]) -> str:
+        """生成当前飞书 Bot 与托管席位状态的秒回 Markdown。"""
+        default_cid = str(self._bot_config.get("default_channel_id") or "bot").strip() or "bot"
+        default_preset_id = str(self._bot_config.get("default_preset_id") or "").strip()
+        default_preset_name = next(
+            (str(p.get("name") or p.get("preset_id")) for p in presets if str(p.get("preset_id")) == default_preset_id),
+            (str(presets[0].get("name")) if presets else "未配置"),
+        )
+        idle_min = int(self._bot_config.get("seat_idle_timeout_min") or 0)
+        lines: list[str] = [
+            "**🤖 飞书 Bot 运行状态**",
+            f"- 长连接：{'已就绪' if self._ready else '连接中'}（进行中任务：{max(0, len(self._active_tasks) - 1)}）",
+            f"- 默认配置：`#{default_cid}` / **{default_preset_name}** / 空闲回收：{f'{idle_min} 分钟' if idle_min > 0 else '关闭'}",
+            "",
+            "**💺 当前在线托管席位**",
+        ]
+        seat_lines: list[str] = []
+        for ch in channels:
+            cid = str(ch.get("channel_id") or "")
+            cname = str(ch.get("name") or cid)
+            st = self.chat.get_public_status(channel_id=cid, desktop=True)
+            self.launcher.enrich_status(st)
+            for m in st.get("online_members") or []:
+                managed = m.get("managed")
+                if not isinstance(managed, dict):
+                    continue
+                seat = str(m.get("seat") or "").upper()
+                label = str(m.get("display_name") or managed.get("preset_name") or managed.get("tool") or seat)
+                busy = managed.get("running") or self._seat_has_active_task(st, seat)
+                state_tag = "执行中" if busy else "待命"
+                seat_lines.append(f"- `#{cid} · {cname}` / **{seat}席** {label}（{state_tag}）")
+        if seat_lines:
+            lines.extend(seat_lines)
+        else:
+            lines.append("- 当前无在线托管席位（发送消息时会自动拉起）。")
+        return "\n".join(lines)
+
     async def _process_message(self, msg: IncomingFeishuMessage, *, is_readonly_user: bool) -> None:
         lark_bin = str(self._bot_config.get("lark_cli_bin") or "").strip()
         profile = str(self._bot_config.get("profile") or "ai-bot").strip()
@@ -683,7 +724,41 @@ class FeishuBotManager:
 
         channels = self.chat.list_channels(desktop=True)
         channel_ids = {str(c.get("channel_id") or "") for c in channels}
+        channel_names = {str(c.get("channel_id") or ""): str(c.get("name") or c.get("channel_id") or "") for c in channels}
         presets = self.chat.list_cli_presets()
+
+        # 内置秒回指令（/help、/status）：不唤起 AI、不消耗额度
+        builtin_cmd = match_builtin_command(msg.text)
+        if builtin_cmd:
+            reply_md = (
+                format_help_markdown(config=self._bot_config, presets=presets, channel_names=channel_names)
+                if builtin_cmd == "help"
+                else self._format_status_markdown(channels=channels, presets=presets)
+            )
+            ok_cmd, _, err_cmd = await reply_feishu_message(
+                lark_bin=lark_bin,
+                profile=profile,
+                message_id=msg.message_id,
+                markdown=reply_md,
+                reply_in_thread=reply_in_thread,
+            )
+            self._record_event(
+                {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "message_id": msg.message_id,
+                    "sender_open_id": msg.sender_open_id,
+                    "chat_type": msg.chat_type,
+                    "text_preview": msg.text[:100],
+                    "route_name": f"内置指令 /{builtin_cmd}",
+                    "preset_name": "本地秒回",
+                    "channel_id": str(self._bot_config.get("default_channel_id") or "bot"),
+                    "seat": "",
+                    "thread_id": "",
+                    "status": "DONE" if ok_cmd else "FAILED",
+                    "error": "" if ok_cmd else f"回复失败：{err_cmd}",
+                }
+            )
+            return
 
         thread_ctx = self._thread_map.get(msg.parent_id) or self._thread_map.get(msg.root_id)
         decision = resolve_route(

@@ -10,32 +10,59 @@ from pathlib import Path
 _log = logging.getLogger(__name__)
 _draining: set[CommandGuard] = set()
 _POLL_SECONDS = 0.5
-type ProcessTable = dict[int, tuple[int, int, str]]
+type ProcessRow = tuple[int, int, str] | tuple[int, int, str, str]
+type ProcessTable = dict[int, ProcessRow]
+_CLI_SELF_HELPER_NAMES = frozenset({"traecli"})
+
+
+def _row_comm_name(row: ProcessRow) -> str:
+    if len(row) < 4 or not row[3]:
+        return ""
+    return Path(row[3]).name.lower()
+
+
+def _is_cli_self_helper(rows: ProcessTable, root: int, pid: int) -> bool:
+    """排除 CLI 惰性拉起的同名常驻辅助进程（如 traecli --bdms-sign）。"""
+    if pid == root or root not in rows or pid not in rows:
+        return False
+    root_name = _row_comm_name(rows[root])
+    if root_name not in _CLI_SELF_HELPER_NAMES:
+        return False
+    row = rows[pid]
+    return row[0] == root and _row_comm_name(row) == root_name
 
 
 def _process_table() -> ProcessTable:
-    """只读取本用户进程的父子关系、进程组和启动时间，避免采集命令参数。"""
+    """只读取本用户进程的父子关系、进程组、启动时间与可执行名，避免采集命令参数。"""
     result = subprocess.run(
-        ["/bin/ps", "-x", "-o", "pid=,ppid=,pgid=,stat=,lstart="],
+        ["/bin/ps", "-x", "-o", "pid=,ppid=,pgid=,stat=,lstart=,comm="],
         env={"LC_ALL": "C"}, capture_output=True, text=True, timeout=1, check=True,
     )
-    rows = {}
+    rows: ProcessTable = {}
     for line in result.stdout.splitlines():
-        pid, ppid, pgid, status, started = line.strip().split(maxsplit=4)
+        parts = line.strip().split(maxsplit=9)
+        if len(parts) < 9:
+            continue
+        pid, ppid, pgid, status = parts[:4]
+        started = " ".join(parts[4:9])
+        comm = parts[9].strip() if len(parts) > 9 else ""
         if not status.startswith("Z"):
-            rows[int(pid)] = (int(ppid), int(pgid), started)
+            rows[int(pid)] = (int(ppid), int(pgid), started, comm)
     if not rows:
         raise ValueError("进程表为空")
     return rows
 
 
 def _children(rows: ProcessTable, root: int, known: dict[int, str]) -> dict[int, str]:
-    """跟踪 CLI 专用进程组以及已观察到的独立子进程，排除复用的 PID。"""
+    """跟踪 CLI 专用进程组以及已观察到的独立子进程，排除复用的 PID 与 CLI 自生辅助进程。"""
     children: dict[int, list[int]] = {}
-    stack = [pid for pid, (_, pgid, start) in rows.items()
-             if pgid == root or known.get(pid) == start]
-    for pid, (parent, _, _) in rows.items():
-        children.setdefault(parent, []).append(pid)
+    stack = [
+        pid for pid, row in rows.items()
+        if (row[1] == root or known.get(pid) == row[2]) and not _is_cli_self_helper(rows, root, pid)
+    ]
+    for pid, row in rows.items():
+        if not _is_cli_self_helper(rows, root, pid):
+            children.setdefault(row[0], []).append(pid)
     found = {}
     while stack:
         pid = stack.pop()
@@ -125,7 +152,10 @@ class CommandGuard:
                 return
         finally:
             if self in _draining:
-                _log.warning("CLI 外部命令尚未确认结束，暂缓工作区写入 cwd=%s pid=%s", self.cwd, self._root)
+                _log.warning(
+                    "CLI 外部命令尚未确认结束，暂缓工作区写入 cwd=%s pid=%s remaining=%s",
+                    self.cwd, self._root, sorted(self._remaining),
+                )
                 self._poller = asyncio.create_task(self._watch())
 
     async def _watch(self) -> None:
